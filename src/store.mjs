@@ -2,19 +2,58 @@ import { DatabaseSync } from "node:sqlite";
 import { operationIdIssue } from "./compliance-errors.mjs";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
+const telemetryFields = {
+  roles: ["connectedAt", "bridgePresent", "state", "pending", "jobs", "observation", "ownerIdleSince",
+    "queueIdle", "pendingInputKinds", "pendingInputFingerprint", "pendingInputIds", "canDropPendingInput",
+    "deliveryBlock", "patrolStatus"],
+  tasks: ["lastHeartbeatAt", "lastTurnState", "ownerSilentSince", "ownerSilentForMs"],
+};
+
+function splitState(state) {
+  const business = { ...state }, telemetry = {};
+  for (const [collection, fields] of Object.entries(telemetryFields)) {
+    if (!Array.isArray(state[collection])) continue;
+    telemetry[collection] = [];
+    business[collection] = state[collection].map(record => {
+      const saved = { ...record }, current = {};
+      for (const field of fields) {
+        if (saved[field] !== undefined) current[field] = saved[field];
+        delete saved[field];
+      }
+      telemetry[collection].push(current);
+      return saved;
+    });
+  }
+  return { business, telemetry };
+}
+
+function restoreState({ business, telemetry }) {
+  const state = structuredClone(business);
+  for (const [collection, records] of Object.entries(structuredClone(telemetry ?? {})))
+    records.forEach((record, index) => Object.assign(state[collection][index], record));
+  return state;
+}
 
 // One synchronous transaction owns domain state, outbox and operation receipts.
 export class Store {
+  #cachedBusiness;
+  #commitListeners = new Set();
+
   constructor(file, { readOnly = false } = {}) {
     this.directory = dirname(file);
     if (readOnly) {
       this.db = new DatabaseSync(file, { readOnly: true });
+      if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='state_telemetry' AND type='table'").get())
+        this.#prepareStateRead();
       return;
     }
     mkdirSync(dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS state_telemetry (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS operations (scope TEXT, id TEXT, input TEXT, result TEXT, PRIMARY KEY(scope,id));
       CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, kind TEXT, data TEXT);`);
     this.db.prepare("INSERT OR IGNORE INTO state VALUES(1,?)").run(
@@ -30,26 +69,63 @@ export class Store {
         requests: [],
       }),
     );
+    this.#prepareStateRead();
   }
+
+  #prepareStateRead() {
+    this.stateRead = this.db.prepare(`SELECT t.revision, t.data AS telemetry,
+      CASE WHEN t.revision IS NULL OR t.revision IS NOT ? THEN s.data END AS business
+      FROM state s LEFT JOIN state_telemetry t ON s.id=t.id WHERE s.id=1`);
+  }
+
+  #readParts() {
+    if (!this.stateRead) return { business: JSON.parse(this.db.prepare("SELECT data FROM state WHERE id=1").get().data) };
+    const row = this.stateRead.get(this.#cachedBusiness?.revision ?? null);
+    if (row.business !== null) this.#cachedBusiness = { revision: row.revision, business: JSON.parse(row.business) };
+    return { ...this.#cachedBusiness, telemetry: row.telemetry === null ? null : JSON.parse(row.telemetry) };
+  }
+
   read() {
-    return JSON.parse(
-      this.db.prepare("SELECT data FROM state WHERE id=1").get().data,
-    );
+    return restoreState(this.#readParts());
   }
-  change(fn) {
+
+  view() {
+    // Read-only projections can share historical records across requests.
+    const { business, telemetry } = this.#readParts();
+    const state = { ...business };
+    for (const [collection, records] of Object.entries(telemetry ?? {}))
+      state[collection] = state[collection].map((record, index) => ({ ...record, ...records[index] }));
+    return state;
+  }
+
+  onCommit(listener) {
+    this.#commitListeners.add(listener);
+    return () => this.#commitListeners.delete(listener);
+  }
+
+  change(fn, { heartbeat = false } = {}) {
+    let state, result;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const state = this.read();
-      const result = fn(state);
-      this.db
-        .prepare("UPDATE state SET data=? WHERE id=1")
-        .run(JSON.stringify(state));
+      const previous = this.#readParts();
+      state = restoreState(previous);
+      result = fn(state);
+      const { business, telemetry } = splitState(state);
+      const businessChanged = !heartbeat || previous.revision === null || !isDeepStrictEqual(business, previous.business);
+      if (businessChanged)
+        this.db.prepare("UPDATE state SET data=? WHERE id=1").run(JSON.stringify(business));
+      if (businessChanged || !isDeepStrictEqual(telemetry, previous.telemetry))
+        this.db.prepare(`INSERT INTO state_telemetry VALUES(1,?,?) ON CONFLICT(id) DO UPDATE
+          SET revision=excluded.revision,data=excluded.data`).run((previous.revision ?? 0) + Number(businessChanged), JSON.stringify(telemetry));
       this.db.exec("COMMIT");
-      return result;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+    for (const listener of this.#commitListeners) {
+      try { listener(state); } catch (error) { console.error("LingFlow state commit listener:", error.message); }
+    }
+    return result;
   }
   event(kind, data) {
     this.db
@@ -98,13 +174,24 @@ export class Store {
       return result;
     });
   }
-  receipt(scope, id) {
+  receipt(scope, id, expectedInput) {
+    const encoded = expectedInput === undefined ? null : canonical(expectedInput);
     const row = this.db
-      .prepare("SELECT result FROM operations WHERE scope=? AND id=?")
-      .get(scope, id);
+      .prepare("SELECT result FROM operations WHERE scope=? AND id=? AND (? IS NULL OR input=?)")
+      .get(scope, id, encoded, encoded);
     return row
       ? { state: "stored", result: JSON.parse(row.result) }
       : { state: "unknown" };
+  }
+  foreignFileVersions(taskIds) {
+    const rows = this.db.prepare(`SELECT data FROM events WHERE kind='baseline-foreign-ownership-confirmed'
+      AND json_extract(data,'$.taskId') IN (SELECT value FROM json_each(?)) ORDER BY seq`).all(JSON.stringify(taskIds));
+    const versions = new Map();
+    for (const row of rows) {
+      const { head, confirmed } = JSON.parse(row.data);
+      for (const entry of confirmed ?? []) versions.set(entry.file, { taskId: entry.taskId, sha256: entry.sha256, head });
+    }
+    return versions;
   }
   close() {
     this.db.close();

@@ -12,7 +12,7 @@
     <div id="window-background" aria-hidden="true"></div>
     <div id="window-scrim" aria-hidden="true"></div>
     <aside>
-      <div class="brand" aria-label="LingFlowAgent 本地 Agent 工作流">
+      <div class="brand" aria-label="LingFlowAgent 多 Agent 协同工作流">
         <svg class="brand-wordmark-svg" viewBox="0 0 224 56" role="img" aria-label="LingFlowAgent">
           <defs>
             <linearGradient id="lf-brand-f-grad" x1="0" y1="0" x2="0" y2="1">
@@ -58,23 +58,30 @@
           <path d="M 145.6 35.6 H 138.2" stroke="var(--lf-brand-b)" stroke-width="3.2" stroke-linecap="round" fill="none" />
           <circle cx="137.4" cy="35.6" r="2.8" fill="var(--lf-brand-b)" />
         </svg>
-        <span>本地 Agent 工作流</span>
+        <span>多 Agent 协同工作流</span>
       </div>
       <div id="theme-dock" class="theme-dock"></div>
       <div class="aside-section-head">
         <div class="eyebrow">工作空间</div>
-        <span id="project-count" class="count-pill" hidden></span>
+        <div class="aside-head-actions">
+          <span id="project-count" class="count-pill" hidden></span>
+          <button id="sidebar-collapse" class="aside-collapse-btn" type="button" title="收起工作空间侧边栏" aria-label="收起工作空间侧边栏"></button>
+        </div>
       </div>
       <nav id="projects"></nav>
       <button id="new-project" class="subtle new-project">＋ 添加项目</button>
       <div class="aside-bottom">
-        <span class="dot"></span> 本地运行 · DSH
+        <span class="dot"></span> 本地运行
       </div>
     </aside>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
     <main>
       <header>
         <div class="header-text">
-          <div class="eyebrow">协作工作台</div>
+          <div class="header-eyebrow-row">
+            <button id="sidebar-toggle" class="header-tool-btn sidebar-toggle" type="button" title="收起工作空间侧边栏" aria-label="收起工作空间侧边栏" aria-expanded="true"></button>
+            <div class="eyebrow">协作工作台</div>
+          </div>
           <div class="title-row">
             <h1 id="project-title">让协作有始有终。</h1>
           </div>
@@ -102,7 +109,7 @@
         </p>
         <button id="first-project" class="primary">添加本地项目</button>
         <div class="steps">
-          <span>01 选择项目</span><span>02 绑定 DSH</span
+          <span>01 选择项目</span><span>02 添加成员</span
           ><span>03 确认需求</span>
         </div>
       </section>
@@ -143,7 +150,7 @@
           <div id="notices"></div>
         </section>
       </div>
-      <footer>模型在 DSH 中选择 · 高风险自动独立审查 · 用户完成业务验收</footer>
+      <footer>成员使用各自宿主的模型配置 · 高风险自动独立审查 · 用户完成业务验收</footer>
     </main>
     <dialog id="modal">
       <form id="modal-form">

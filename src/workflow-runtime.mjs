@@ -1,12 +1,14 @@
 import { inspectedEntities, inspectionMetadata } from "./controller-notices.mjs";
 import { Worker } from "node:worker_threads";
 import { commandTimeout, commandTimeoutResult, executionPolicy } from "./execution-policy.mjs";
+import { rebindResult } from "./recovery.mjs";
+import { wakeJobBlockReason } from "./wake-policy.mjs";
 
 const readCommands = new Set([
   "guide", "schema", "context", "operation", "checkStatus", "inspectPlan",
   "messages", "list", "inspect", "scopePreview", "cacheDiagnostics", "buildCache",
 ]);
-const evidenceCommands = new Set(["checkEvidence", "deliveryEvidence", "previewPlan", "diagnoseTask", "describeDrift", "governance"]);
+const evidenceCommands = new Set(["checkEvidence", "deliveryEvidence", "previewPlan", "diagnoseTask", "describeDrift", "governance", "roundAcceptance"]);
 const heartbeatBudgetMs = 650;
 
 async function startWorker(dataDir, readOnly, execution) {
@@ -88,14 +90,29 @@ export async function startWorkflowRuntime(dataDir, execution) {
   let evidenceWorker;
   let evidenceBusy = false;
   const defaultPolicy = executionPolicy(execution);
+  const summaries = new Map();
+  function workbenchSummary(projectId) {
+    const cached = summaries.get(projectId);
+    if (cached?.until > Date.now()) return cached.value;
+    const entry = { until: Infinity, value: reader.run("workbenchSummary", projectId) };
+    if (summaries.size >= 16) summaries.delete(summaries.keys().next().value);
+    summaries.set(projectId, entry);
+    entry.value.then(() => { entry.until = Date.now() + 1500; }, () => {
+      if (summaries.get(projectId) === entry) summaries.delete(projectId);
+    });
+    return entry.value;
+  }
   async function policy(sessionId, command, args, provider) {
     return execution?.projects ? reader.run("commandPolicy", sessionId, command, args, provider) :
       { timeoutMs: commandTimeout(command, defaultPolicy) };
   }
   async function withDeadline(work, ms, fallback) {
+    const deadline = Symbol();
     let timer;
     try {
-      return await Promise.race([work, new Promise((resolve) => { timer = setTimeout(() => resolve(fallback()), ms); })]);
+      const result = await Promise.race([work, new Promise(resolve => { timer = setTimeout(resolve, ms, deadline); })]);
+      // Settle the race before recovery can terminate the worker whose result was being awaited.
+      return result === deadline ? fallback() : result;
     } finally { clearTimeout(timer); }
   }
   async function readEvidence(args, timeoutMs, timeoutResult, onProgress) {
@@ -129,7 +146,7 @@ export async function startWorkflowRuntime(dataDir, execution) {
     ["codex", { pending: false, deliveries: [] }],
   ]);
   async function heartbeat(sessions, now = Date.now(), provider = "dsh") {
-    if (!Array.isArray(sessions) || sessions.length > 100) throw Error("sessions 无效");
+    if (!Array.isArray(sessions) || (provider === "dsh" && sessions.length > 100)) throw Error("sessions 无效");
     const heartbeat = heartbeats.get(provider);
     if (!heartbeat) throw Error("未知会话类型");
     // A timed out reply can leave pending wakes in SQLite. The next poll can
@@ -138,7 +155,8 @@ export async function startWorkflowRuntime(dataDir, execution) {
       session?.id === wake.sessionId && !session.toolsMissing?.length &&
       (wake.taskIntervention && session.state === "running" || session.state === "idle" &&
         (wake.queuedInputFingerprint ? session.pendingInputFingerprint === wake.queuedInputFingerprint && (wake.taskIntervention || session.jobs === 0)
-          : session.pending === 0 && (wake.taskIntervention || !(session.jobs > 0)))),
+          : session.pending === 0 && (wake.taskIntervention || (Object.hasOwn(wake, "controllerTurnId")
+            ? !wakeJobBlockReason(session.jobs, session.telemetry) : !(session.jobs > 0))))),
     ));
     heartbeat.deliveries = [];
     if (available.length || heartbeat.pending) return { deliveries: available };
@@ -165,8 +183,12 @@ export async function startWorkflowRuntime(dataDir, execution) {
   return {
     workflow: {
       snapshot: () => reader.run("snapshot"),
-      catalog: () => reader.run("catalog"),
+      workbenchSummary,
+      workbenchTask: taskId => reader.run("workbenchTask", taskId),
+      catalog: (...args) => reader.run("catalog", ...args),
       bridgeBindings: () => reader.run("bridgeBindings"),
+      codexBindings: () => reader.run("codexBindings"),
+      claimCodexWake: (...args) => writer.run("claimCodexWake", ...args),
       validWake: (...args) => reader.run("validWake", ...args),
       request: (...args) => writer.run("request", ...args),
       acknowledge: (...args) => writer.run("acknowledge", ...args),
@@ -182,14 +204,16 @@ export async function startWorkflowRuntime(dataDir, execution) {
         const reconcileTimeout = async () => {
           const result = timeout();
           if (command !== "rebindCommittedWork" || !operationId) return result;
-          const receipt = await withDeadline(reader.run("call", sessionId, "operation", { id: operationId }, undefined, provider),
+          const receipt = await withDeadline(reader.run("matchingReceipt", ...input),
             200, () => null).catch(() => null);
-          return receipt?.state === "stored" ? { ...result, state: "applied", result: receipt.result,
-            next: "原 operationId 已落库；使用原编号重试可读取同一结果，不会重复重绑。" } : result;
+          if (receipt?.state !== "stored") return result;
+          return { ...rebindResult(receipt.result, operationId), result: receipt.result, recoveredOperationId: operationId,
+            phase: result.phase, elapsedMs: result.elapsedMs };
         };
         const result = await (evidenceCommands.has(command) ? readEvidence(input, timeoutMs, timeout, onProgress) : withDeadline(
           (readCommands.has(command) ? reader : writer).submit("call", [...input, undefined, source], onProgress, timeoutMs), timeoutMs, reconcileTimeout)
           .catch((error) => { if (error.verificationCode === "ownership-timeout") return reconcileTimeout(); throw error; }));
+        if (!readCommands.has(command) && !evidenceCommands.has(command)) summaries.clear();
         const observed = inspectedEntities(command, args, result);
         if (observed && result?.[inspectionMetadata]) void writer.run("recordInspection", sessionId, observed, observedAt, provider).catch(() => {});
         return result;

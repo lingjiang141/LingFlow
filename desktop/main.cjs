@@ -63,8 +63,8 @@ else {
       mainWindow = new BrowserWindow({
         width: 1360,
         height: 900,
-        minWidth: 880,
-        minHeight: 650,
+        minWidth: 420,
+        minHeight: 340,
         title: "LingFlow",
         icon: path.join(__dirname, "tray.ico"),
         backgroundColor: "#10141d",

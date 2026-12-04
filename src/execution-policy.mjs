@@ -1,7 +1,7 @@
 export const defaultTimeouts = Object.freeze({ lightMs: 5000, evidenceMs: 60000, writeMs: 300000 });
 
 const light = new Set(["list", "messages", "inbox", "context", "guide", "schema", "operation", "scopePreview"]);
-const evidence = new Set(["inspect", "inspectPlan", "diagnoseTask", "describeDrift", "deliveryEvidence", "rebindCommittedWork", "checkStatus", "checkEvidence", "previewPlan", "governance"]);
+const evidence = new Set(["inspect", "inspectPlan", "diagnoseTask", "describeDrift", "deliveryEvidence", "rebindCommittedWork", "checkStatus", "checkEvidence", "previewPlan", "governance", "roundAcceptance"]);
 
 export function executionPolicy(config = {}, projectId) {
   config ??= {};
@@ -13,7 +13,8 @@ export function executionPolicy(config = {}, projectId) {
       if (Number.isSafeInteger(ms) && ms >= 100 && ms <= 3600000) timeouts[key] = ms;
     }
   }
-  return { timeouts, ownershipIgnores: project?.ownershipIgnores ?? config.ownershipIgnores };
+  return { timeouts, ownershipIgnores: project?.ownershipIgnores ?? config.ownershipIgnores,
+    ...(typeof project?.planningSourcesAuditOnly === "boolean" && { planningSourcesAuditOnly: project.planningSourcesAuditOnly }) };
 }
 
 export function commandTimeout(command, { timeouts }) {

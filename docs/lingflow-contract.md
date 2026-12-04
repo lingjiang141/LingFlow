@@ -46,13 +46,15 @@
   "execution": {
     "timeouts": { "lightMs": 5000, "evidenceMs": 60000, "writeMs": 300000 },
     "projects": {
-      "<项目 ID>": { "timeouts": { "writeMs": 180000 } }
+      "<项目 ID>": { "timeouts": { "writeMs": 180000 }, "planningSourcesAuditOnly": true }
     }
   }
 }
 ```
 
 轻读、证据查询和写命令分别使用对应时限。`check` 可传 `async:true`，先登记后台作业，再校验归属和运行冻结命令。用 `checkStatus {jobId}` 查状态，收到 `reused` 时查看 `reusedJobId` 对应的有效证据。累计批次保持后台执行。`summarize` 使用写命令时限。
+
+新建项目默认启用 `planningSourcesAuditOnly`。已有项目沿用原设置，`execution.projects.<项目 ID>.planningSourcesAuditOnly` 可以显式启用或关闭。启用后，新实施票在预检和派发时会把误列在 `reads` 中的 `sources.spec` 和 `sources.attempts` 转为 `contextReads`。目录读集覆盖只做审计的规划文件时，预检会提示缩小读集。主控继续在 `sources` 中指定实际规划来源，供版本和差异审计。冻结票面、真实检查输入和旧票仍遵循原有门槛。
 
 `rebindCommittedWork`、`diagnoseTask`、`deliveryEvidence` 使用状态与证据档，默认 60000ms；普通 `list` 等轻读仍为 5000ms。DSH 适配器给服务端的结构化超时回执留出传输余量。重绑超时不代表回滚或取消：回执含 `error:"timeout"`、`phase`、`elapsedMs`、`scannedFiles`、原 `operationId` 和后续查询指令；`state:"unknown"` 表示尚未确认落库，`state:"applied"` 表示已查到回执。使用完全相同的参数和 `operationId` 重试，已入库操作返回原结果及 `summary`，不重复变更基线。
 
@@ -69,6 +71,16 @@
 变更 `writes` 时按现行写集从可验证的原取红快照重算指纹，文件缺席也进入指纹。写集或读集调整会使原检查回执失效。无法核验原快照时，旧指纹保留在审计中，票据提示取红基线待确认。主控可停写后显式指定 `reviseSchedule {taskId,refreshBaseline:true,expectedHead,redBaselineHead,reason}`，其中两个提交参数均为当前 HEAD，原分支、干净暂存区与 HEAD 一致的实现范围须通过校验。随后仍由责任开发运行原票 red，取得真实断言失败。若原取红状态已不可恢复，可在主控确认归属后登记后继票。
 
 `pruneOutside:true` 可单独用于持有冻结基线的排队、暂停、试用或执行中票。结合 `refreshBaseline:true` 时须满足刷新门槛。`prunedOutside:[]` 和 `pruneOutsideReason` 表示当前没有可证明已提交且已收口的票外基线条目。
+
+若别票提交改变了原票的冻结 `reads`，主控用 `diagnoseTask` 查看每个文件对应的交付报告与 SHA-256。可重绑的文件须在同一项目、同一分支有唯一一张已到 `ready`、`trial` 或 `accepted` 的票交付了相同字节。交付时的 HEAD 须位于原基线到当前 HEAD 的提交链上，当前文件须干净且与提交内容一致。缺少文件级证据、归属冲突或涉及 `requiredArtifacts` 时，仍需核对契约。
+
+派发时把仅供参考的实现样板放入 `contextReads`，把影响运行结果的依赖列入对应检查的 `inputs`。预检会提示哪些 `reads` 尚未对应具体检查，供主控核对。
+
+已交付候选进入 `ready` 或 `trial` 后，别票修改只读文件时，`diagnoseTask` 和 `roundAcceptance` 可直接给出带文件摘要的 `confirmCommit`。主控先核对变动对各项检查的实际影响，再提交 `confirmReadDrift`。系统在原分支找到包含交付候选的提交，从该提交起列出后续差异，逐项核对原作业、完整日志和产物。`preservedChecks` 记录保留的作业编号，`rerunChecks` 列出需重验的检查。只改参考文件时，原票保留试用状态和原回执；变动命中个别检查时，沿原票补齐这些检查后再汇总。若发现未声明的真实运行依赖，主控应沿原票返工并修正相应检查输入。
+
+需要重新交付时，试用票按诊断给出的 `rework` 交回旧候选，再运行 `diagnoseTask`。主控按回执中的 `expectedBase`、`expectedHead`、`confirmPaths` 和 `confirmReadDrift` 执行 `rebindCommittedWork`。重绑保留冻结范围及仍可验证的回执。开发在新基线上补齐失效项，主控按原风险等级核验和汇总。
+
+有些项目将规格留在 Git 忽略目录，同时把它列为原票的冻结输入。如果文件在准入时已经存在，重绑会核对它在规划来源、准入基线和当前工作树中的路径与内容指纹。三者一致、期间提交未触及该路径且文件未暂存时，回执用 `unchangedPlanningSources` 记录这次核对。新增或已修改的只读文件仍需处理。
 
 在途期间不自行提交。成员用 `describeDrift` 核对提交差异，用 `report outcome=blocked` 交主控；不能自行重绑。主控显式重绑后，失效的红证据必须从原取红实现重跑，再检验新 HEAD 下的绿和完整检查。恢复原实现只操作冻结写集，不回退 Git HEAD。成员可用 `proposeOwnedDirty` 提报写集路径与原始字节 SHA-256；主控须用 `reviseSchedule` 的 `confirmOwnedDirty` 精确确认或 `rejectOwnedDirty:true` 拒绝。
 
@@ -90,7 +102,9 @@
 
 已交付票停在 `waiting_verification` 时，宿主须确认责任成员在交付后结束回合、心跳新鲜且当前空闲，排队输入、后台作业和未收口检查均已清空。主控可用 `diagnoseTask {taskId:承接票ID,supersedeConflict:原票ID}` 核对承接。仅终止旧票时使用 `abandonTask`。两条命令均记录主控、原因和停写凭据。
 
-替代后旧票为 `superseded`，退出读集、写集、检查输入及共享资源的并发占用；保留原范围、冻结契约、基线、报告、审查、检查作业和日志，通过 `inspect {taskId}`、`checkEvidence {jobId}` 仍可读取。审计记录包含主控、原因、时间和后继票。后继票同项目且未收尾，原有等待票的依赖转向后继票；后继票移除对旧票的自等待并继承旧票的其他前置，verified/accepted 门槛不会降低，存在依赖环时整次操作被拒绝。旧票不因此成为“已验收”；后继票满足其余准入条件后立即进入调度。
+旧版本已交付、当前返工版本从未派发时，可直接核对同一开发者已收取的同需求后继票。后继票已经进入 `ready` 或 `trial` 时，系统会核对其当前候选的交付报告。主控可在承接票的 `diagnoseTask` 中指定 `supersedeConflict`，查看后继写集遗漏的原票路径并逐项确认 `confirmUncoveredWrites`。这条交接路径要求旧票写集干净、没有在途检查，且后继票的依赖门槛无需改动。执行 `supersede` 会记录交接依据。`unblock` 只展示待确认的替代动作。
+
+替代后旧票为 `superseded`，退出读集、写集、检查输入及共享资源的并发占用；保留原范围、冻结契约、基线、报告、审查、检查作业和日志，通过 `inspect {taskId}`、`checkEvidence {jobId}` 仍可读取。审计记录包含主控、原因、时间和后继票。原有等待票的依赖转向同项目的后继票。仍待调度的后继票移除对旧票的自等待并继承旧票的其他前置，verified/accepted 门槛不会降低，存在依赖环时整次操作被拒绝。旧票不因此成为“已验收”；后继票满足其余准入条件后立即进入调度。
 
 仅需释放收尾票时，主控可用 `releaseSchedule {taskId,reason}`。暂停的实施票也可使用 `reviseSchedule {taskId,writes:[],reason}`，不要混传其他调度调整。两者执行相同停写和检查收口门禁，保存 `releasedScope` 快照并清空当前 writes；原票保持 paused/blocked，不再自动准入，其冻结检查也不再占用读集。`abandonTask` 同样提供在途改动承接回执。已释放票不能再次释放、confirmCommit 或 rebindCommittedWork；诊断发现原写集仍有改动时分类为 `controller-takeover-risk`，直接返回含 ownedDirty 的承接参数。
 

@@ -11,7 +11,7 @@ async function setup(t) {
   const f = await fixture(t);
   const role = f.roles.find(item => item.kind === "controller");
   const events = [], listeners = new Map(), prompts = [];
-  const agent = { id: role.name, status: "idle", inbox: { nextTurn: [], nextStep: [] },
+  const agent = { id: role.name, status: "idle", jobs: 0, inbox: { nextTurn: [], nextStep: [] },
     session: { snapshotEvents: () => events } };
   const observe = createDshTelemetry({ on: (name, listener) => listeners.set(name, listener) });
   let now = Date.now();
@@ -22,13 +22,13 @@ async function setup(t) {
   };
   const relayOptions = {
     file: path.join(f.dir, "controller-turn-ledger.json"),
-    agents: new Map([[agent.id, agent]]), activeJobs: () => 0, observe,
+    agents: new Map([[agent.id, agent]]), activeJobs: () => agent.jobs, observe,
     api: (action, args) => action === "valid" ? f.wf.validWake(args.wakeId, args.sessionId, args.generation) :
       f.wf.acknowledge(args.wakeId, args.sessionId, "dsh", args.delivery),
     controller: { prompt(input) { prompts.push(input); return { accepted: true }; } },
   };
   const heartbeat = () => f.wf.heartbeat(f.roles.map(member => member.id === role.id ? {
-    id: agent.id, state: agent.status, jobs: 0, pending: agent.inbox.nextTurn.length + agent.inbox.nextStep.length,
+    id: agent.id, state: agent.status, jobs: agent.jobs, pending: agent.inbox.nextTurn.length + agent.inbox.nextStep.length,
     telemetry: observe(agent), ...createRelay(relayOptions).pendingInput(agent),
   } : { id: member.name, state: "idle", jobs: 0, pending: 0 }), now).deliveries.filter(wake => wake.sessionId === agent.id);
   const notice = (index) => f.store.change(s => {
@@ -60,6 +60,37 @@ test("controller returns accumulate across a turn and compaction, then queue onc
   assert.equal(wakes.length, 1);
   assert.deepEqual(wakes[0].noticeIds, reports);
   assert.ok(reports.every(id => f.store.read().notices.some(n => n.id === id && !n.readAt)));
+  await relay.accept(wakes);
+  await relay.accept(f.heartbeat());
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.prompts[0].mode, "queue");
+});
+
+test("a DSH background job does not strand returns after a confirmed controller turn end", async t => {
+  const f = await setup(t);
+  const relay = createRelay(f.relayOptions);
+  f.agent.jobs = 1;
+  f.agent.status = "running";
+  f.emit("turn/start", 1);
+  const reportId = f.notice(1);
+  f.call("Dev", "question", { taskId: f.taskId, text: "等待主控选择", blocking: true });
+  const alert = f.store.change(s => f.wf.notice(s, f.role.id, "patrol-alert:fixture", "成员回合异常结束", f.taskId));
+  assert.deepEqual(f.heartbeat(), []);
+  f.agent.status = "idle";
+  f.emit("turn/end", 0);
+  assert.deepEqual(f.heartbeat(), []);
+  f.emit("turn/end", 1);
+  f.agent.inbox.nextTurn.push({ id: "next-user-input", source: { kind: "user" } });
+  assert.deepEqual(f.heartbeat(), []);
+  f.agent.inbox.nextTurn.shift();
+  f.emit("turn/start", 2);
+  assert.deepEqual(f.heartbeat(), []);
+  f.emit("turn/end", 2);
+  const wakes = f.heartbeat();
+  assert.equal(wakes.length, 1, "a matched idle turn end should release the accumulated notices");
+  assert.ok(wakes[0].payloadNoticeIds.includes(reportId));
+  assert.ok(wakes[0].payloadNoticeIds.includes(alert.id));
+  assert.match(wakes[0].text, /等待主控选择/);
   await relay.accept(wakes);
   await relay.accept(f.heartbeat());
   assert.equal(f.prompts.length, 1);

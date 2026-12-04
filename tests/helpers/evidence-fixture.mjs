@@ -65,7 +65,7 @@ export async function fixture(t, marker = "AssertionError", options = {}) {
     title: "New test", description: "New assertion", risk: options.risk ?? "high", riskReason: "critical behavior",
     ...(options.riskItems !== undefined && { riskItems: options.riskItems }),
     writes: options.testOnly ? [testFile] : ["implementation.cjs", testFile],
-    reads: options.testOnly ? ["implementation.cjs"] : [], ownedDirty: Object.keys(options.ownedDirty ?? {}),
+    reads: options.reads ?? (options.testOnly ? ["implementation.cjs"] : []), ownedDirty: Object.keys(options.ownedDirty ?? {}),
     verification: { testWrites: [testFile], checks, ...(options.browserE2E && {browserE2E:options.browserE2E}), acceptance: [{ id: "AC1", text: "new behavior" }] },
   }] });
   const taskId = plan.tasks[0].taskId;

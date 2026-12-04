@@ -21,6 +21,8 @@ function alive(pid) {
 export function startCheckRunner(workflow, dataDir) {
   const directory = path.resolve(dataDir, "checks");
   const running = new Map();
+  const consumedResults = new Map();
+  let active = new Map(), timer;
   const rootFor = (id) => path.join(directory, id);
   function launch(job) {
     const root = rootFor(job.id);
@@ -46,38 +48,54 @@ export function startCheckRunner(workflow, dataDir) {
   }
 
   function poll() {
-    for (const job of workflow.activeChecks()) {
-      const root = rootFor(job.id);
-      try {
-        if (job.state === "queued") {
-          const claim = workflow.claimCheck(job.id);
-          if (claim) launch(claim);
-          continue;
+    timer = undefined;
+    try {
+      for (const id of active.keys()) {
+        const job = active.get(id);
+        if (!job) continue;
+        const root = rootFor(job.id);
+        try {
+          if (job.state === "queued") {
+            const claim = workflow.claimCheck(job.id);
+            if (claim) launch(claim);
+            continue;
+          }
+          const file = path.join(root, "result.json");
+          if (existsSync(file)) {
+            const result = readFileSync(file, "utf8");
+            if (consumedResults.get(id) !== result) {
+              workflow.finishCheck(id, JSON.parse(result), path.join(root, "output.txt"));
+              if (active.has(id)) consumedResults.set(id, result);
+            }
+            continue;
+          }
+          if (job.state === "uncertain") continue;
+          const owner = read(path.join(root, "running.json"));
+          const elapsed = Date.now() - job.startedAt;
+          const aliveEnough = elapsed <= job.check.timeoutMs + 30000 && (running.has(id) || (owner && alive(owner.pid)));
+          if (!aliveEnough && elapsed > 10000) workflow.finishCheck(id, { uncertain: true }, null);
+        } catch (error) {
+          // Missing or unreadable receipts never authorize another execution.
+          if (active.get(id)?.state === "launching" && Date.now() - (job.startedAt ?? Date.now()) > 10000)
+            workflow.finishCheck(id, { uncertain: true, launchError: error.message }, null);
         }
-        const result = read(path.join(root, "result.json"));
-        if (result) {
-          workflow.finishCheck(job.id, result, path.join(root, "output.txt"));
-          continue;
-        }
-        const owner = read(path.join(root, "running.json"));
-        const elapsed = Date.now() - job.startedAt;
-        const aliveEnough =
-          elapsed <= job.check.timeoutMs + 30000 &&
-          (running.has(job.id) || (owner && alive(owner.pid)));
-        if (!aliveEnough && elapsed > 10000)
-          workflow.finishCheck(job.id, { uncertain: true }, null);
-      } catch (error) {
-        // A missing or unreadable receipt is never evidence to retry execution.
-        if (Date.now() - (job.startedAt ?? Date.now()) > 10000)
-          workflow.finishCheck(
-            job.id,
-            { uncertain: true, launchError: error.message },
-            null,
-          );
       }
+    } finally {
+      if (active.size && !timer) timer = setTimeout(poll, 350).unref();
     }
   }
-  const timer = setInterval(poll, 350);
-  timer.unref();
-  return () => clearInterval(timer);
+  const unsubscribe = workflow.observeActiveChecks(jobs => {
+    const immediately = !active.size || jobs.some(job => job.state === "queued" && active.get(job.id)?.state !== "queued");
+    active = new Map(jobs.map(job => [job.id, job]));
+    for (const id of consumedResults.keys()) if (!active.has(id)) consumedResults.delete(id);
+    if (immediately || !active.size) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (active.size && !timer) timer = setTimeout(poll, immediately ? 0 : 350).unref();
+  });
+  return () => {
+    unsubscribe();
+    clearTimeout(timer);
+  };
 }

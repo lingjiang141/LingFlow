@@ -82,3 +82,32 @@ test('probe receipts require an expected nonzero exit, expected output and real 
   const dependency="Error: Cannot find module 'missing seam'\n    at [eval]:1:7";
   assert.equal(checkEvidenceFacts(check,{...receipt,environmentFailure:true,environmentFailureReason:'failed-before-tests'},dependency).environmentFailure,undefined);
 });
+
+test("truncated full output reports observed case timeouts without inferring a competing job", async t => {
+  const f = await fixture(t);
+  const check = { id: "full", stage: "full", argv: ["npm", "test"], expectedExit: 0 };
+  const file = path.join(f.dir, "timed-out-cases.txt");
+  for (const [errors, expected] of [
+    ["Test timed out in 30000ms\nHook timed out in 30000ms", "test-case-timeouts"],
+    ["incomplete output", "evidence-missing"],
+  ]) {
+    const output = "Running 10 tests\n" + errors;
+    writeFileSync(file, output);
+    const receipt = { id: "timed-cases", exitCode: 1, truncated: true, startedAt: 1000, finishedAt: 53000,
+      outputHash: createHash("sha256").update(output).digest("hex") };
+    const result = { state: "failed", receipt, output: file };
+    f.wf.classifyCheck({ id: receipt.id, taskId: f.taskId, check }, result);
+    assert.equal(result.classification, expected);
+    assert.equal(result.state, "failed");
+    if (expected === "test-case-timeouts") {
+      assert.equal(result.nextAction.args.jobId, receipt.id);
+      // A pre-upgrade receipt retains its recorded classification on disk.
+      f.store.change(s => s.checkJobs.push({ id: receipt.id, projectId: s.tasks[0].projectId, taskId: f.taskId,
+        check, state: "failed", classification: "evidence-missing", receipt, output: file }));
+      const evidence = f.call("Lead", "checkEvidence", { jobId: receipt.id });
+      assert.equal(evidence.currentDiagnosis.classification, expected);
+      assert.equal(evidence.currentDiagnosis.timeoutMentions, 2);
+      assert.equal(f.store.read().checkJobs.at(-1).classification, "evidence-missing");
+    }
+  }
+});

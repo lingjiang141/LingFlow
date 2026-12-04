@@ -1,4 +1,4 @@
-import { turnBlocksDelivery } from "./wake-policy.mjs";
+import { roleWakeJobBlockReason, turnInProgress } from "./wake-policy.mjs";
 
 export const WAKE_LOST_MS = 120000;
 const maxLosses = 3;
@@ -8,8 +8,9 @@ export const handoffAge = (wake, now) => Math.max(0, now - (wake.handedOffAt ?? 
 export const wakeGeneration = wake => wake.generation ?? wake.deliveryRetry ?? 0;
 export const selfDiagnosticNotice = notice => notice.selfDiagnostic === true || /^wake-(stuck|abandoned):/.test(notice.key);
 export const wakeRecipientBusy = (role, now) => role?.bridgePresent !== false && now - role?.connectedAt < 15000 &&
-  (role.state === "running" || role.pending > 0 || Boolean(role.pendingInputFingerprint) || role.jobs > 0 ||
-    turnBlocksDelivery(role.observation));
+  (role.state === "running" || role.pending > 0 || Boolean(role.pendingInputFingerprint) ||
+    roleWakeJobBlockReason(role) === "background-jobs" ||
+    turnInProgress(role.observation));
 
 export function normalizeWake(wake, now) {
   wake.noticeIds ??= [];

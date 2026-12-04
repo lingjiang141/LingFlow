@@ -43,14 +43,19 @@ export class PetAnimator {
     if (generation !== this.generation) { bitmap.close(); throw Error("Animation request replaced"); }
     return { bitmap, animation, character: character.id, crop: cropBounds(bitmap, animation) };
   }
-  async setMode(characterId, viewing) {
-    if (this.character?.id === characterId && this.viewing === viewing) return;
+  async setMode(characterId, viewing, mood = null) {
+    const moodChanged = this.mood !== mood;
+    this.mood = mood;
+    if (this.character?.id === characterId && this.viewing === viewing) {
+      if (moodChanged && !this.viewing && this.current && !this.next) this.prefetch(this.generation);
+      return;
+    }
     const generation = ++this.generation;
     cancelAnimationFrame(this.raf);
     this.next?.bitmap.close(); this.next = null;
     this.character = this.catalog.characters.find(character => character.id === characterId);
     this.viewing = viewing;
-    const action = viewing ? this.character.animations.find(action => action.id === this.character.coding) : chooseIdle(this.character, null, Math.random, true);
+    const action = viewing ? this.character.animations.find(action => action.id === this.character.coding) : chooseIdle(this.character, null, Math.random, true, this.mood);
     try {
       const loaded = await this.load(this.character, action);
       if (generation !== this.generation) { loaded.bitmap.close(); return; }
@@ -65,10 +70,10 @@ export class PetAnimator {
   prefetch(generation) {
     if (this.viewing) return;
     const character = this.character;
-    const target = chooseIdle(character, this.current.animation.id);
+    const target = chooseIdle(character, this.current.animation.id, Math.random, false, this.mood);
     void this.load(character, target).catch(error => {
       if (generation !== this.generation) throw error;
-      return this.load(character, chooseIdle(character, this.current?.animation.id, Math.random, true));
+      return this.load(character, chooseIdle(character, this.current?.animation.id, Math.random, true, this.mood));
     })
       .then(next => { if (generation !== this.generation) next.bitmap.close(); else this.next = next; }).catch(() => {});
   }
@@ -88,7 +93,7 @@ export class PetAnimator {
       const context = this.canvas.getContext("2d"); context.setTransform(ratio, 0, 0, ratio, 0, 0); context.clearRect(0, 0, 184, 170);
       context.imageSmoothingEnabled = true; context.imageSmoothingQuality = "high";
       const subject = crop.subject ?? { centerX: crop.x + crop.width / 2, bottom: crop.y + crop.height, height: crop.height };
-      const scale = 128 / (this.character?.referenceHeight ?? subject.height);
+      const scale = 128 / (animation.referenceHeight ?? this.character?.referenceHeight ?? subject.height);
       const dx = 92 + (crop.x - subject.centerX) * scale;
       let dy = 162 + (crop.y - subject.bottom) * scale;
       const subjTop = dy + (subject.bottom - subject.height - crop.y) * scale;

@@ -18,9 +18,13 @@ import cp from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { existsSync } from 'node:fs';
-import { workerData } from 'node:worker_threads';
+import { parentPort, workerData } from 'node:worker_threads';
 import path from 'node:path';
 if (workerData && !workerData.readOnly) {
+  parentPort.on('message', ({ method, args }) => {
+    if (method === 'call' && args[1] === 'rebindCommittedWork' && existsSync(path.join(workerData.dataDir, 'delay-replay')))
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
+  });
   const exec = cp.execFileSync;
   const read = fs.readFileSync;
   let delayed = false;
@@ -102,9 +106,15 @@ if (process.argv[2] === "probe") {
       await delay(100);
     }
     assert.equal(receipt.state, "stored");
+    if (fingerprintTimeout) writeFileSync(path.join(f.dir, "delay-replay"), "1");
     const replay = await call("rebindCommittedWork", args, "same-rebind");
     assert.equal(replay.state, "applied");
     assert.deepEqual(replay.summary, receipt.result.summary);
+    assert.equal(replay.error, undefined);
+    if (fingerprintTimeout) {
+      const changed = await app.workflow.call("Lead", "rebindCommittedWork", { ...args, reason: "different request" }, "same-rebind");
+      assert.equal(changed.state, "unknown");
+    }
     assert.equal((await app.workflow.snapshot()).tasks[0].scheduleHistory.length, 1);
     console.log(JSON.stringify({ mode: process.argv[3], elapsedMs, state: result.state, phase: result.phase,
       scannedFiles: replay.scannedFiles, replay: replay.state, history: 1 }));

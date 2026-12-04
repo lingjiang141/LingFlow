@@ -1,6 +1,7 @@
-import { requiredArguments } from './command-arguments.mjs';
+import { requiredArguments, textLengthLimit } from './command-arguments.mjs';
+import { requiresRiskReview } from './review-contract.mjs';
 
-const reads = new Set(['guide','list','governance','context','inbox','messages','operation','schema','inspect','diagnoseTask','describeDrift','deliveryEvidence','checkEvidence','checkStatus','inspectPlan','scopePreview','previewPlan','cacheDiagnostics','buildCache']);
+const reads = new Set(['guide','list','governance','context','inbox','messages','operation','schema','inspect','diagnoseTask','describeDrift','deliveryEvidence','checkEvidence','checkStatus','inspectPlan','roundAcceptance','scopePreview','previewPlan','cacheDiagnostics','buildCache']);
 export const writeCommands = Object.keys(requiredArguments).filter(name => !reads.has(name));
 export function operationIdIssue(command, id, { force = false } = {}) {
   if (!force && !writeCommands.includes(command)) return null;
@@ -11,15 +12,51 @@ export function operationIdIssue(command, id, { force = false } = {}) {
     example: command === 'summarize' ? summarizeExample : {command,operationId:'<stable-operation-id>',args:Object.fromEntries((requiredArguments[command]??[]).map(field=>[field,'<'+field+'>']))},
     remedy: '为这次写操作填写非空 operationId（不超过160字符）；相同 command/args 重试沿用原 id，内容改变时使用新 id。' };
 }
-export function commandSignature(command) {
+export function summaryRequirements(task) {
+  const implementation = Boolean(task.verification);
+  const dimensions = implementation && task.risk !== "high";
+  const report = task.reports?.findLast(row => row.revision === task.revision && row.candidate === task.candidate);
+  return { candidate: implementation, acceptance: implementation, limits: implementation, dimensions,
+    testReview: dimensions && Boolean((report?.manifest?.testChanges ?? task.verification.testWrites)?.length),
+    riskNote: requiresRiskReview(task) };
+}
+
+function summarizeSignature(task) {
+  const fields = {
+    candidate: { type: 'string', requiredWhen: '实施票，取当前已交付候选' },
+    acceptance: { type: 'array', requiredWhen: '实施票，逐项覆盖本票冻结的验收条款', each: { id: '<AC-id>', evidence: '实际核对结果', checkIds: ['<check-id>'] } },
+    limits: { type: 'string', minLength: 1, maxLength: textLengthLimit, nonWhitespace: true, requiredWhen: '所有实施票' },
+    testReview: { type: 'string', minLength: 1, maxLength: 16000, requiredWhen: '非高风险实施票且报告中有既有测试改动；旧报告按冻结 testWrites 核对' },
+    riskNote: { type: 'string', minLength: 1, maxLength: 8000, requiredWhen: '采用冻结风险条目契约的高风险票' },
+    dimensions: { requiredWhen: '低、中风险实施票；高风险由独立审查者核对三维', keys: ['requirements', 'implementation', 'system'],
+      each: { state: 'pass | issues | unverified', note: '核对开发报告的独立说明', checkIds: ['<check-id>'] } },
+  };
+  const example = structuredClone(summarizeExample);
+  if (task) {
+    example.args.taskId = task.id;
+    const decision = example.args.decision;
+    decision.candidate = task.candidate ?? '<candidate>';
+    if (task.verification) {
+      const checks = task.verification.checks.filter(check => ['full', 'independent', 'controller'].includes(check.stage));
+      decision.acceptance = task.verification.acceptance.map(ac => ({ id: ac.id, evidence: '填写实际核对结果',
+        checkIds: checks.filter(check => check.covers.includes(ac.id)).map(check => check.id) }));
+      for (const item of Object.values(decision.dimensions)) item.checkIds = checks.filter(check => check.stage === 'full').map(check => check.id);
+    }
+    for (const [name, required] of Object.entries(summaryRequirements(task))) {
+      fields[name].required = required;
+      if (!required) delete decision[name];
+    }
+    if (!Object.keys(decision).length) delete example.args.decision;
+  }
+  return { fields: Object.fromEntries(Object.entries(fields).map(([name, value]) => ['decision.' + name, value])), example,
+    ...(task && { taskId: task.id, risk: task.risk }), optional: { taskId: '按原票的风险等级与交付报告生成必填字段和示例' } };
+}
+
+export function commandSignature(command, task) {
   if (!Object.hasOwn(requiredArguments, command)) throw Error('未知命令：' + command);
   const signature = { command, required: Object.hasOwn(requiredArguments, command) ? requiredArguments[command] : [], operationId: { required: writeCommands.includes(command), type: 'string', maxLength: 160,
     retry: '同一内容重试必须沿用同一 id' } };
-  if (command === 'summarize') Object.assign(signature, { fields: { 'decision.testReview': { type: 'string', minLength: 1, maxLength: 16000,
-    requiredWhen: '原需主控核对的报告 manifest.testChanges 非空' },
-    'decision.riskNote': { type: 'string', maxLength: 8000, requiredWhen: '有冻结风险条目的新高风险票' },
-    'decision.dimensions': { requiredWhen: '非高风险实施票', keys: ['requirements', 'implementation', 'system'],
-      each: { state: 'pass | issues | unverified', note: '核对开发报告的独立说明', checkIds: ['<check-id>'] } } }, example: summarizeExample });
+  if (command === 'summarize') Object.assign(signature, summarizeSignature(task));
   if (command === 'review') signature.optional = { recheckCandidate: '仅原审查者在主控修订探针后核对同一候选的契约异议',
     leadCheckRevisionId: '复核时从 diagnoseTask 或修订回执复制当前探针修订记录编号',
     riskAssessment: [{ id: '<risk-id>',
@@ -43,11 +80,23 @@ export function commandSignature(command) {
     outcomes: ["applied", "confirmation-required", "blocked"], fields: ["chosen", "result", "remainingBlockers", "nextAction"] });
   if (command === "accept") Object.assign(signature, { roles: ["ui", "controller"], state: "trial",
     evidence: "当前候选的实际用户试用结论", records: ["acceptedBy", "candidate", "at"] });
-  if (command === "closeRound") Object.assign(signature, { roles: ["ui", "controller"], state: "trial",
-    evidence: "用户对整轮最终版本的实际试用结论", reason: "本轮候选漂移的成因",
-    optional: { confirmDrift: "布尔值，须显式为 true 才可验收漂移票", projectId: "主控默认本项目，工作台可按 planId 或唯一项目推导",
-      planId: "只处理此计划的试用票，省略时处理本项目全部试用票" },
-    outcomes: ["accepted", "partial", "blocked"], gitWrites: false });
+  if (command === "rebindCommittedWork") Object.assign(signature, { role: "controller", gitWrites: false,
+    optional: {
+      confirmReadDrift: "按 diagnoseTask 确认已提交的别票交付版本，形如 {相对路径: 原始字节 SHA-256}",
+      confirmOwnedDirty: "写集内未提交文件的路径与 SHA-256",
+      confirmReadPromotion: "从准入读集扩入写集的路径数组",
+      confirmRecordedBaseline: "已入库冻结规划记录的路径与 SHA-256",
+    },
+    preconditions: ["已暂停或待重准入且无候选", "同分支快进", "按诊断精确确认变更", "无冲突写入或未完成检查"],
+  });
+  if (command === "roundAcceptance") Object.assign(signature, { roles: ["ui", "controller"], readOnly: true,
+    outcomes: ["in_progress", "ready", "blocked", "accepted", "empty"], fields: ["pending", "skipped", "steps", "drifted", "reviewId"],
+    skipped: ["taskId", "ticketKey", "cause", "detail", "reason", "nextAction"] });
+  if (command === "closeRound") Object.assign(signature, { roles: ["ui", "controller"],
+    scope: "requirementId（兼容 planId 定位其所属需求），含本轮历次派发与补票",
+    reviewId: "用户试用的 roundAcceptance 清单标识", evidence: "用户对整轮最终版本的实际试用结论",
+    optional: { confirmDrift: "清单存在漂移票时须显式为 true，并用 reason 记录漂移成因", projectId: "可核对所属项目" },
+    outcomes: ["accepted", "blocked"], gitWrites: false });
   if (command === "question") signature.optional = { blocking: "布尔值，默认 false，作用域由提问者的角色决定" };
   if (command === "answer") signature.optional = { resume: "布尔值，默认 true，安全时恢复暂停中的原开发责任" };
   if (command === "message") signature.optional = { roleId: "主控直达的同项目角色", replyTo: "本人收到且可核实发件人的消息或通知 ID" };
@@ -56,7 +105,8 @@ export function commandSignature(command) {
     receipt: "先回 pending，宿主对账后从 list.roles[].lastInputDrop 查取消结果及输入 ID" });
   if (command === "report") signature.optional = { specVersion: "派发或当前 spec 版本，例如 v2" };
   if(command==='confirmCommit')Object.assign(signature,{role:'controller',gitWrites:false,
-    optional:{partition:{peerTaskId:'已停写的另一张票 ID',proof:'describeDrift 的分区证明'}},
+    optional:{partition:{peerTaskId:'已停写的另一张票 ID',proof:'describeDrift 的分区证明'},
+      confirmReadDrift:'复制诊断提供的文件路径与 SHA-256。确认未列入对应 inputs 的变更只供参考；rerunChecks 列出仍需重验的检查。'},
     preconditions:['已交付候选','提交与候选输入指纹完全等价','原检查仍有效','无未完成检查','冻结分支与祖先关系有效','paths 精确匹配提交重叠范围'],
     preserves:['candidate','reports','checkJobs','dependencies','dependencyReceipts','state']});
   if(command==='cacheDiagnostics')Object.assign(signature,{window:'last24h',readOnly:true,
@@ -71,7 +121,7 @@ export function commandSignature(command) {
 export const summarizeExample = {
   command: 'summarize', operationId: 'summarize-<unique-id>', args: { taskId: '<taskId>', instructions: '按已批准验收条款试用',
     decision: { candidate: '<candidate>', acceptance: [{ id: '<AC-id>', evidence: '填写实际核对结果', checkIds: ['<full-check-id>'] }],
-      limits: '填写实际剩余限制', testReview: '纯新增 +77/-0，未削弱既有断言，整文件回归 15 passed',
+      limits: '填写实际剩余限制', riskNote: '填写冻结风险条目及独立审查结论', testReview: '填写实际测试差异、保留的断言和回归结果',
       dimensions: Object.fromEntries(['requirements', 'implementation', 'system'].map(name =>
         [name, { state: 'pass', note: '填写该维实际对照的报告内容、候选差异和核对结果', checkIds: ['<full-check-id>'] }])) } },
 };

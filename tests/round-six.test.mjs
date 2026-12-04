@@ -1,12 +1,88 @@
-import { reviewedDimensions } from "./helpers/evidence-fixture.mjs";
+import { reviewedDimensions, reviewedRisk, versionedSpec } from "./helpers/evidence-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
 import { fixture } from "./helpers/evidence-fixture.mjs";
 import { ownerStatus, recoveryHint } from "../src/owner-status.mjs";
 
 const dimensions = Object.fromEntries(["requirements", "implementation", "system"]
   .map(axis => [axis, { state: "pass", evidence: "实际核对", checkIds: ["full"] }]));
 const taskOf = f => f.store.read().tasks[0];
+
+test("new projects audit planning sources without blocking independent code review", async t => {
+  const f = await fixture(t, "AssertionError", { initialFiles: { "data.txt": "original actual check input" } });
+  const original = taskOf(f);
+  f.store.change(state => { state.tasks = []; });
+  mkdirSync(path.join(f.root, ".scratch/assessment"), { recursive: true });
+  const sources = { spec: ".scratch/assessment/spec.md", attempts: ".scratch/assessment/planned-attempts.md", tickets: "tickets.md" };
+  f.put(sources.spec, versionedSpec("Original planning"));
+  f.put(sources.attempts, "original ordering");
+  f.git("add", "--", sources.spec, sources.attempts);
+  f.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "planning sources");
+
+  const checks = ["red", "green", "full"].map(stage => ({ id: stage, stage, argv: ["node", f.testFile],
+    inputs: [f.testFile, "implementation.cjs", "data.txt"], covers: ["AC1"],
+    ...(stage === "red" && { expectedOutput: "AssertionError" }) }));
+  const ticket = { key: "NEW-PLAN", developerId: original.developerId, writes: original.writes, risk: "high",
+    title: "New behavior", description: "Implement the frozen AC", riskReason: "critical behavior",
+    reads: ["data.txt", sources.spec, sources.attempts], verification: { ...original.verification, checks } };
+  const plan = entry => ({ requirementId: original.requirementId, sources, tickets: [entry] });
+  const preview = (entry = ticket) => f.call("Lead", "previewPlan", plan(entry));
+  assert.equal(f.store.read().projects[0].planningSourcesAuditOnly, true);
+  f.wf.execution = { projects: { [original.projectId]: { planningSourcesAuditOnly: false } } };
+  assert.deepEqual(preview().tickets[0].reads, [...ticket.reads].sort());
+  f.wf.execution = {};
+  const proposed = preview();
+  assert.deepEqual(proposed.tickets[0].reads, ["data.txt"]);
+  assert.deepEqual(proposed.tickets[0].contextReads, [sources.attempts, sources.spec]);
+  assert.ok(proposed.warnings.some(warning => warning.kind === "planning-reads-moved-to-context"));
+  assert.equal(preview({ ...ticket, reads: [".scratch/assessment"] }).violations[0].path, "tickets[NEW-PLAN].reads");
+  const withDeclaredInput = preview({ ...ticket, verification: { ...ticket.verification,
+    checks: checks.map(check => ({ ...check, inputs: [...check.inputs, sources.spec] })) } });
+  assert.ok(withDeclaredInput.tickets[0].reads.includes(sources.spec));
+  assert.ok(withDeclaredInput.tickets[0].verification.checks.every(check => check.inputs.includes(sources.spec)));
+
+  f.store.change(state => { delete state.projects[0].planningSourcesAuditOnly; });
+  assert.deepEqual(preview().tickets[0].reads, [...ticket.reads].sort());
+  f.wf.execution = { projects: { [original.projectId]: { planningSourcesAuditOnly: true } } };
+  assert.deepEqual(preview().tickets[0].reads, proposed.tickets[0].reads);
+  f.wf.execution = {};
+  f.store.change(state => { state.projects[0].planningSourcesAuditOnly = true; });
+
+  const { tasks: [{ taskId }] } = f.call("Lead", "dispatchPlan", plan(ticket));
+  assert.deepEqual(taskOf(f).reads, proposed.tickets[0].reads);
+  assert.deepEqual(taskOf(f).contextReads, proposed.tickets[0].contextReads);
+  f.put(f.testFile, "require('node:assert/strict').equal(require('../implementation.cjs'),'new');");
+  assert.equal((await f.run("red", false, "Dev", taskId)).state, "passed");
+  f.put("implementation.cjs", "module.exports='new';");
+  for (const stage of ["green", "full"]) {
+    const job = await f.run(stage, false, "Dev", taskId);
+    assert.equal(job.state, "passed");
+    assert.ok(job.files.includes("data.txt"));
+    assert.ok(!job.files.some(file => proposed.tickets[0].contextReads.includes(file)));
+  }
+
+  const args = { taskId, dimensions };
+  const { candidate } = f.call("Dev", "report", { ...args, summary: "实现和验证完成" });
+  f.put(sources.spec, versionedSpec("Revised planning").replace("v1", "v2"));
+  f.put(sources.attempts, "updated ordering");
+  f.git("add", "--", sources.spec);
+  const finding = f.call("Lead", "diagnoseTask", { taskId });
+  assert.deepEqual(finding.specVersion, { dispatched: "v1", current: "v2" });
+  assert.deepEqual(finding.sourceNotes.map(note => note.file).sort(), [sources.attempts, sources.spec]);
+  f.wf.heartbeat(f.roles.map(role => ({ id: role.name, state: "idle", pending: 0, jobs: 0 })));
+  const review = { ...args, candidate, verdict: "pass", findings: "核对冻结候选与真实检查", riskAssessment: reviewedRisk };
+
+  f.put(sources.tickets, "modified frozen ticket");
+  assert.throws(() => f.call("Review", "review", review), /冻结票面已变化/);
+  f.put(sources.tickets, "approved");
+  f.put("data.txt", "changed actual check input");
+  assert.throws(() => f.call("Review", "review", review), /data\.txt|候选输入已变化/);
+  f.put("data.txt", "original actual check input");
+  assert.equal(f.call("Review", "review", review).state, "stored");
+  assert.equal(taskOf(f).candidate, candidate);
+});
 
 test("A: state-inapplicable recovery returns concrete commands", async t => {
   const f = await fixture(t);

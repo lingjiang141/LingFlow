@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fixture } from "./helpers/evidence-fixture.mjs";
+import { fixture, reviewedRisk } from "./helpers/evidence-fixture.mjs";
 import { dshWakeSummary, wakeSummary } from "../src/wake-card.mjs";
 import { WAKE_LOST_MS } from "../src/wake-state.mjs";
 
@@ -9,6 +9,64 @@ const heartbeat = (f, now = Date.now(), changes = {}) => f.wf.heartbeat(f.roles.
   id: role.name, state: "idle", jobs: 0, pending: 0, ...changes[role.name],
 })), now).deliveries;
 const broadcasts = notices => notices.filter(notice => /^(preflight-ready|dependency-ready):/.test(notice.key));
+
+test("a successful summary stops retrying the unread review result", async t => {
+  const f = await fixture(t);
+  f.wf.execution = { wakeCoalesceMs: 0 };
+  const args = { taskId: f.taskId };
+  f.put(f.testFile, "require('node:assert/strict').equal(require('../implementation.cjs'), 'new');");
+  assert.equal((await f.run("red")).state, "passed");
+  f.put("implementation.cjs", "module.exports = 'new';");
+  for (const check of ["green", "full"]) assert.equal((await f.run(check)).state, "passed");
+  const dimensions = Object.fromEntries(["requirements", "implementation", "system"].map(axis =>
+    [axis, { state: "pass", evidence: "核对冻结范围与实际断言", checkIds: ["full"] }]));
+  const { candidate } = f.call("Dev", "report", { ...args, summary: "检查均已通过", dimensions });
+  heartbeat(f);
+  assert.equal(f.call("Review", "review", { ...args, candidate, verdict: "pass", findings: "独立审查通过",
+    dimensions, riskAssessment: reviewedRisk }).state, "stored");
+  const review = f.store.read().notices.find(notice => notice.roleId === lead(f).id && notice.key.startsWith("review:"));
+  const wake = heartbeat(f).find(item => item.payloadNoticeIds?.includes(review.id));
+  assert.ok(wake);
+  assert.match(wake.text, /独立审查通过/);
+  f.wf.acknowledge(wake.id, "Lead", "dsh", { generation: wake.generation });
+  const handoff = f.store.read().wakes.find(item => item.id === wake.id).handedOffAt;
+  assert.equal(f.call("Lead", "summarize", { ...args, instructions: "按票面试用", decision: {
+    candidate, acceptance: [{ id: "AC1", evidence: "核对审查与完整检查", checkIds: ["full"] }],
+    limits: "隔离验证", riskNote: "核对审查已覆盖风险",
+  } }).state, "awaiting_user");
+  assert.equal(f.store.read().wakes.find(item => item.id === wake.id).state, "consumed");
+  const later = handoff + WAKE_LOST_MS + 1;
+  assert.ok(!heartbeat(f, later).some(item => item.payloadNoticeIds?.includes(review.id)),
+    "unread review for a summarized candidate must not be sent again");
+  assert.equal(f.store.read().notices.find(item => item.id === review.id).readAt, null);
+  f.store.change(s => f.wf.notice(s, lead(f).id, "message:after-summary", "仍需主控处理的独立消息"));
+  const next = heartbeat(f, later + 1).find(item => item.roleId === lead(f).id);
+  assert.match(next.text, /团队消息/);
+  assert.doesNotMatch(next.text, /独立审查通过/);
+  const preserved = f.call("Lead", "inbox").notices.find(item => item.id === review.id);
+  assert.ok(preserved);
+  assert.equal(preserved.actionable, false);
+});
+
+test("legacy review results for summarized tickets stop waking without hiding newer work", async t => {
+  const f = await fixture(t);
+  f.wf.execution = { wakeCoalesceMs: 0 };
+  const now = Date.now();
+  const review = f.store.change(s => f.wf.notice(s, lead(f).id, "review:legacy-candidate", "审查通过", f.taskId));
+  const wake = heartbeat(f, now + 1).find(item => item.payloadNoticeIds?.includes(review.id));
+  assert.ok(wake);
+  f.wf.acknowledge(wake.id, "Lead", "dsh", { generation: wake.generation });
+  const other = f.store.change(s => {
+    Object.assign(s.tasks.find(task => task.id === f.taskId), { state: "trial", summarizedAt: now - 5000 });
+    return f.wf.notice(s, lead(f).id, "message:new-evidence", "新消息需要回复");
+  });
+  const next = heartbeat(f, now + WAKE_LOST_MS + 20).find(item => item.roleId === lead(f).id);
+  assert.ok(next?.payloadNoticeIds.includes(other.id));
+  assert.ok(!next.payloadNoticeIds.includes(review.id));
+  const stored = f.store.read().notices.find(item => item.id === review.id);
+  assert.ok(stored.workConfirmedAt >= now);
+  assert.equal(stored.readAt, null);
+});
 
 test("lost controller wakes retry without notifying the controller about itself", async t => {
   const f = await fixture(t);

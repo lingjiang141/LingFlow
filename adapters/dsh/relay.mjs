@@ -8,7 +8,7 @@ import {
 import { dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { activeDshJobs } from "./telemetry.mjs";
-import { turnBlocksDelivery } from "../../src/wake-policy.mjs";
+import { stalledTurnId, turnInProgress, wakeJobBlockReason } from "../../src/wake-policy.mjs";
 import { wakeGeneration } from "../../src/wake-state.mjs";
 
 const maxAttempts = 4;
@@ -125,7 +125,7 @@ export function createRelay({ file, agents, controller, api, signal, activeJobs 
       }
       return;
     }
-    if (entry?.state === "exhausted" || Date.now() < (entry?.retryAt ?? 0)) return;
+    if (wake.ackOnly || entry?.state === "exhausted" || Date.now() < (entry?.retryAt ?? 0)) return;
     const protectedController = Object.hasOwn(wake, "controllerTurnId");
     const intervention = wake.taskIntervention === true && !protectedController;
     const queuedInputFingerprint = protectedController ? null : wake.queuedInputFingerprint;
@@ -136,21 +136,24 @@ export function createRelay({ file, agents, controller, api, signal, activeJobs 
         return false;
       }
       const jobs = intervention ? 0 : agent && activeJobs(agent);
-      const observation = (protectedController || intervention) && agent ? observe?.(agent) : undefined;
+      const observation = agent && observe?.(agent);
       const steerIntervention = intervention && agent?.status === "running";
-      const phaseBlocked = steerIntervention ? observation?.compacting : turnBlocksDelivery(observation);
-      const queueReady = queuedInputFingerprint
+      const recovery = !protectedController && !intervention && Boolean(wake.stalledTurnId);
+      const steerRecovery = recovery && wake.stalledTurnId === stalledTurnId(observation, Date.now(), wake);
+      const phaseBlocked = steerIntervention ? observation?.compacting : !steerRecovery && turnInProgress(observation);
+      const queueReady = queuedInputFingerprint && !recovery
         ? pendingInput(agent).pendingInputFingerprint === queuedInputFingerprint
         : agent?.inbox?.nextTurn?.length === 0 && agent?.inbox?.nextStep?.length === 0;
       const reason = !agent || agents.get(wake.sessionId) !== agent ? "offline" :
-        agent.status !== "idle" && !steerIntervention ? "session-busy" :
+        recovery && !steerRecovery ? "session-busy" :
+        agent.status !== "idle" && !(agent.status === "running" && (steerIntervention || steerRecovery)) ? "session-busy" :
         phaseBlocked ? (protectedController ? "controller-turn" : "session-busy") :
         !steerIntervention && !queueReady ? "inbox-not-empty" :
         protectedController && wake.controllerTurnId !== (observation?.turn?.id ?? null) ? "turn-boundary-changed" :
-        !intervention && jobs === null ? "jobs-unknown" : !intervention && jobs > 0 ? "background-jobs" : null;
+        intervention ? null : wakeJobBlockReason(jobs, protectedController ? observation : undefined);
       if (reason) deferred.set(wake.sessionId, { id: key, state: "waiting", reason });
       else deferred.delete(wake.sessionId);
-      promptMode = steerIntervention || queuedInputFingerprint ? "steer" : "queue";
+      promptMode = steerIntervention || steerRecovery || queuedInputFingerprint ? "steer" : "queue";
       return !reason;
     };
     if (!ready()) return;

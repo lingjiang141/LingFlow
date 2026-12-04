@@ -82,9 +82,50 @@ const required = [
   "05-theme-dialog",
   "09-narrow",
   "10-wide",
+  "11-wide-collapsed",
+  "12-snap-half-640x720",
+  "13-snap-third-480x720",
+  "14-snap-quarter-768x432",
+  "15-snap-drawer-open",
+  "16-task-detail-modal",
 ];
 const names = new Set(result.shots.map((shot) => shot.name));
 for (const name of required) assert.ok(names.has(name), "缺少截图 " + name);
+assert.ok(result.layoutInteractions, "缺少 Win11 窗口自适应与弹窗空白返回验证结果");
+assert.equal(result.layoutInteractions.wideCollapsed.sidebar, "collapsed");
+assert.equal(result.layoutInteractions.wideCollapsed.mainLeft, 0);
+assert.equal(result.layoutInteractions.wideCollapsed.scrollOverflow, false);
+assert.equal(result.layoutInteractions.wideRestored, "expanded");
+for (const size of result.layoutInteractions.win11Sizes) {
+  assert.equal(size.sidebar, "collapsed", size.label + " 应自动收起侧边栏");
+  assert.ok(size.scrollWidth <= size.clientWidth, `${size.label} 不应出现横向溢出: ${size.scrollWidth} > ${size.clientWidth}`);
+}
+assert.equal(result.layoutInteractions.drawerOpened.drawer, "open");
+assert.equal(result.layoutInteractions.drawerOpened.backdropHidden, false);
+assert.equal(result.layoutInteractions.drawerClosed.drawer, "closed");
+assert.equal(result.layoutInteractions.drawerClosed.backdropHidden, true);
+assert.equal(result.layoutInteractions.boardModalOpened, true);
+assert.equal(result.layoutInteractions.boardModalClosedOnBackdrop, true);
+assert.equal(result.layoutInteractions.noticeModalOpened, true);
+assert.equal(result.layoutInteractions.noticeModalClosedOnBackdrop, true);
+const roleReorder = result.layoutInteractions.roleReorder;
+assert.ok(roleReorder && roleReorder.before.length >= 3, "成员卡数量不足，无法验证拖动排序");
+assert.equal(roleReorder.quickRenameOpened, true, "短按成员名应仍能打开改名弹窗");
+assert.equal(roleReorder.duringRoleDrag.bodyReordering, true, "长按拖动时 body 应进入排序态");
+assert.equal(roleReorder.duringRoleDrag.draggingCount, 1, "长按拖动时应高亮当前被抓取成员卡");
+assert.equal(roleReorder.duringRoleDrag.ghostCount, 1, "长按拖动时应出现浮动跟随卡片");
+assert.equal(roleReorder.duringRoleDrag.dropLineCount, 1, "拖动经过目标卡片时应显示插入线");
+assert.equal(roleReorder.duringRoleDrag.dropAfter, true);
+assert.equal(roleReorder.renameOpenedAfterDrag, false, "长按拖动松开后不应误触改名弹窗");
+assert.deepEqual(roleReorder.afterDrag, [
+  roleReorder.before[1],
+  roleReorder.before[2],
+  roleReorder.before[0],
+  ...roleReorder.before.slice(3),
+]);
+assert.deepEqual(roleReorder.persisted, roleReorder.afterDrag, "刷新后成员卡排列顺序应持久化保留");
+assert.ok(result.shots.some((shot) => shot.name === "17-role-dragging"), "缺少成员卡拖动中截图");
+assert.ok(result.shots.some((shot) => shot.name === "18-role-reordered"), "缺少成员卡重排后截图");
 assert.deepEqual(result.screenshotErrors, [], "截图失败：" + JSON.stringify(result.screenshotErrors));
 for (const shot of result.shots) {
   const file = path.join(root, shot.name + ".png");

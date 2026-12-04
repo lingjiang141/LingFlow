@@ -1,9 +1,10 @@
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
 import { createRelay } from "./relay.mjs";
 import { parseCommandRequest, commandExamples } from "../../src/command-arguments.mjs";
-import { activeDshJobs, createDshTelemetry } from "./telemetry.mjs";
+import { activeDshJobs, createDshTelemetry, pendingQuestionText } from "./telemetry.mjs";
 import { commandTimeout, commandTimeoutResult, executionPolicy } from "../../src/execution-policy.mjs";
 import { installedToolsVersion } from "./tool-registration.mjs";
 import { createToolWatchdog } from "./tool-watchdog.mjs";
@@ -101,7 +102,7 @@ export async function apply(ctx, config) {
     defineTool({
       name: "lingflow_team",
       description:
-        "LingFlow 快速工作流。guide 获取参数，inbox 读待办，context 读角色，inspect 读原票。主控 approve、dispatchPlan、reviseSchedule、unblock、check、summarize、accept。只读票可 dispatch。开发 registerChecks（新票级选项）、check、report、question、yieldForSchedule，审查 review。主控用 message 和 roleId 向本项目成员发消息；回复引用本人收到的消息或可追溯发件人的通知。监管沿监管消息沟通。inbox 收新消息，messages 查询本人频道。后台作业用 checkStatus/checkEvidence，写操作使用稳定 operationId。\n最小参数形状示例（仍须满足原契约）：\n" + commandExamples,
+        "LingFlow 快速工作流。guide 获取参数，inbox 读待办，context 读角色，inspect 读原票。主控 approve、planIntake、dispatchPlan、reviseSchedule、unblock、check，逐票 summarize 保存步骤，全部就绪后用 roundAcceptance 给用户一份清单，通过后 closeRound。只读票可 dispatch。开发 registerChecks（新票级选项）、check、report、yieldForSchedule，审查 review。成员需裁决时用 question 在原票向主控提问，阻塞时加 blocking:true，确认入库后无事即结束回合。主控用 message 和 roleId 向本项目成员发消息；回复引用本人收到的消息或可追溯发件人的通知。监管沿监管消息沟通。inbox 收新消息，messages 查询本人频道。后台作业用 checkStatus/checkEvidence，写操作使用稳定 operationId。\n最小参数形状示例（仍须满足原契约）：\n" + commandExamples,
       parameters: {
         command: { type: "string", required: true },
         args: { type: "json", description: "仅接受命令参数的 JSON 字符串或普通对象；嵌套负载放在 args 字段；其他形态返回 invalid-arguments-shape" },
@@ -144,20 +145,37 @@ export async function apply(ctx, config) {
     }),
   ];
   let bindingsRequest;
-  const bindings = () => bindingsRequest ??= api("bindings", {}).then(({ sessions, controllerSessions = [] }) => {
-    waitPolicy.update(controllerSessions, ctx.agents.list());
+  let memberTasks = new Map();
+  const bindings = () => bindingsRequest ??= api("bindings", {}).then(({ sessions, controllerSessions = [], memberBindings = [] }) => {
+    memberTasks = new Map(memberBindings.map(member => [member.sessionId, member.taskId]));
+    waitPolicy.update(controllerSessions, ctx.agents.list(), memberTasks.keys());
     return sessions;
   }).finally(() => { bindingsRequest = undefined; });
   const watchdog = createToolWatchdog({ ctx, definitions, bindings });
   const install = agent => {
+    const installed = watchdog.ensure(agent);
     waitPolicy.ensure(agent);
-    return watchdog.ensure(agent);
+    return installed;
   };
-  ctx.on("tools/pre-execute", async ({ agent, name }, next) => {
+  ctx.on("tools/pre-execute", async ({ agent, name, callId, arguments: args }, next) => {
     // A stale tool proposal can arrive just after binding, before the bridge heartbeat.
-    if (agent && name === "wait_agent" && !waitPolicy.isController(agent))
-      await bindings().catch(() => {});
-    return next();
+    if (!agent || (name !== "wait_agent" && name !== "ask_user_question")) return next();
+    const fresh = await bindings().catch(() => null);
+    const denial = waitPolicy.memberDenial(agent, name);
+    if (!denial) return next();
+    const taskId = fresh && memberTasks.get(agent.id);
+    const text = name === "ask_user_question" && pendingQuestionText(args);
+    if (!taskId || !text || !callId) return { kind: "deny", ...denial };
+    const operationId = "dsh-question-" + createHash("sha256").update(JSON.stringify([agent.id, callId])).digest("hex");
+    try {
+      const receipt = await api("call", { sessionId: agent.id, command: "question", operationId,
+        args: { taskId, text, blocking: true, fromHostQuestion: true } });
+      if (receipt.state === "stored" && receipt.questionId)
+        return { kind: "deny", ...denial, reason: `问题已转交本项目主控（questionId=${receipt.questionId}）。无独立事项就结束本轮，答复将回到原票。` };
+    } catch {
+      return { kind: "deny", ...denial, reason: `先用 lingflow_team 的 operation 查询 ${operationId} 的回执。${denial.reason}` };
+    }
+    return { kind: "deny", ...denial };
   });
   ctx.on("agent/created", ({ agent }) => install(agent));
   ctx.on("agent/status", ({ agent }) => install(agent));

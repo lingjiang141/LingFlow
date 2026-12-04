@@ -90,10 +90,57 @@ app.whenReady().then(async () => {
   await evaluate("document.getElementById('pet').click()");
   await until("document.getElementById('pet').getAttribute('aria-expanded') === 'true' && document.getElementById('sprite').dataset.animation === '写代码'");
   await wait(500);
-  assert.equal(await evaluate("[...document.querySelectorAll('.surface')].every(node => { const r = node.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; })"), true, "Panels must stay inside the native window");
+  const checkVisibleLayout = async selectors => {
+    assert.equal(await evaluate("[...document.querySelectorAll('.surface')].filter(n => !n.hidden).every(node => { const r = node.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; })"), true, "Visible panels must stay inside the native window");
+    const overlap = await evaluate(`(() => {
+      const boxes = ${JSON.stringify(selectors)}.map(s => { const r = document.querySelector(s).getBoundingClientRect(); return { id: s, l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom) }; });
+      const hits = [];
+      for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i], b = boxes[j];
+        if (a.l < b.r && a.r > b.l && a.t < b.b && a.b > b.t) hits.push([a, b]);
+      }
+      return { boxes, hits };
+    })()`);
+    assert.deepEqual(overlap.hits, [], "Surfaces must not overlap: " + JSON.stringify(overlap));
+  };
+  assert.equal(await evaluate("document.getElementById('pomodoro').hidden && !document.getElementById('stage').classList.contains('with-pomodoro')"), true, "Pomodoro must be hidden by default");
+  assert.equal(pet.menu().getMenuItemById("pomodoro-visible").checked, false);
+  assert.equal(pet.menu().getMenuItemById("pomodoro-controls"), null);
+  await checkVisibleLayout(["#overview", "#closed", "#active", "#waiting", "#pet-caption", "#gesture-hint"]);
   await capture("overview");
+
+  pet.menu().getMenuItemById("pomodoro-visible").click();
+  await until("!document.getElementById('pomodoro').hidden && document.getElementById('stage').classList.contains('with-pomodoro')");
+  assert.equal(pet.menu().getMenuItemById("pomodoro-visible").checked, true);
+  assert.ok(pet.menu().getMenuItemById("pomodoro-controls"));
+  await wait(300);
+  await checkVisibleLayout(["#overview", "#closed", "#active", "#waiting", "#pomodoro", "#pet-caption", "#gesture-hint"]);
+
+  await evaluate("document.querySelector('.pomo-presets [data-focus=\"15\"]').click()");
+  await until("document.getElementById('pomo-clock').textContent === '15:00'");
+  await evaluate("document.getElementById('pomo-toggle').click()");
+  await until("document.getElementById('pomo-badge').textContent === '专注中' && !document.getElementById('pomo-pill').hidden");
+  assert.equal(await evaluate("document.getElementById('caption').textContent"), "27% · 3/11 票");
+  await wait(350);
+  await capture("overview-pomodoro");
+  await evaluate("document.getElementById('close').click()");
+  await until("document.getElementById('pet').getAttribute('aria-expanded') === 'false'");
+  await wait(350);
+  await capture("pet-pomodoro-collapsed");
+  await evaluate("document.getElementById('pet').click()");
+  await until("document.getElementById('pet').getAttribute('aria-expanded') === 'true'");
+  await evaluate("document.getElementById('pomo-reset').click()");
+  await until("document.getElementById('pomo-badge').textContent === '就绪' && document.getElementById('pomo-pill').hidden");
+  await evaluate("document.querySelector('.pomo-presets [data-focus=\"25\"]').click()");
+  await until("document.getElementById('pomo-clock').textContent === '25:00'");
+  pet.menu().getMenuItemById("pomodoro-visible").click();
+  await until("document.getElementById('pomodoro').hidden && !document.getElementById('stage').classList.contains('with-pomodoro')");
+  await wait(300);
+  result.pomodoroVerified = true;
   assert.equal(await evaluate("document.querySelectorAll('.ticket').length"), states.length);
-  assert.equal(await evaluate("document.getElementById('progress-label').textContent"), "3 / 11 已收口 · 1 已验收");
+  assert.equal(await evaluate("document.getElementById('progress-label').parentElement.hidden"), true);
+  assert.equal(await evaluate("document.getElementById('progress-label').textContent"), "");
+  assert.equal(await evaluate("document.getElementById('caption').textContent"), "27% · 3/11 票");
   assert.equal(await evaluate("document.querySelector('#active .ticket').dataset.id"), "ticket-4");
   assert.equal(await evaluate("document.querySelector('#closed .ticket').dataset.id"), "ticket-2");
   assert.equal(await evaluate("document.querySelector('#closed .ticket:last-child').dataset.id"), "ticket-13");
@@ -104,7 +151,9 @@ app.whenReady().then(async () => {
   const versionKey = JSON.stringify(["R35 · AI 出题工作台.md", "revision-two"]);
   await evaluate(`document.getElementById('spec').value = ${JSON.stringify(versionKey)}; document.getElementById('spec').dispatchEvent(new Event('change'))`);
   await until("document.querySelectorAll('.ticket').length === 2");
-  assert.equal(await evaluate("document.getElementById('progress-label').textContent"), "0 / 2 已收口 · 0 已验收");
+  assert.equal(await evaluate("document.getElementById('progress-label').parentElement.hidden"), true);
+  assert.equal(await evaluate("document.getElementById('progress-label').textContent"), "");
+  assert.equal(await evaluate("document.getElementById('caption').textContent"), "0% · 0/2 票");
   await evaluate("document.getElementById('spec').value = 'current'; document.getElementById('spec').dispatchEvent(new Event('change'))");
   await until(`document.querySelectorAll('.ticket').length === ${states.length}`);
   result.specCycleIncludesAdditions = true;
@@ -130,10 +179,15 @@ app.whenReady().then(async () => {
   result.dragged = true;
   const menu = pet.menu();
   result.characters = menu.items.filter(item => item.type === "radio").map(item => item.label);
+  assert.deepEqual(result.characters, ["DSH", "Claude", "GPT", "Gemini", "Grok", "Qwen", "GLM", "Kimi"]);
+  result.subjectHeights = {};
   for (const item of menu.items.filter(item => item.type === "radio")) {
     item.click();
     await until(`document.getElementById('sprite').dataset.character === ${JSON.stringify(item.label.toLowerCase())} && document.getElementById('sprite').dataset.animation.includes('写代码')`);
     await wait(1600);
+    const subjectHeight = Number(await evaluate("document.getElementById('sprite').dataset.subjectHeight"));
+    assert.ok(subjectHeight >= 116 && subjectHeight <= 140, `${item.label} subjectHeight=${subjectHeight} out of normalized range`);
+    result.subjectHeights[item.label] = subjectHeight;
     await capture(item.label.toLowerCase() + "-viewing");
     assert.equal(await evaluate("document.getElementById('pet').getAttribute('aria-expanded')"), "true");
     await evaluate("document.getElementById('close').click()");

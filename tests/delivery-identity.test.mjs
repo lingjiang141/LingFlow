@@ -20,14 +20,14 @@ const commit = (f, ...files) => {
   f.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture delivery");
 };
 
-async function deliver(t, { external = false, legacy = false } = {}) {
+async function deliver(t, { external = false, legacy = false, reads = [] } = {}) {
   const checks = ["red", "green", "full", "independent"].map(stage => ({
     id: stage, stage, covers: ["AC1"],
     argv: stage === "independent" ? ["node", "-e", "require('node:assert/strict').equal(require('./implementation.cjs'),'new')"] : ["node", testFile],
     inputs: stage === "independent" ? [implementation] : [implementation, testFile, ...(external && stage === "full" ? [input] : [])],
     ...(stage === "red" && { expectedOutput: "AssertionError" }),
   }));
-  const f = await fixture(t, "AssertionError", { risk: "medium", checks, initialFiles: { [input]: "old" } });
+  const f = await fixture(t, "AssertionError", { risk: "medium", checks, reads, initialFiles: { [input]: "old" } });
   if (legacy) f.store.change(s => { delete s.tasks[0].candidateScope; });
   f.put(testFile, "require('node:assert/strict').equal(require('../implementation.cjs'),'new');");
   assert.equal((await f.run("red")).state, "passed");
@@ -85,6 +85,66 @@ test("a committed external check input invalidates its receipt without changing 
   assert.equal(evidence(f).checks.find(check => check.id === "full").reusable, false);
   assert.throws(() => summarize(f), /证据.*full/);
 });
+
+for (const explicitInput of [false, true]) {
+  test(`a peer changes a delivered read; only declared check inputs need new evidence (full uses read: ${explicitInput})`, async t => {
+    const f = await deliver(t, { reads: [input], external: explicitInput });
+    summarize(f);
+    const original = task(f);
+    const jobs = original.deliveryVerification.checks.map(proof => proof.jobId);
+    const round = () => f.call("Lead", "roundAcceptance", { requirementId: original.requirementId });
+    commit(f, implementation, testFile);
+    const ownCommit = f.call("Lead", "describeDrift", { taskId: f.taskId }).to;
+    await commitNextTicket(f, input, "new", "require('node:assert/strict').equal(require('node:fs').readFileSync('external.txt','utf8'),'new');");
+
+    const d = diagnose(f);
+    assert.equal(d.nextAction?.command, "confirmCommit", d.reason);
+    assert.equal(d.deliveryCommit, ownCommit);
+    assert.deepEqual(d.conflicts, [input]);
+    assert.deepEqual(d.rerunChecks, explicitInput ? ["full"] : []);
+    if (!explicitInput) {
+      const { jobId } = original.deliveryVerification.checks.find(check => check.checkId === "green");
+      const job = f.store.read().checkJobs.find(job => job.id === jobId);
+      const log = readFileSync(job.output);
+      try {
+        writeFileSync(job.output, "incomplete receipt");
+        assert.deepEqual(diagnose(f).rerunChecks, ["green"]);
+      } finally {
+        writeFileSync(job.output, log);
+      }
+    }
+    const { command, args } = d.nextAction;
+    const confirm = overrides => f.call("Lead", command, { ...args, ...overrides });
+    assert.deepEqual(round().skipped[0].nextAction.args, args);
+    assert.equal(f.call("Lead", "unblock", { taskId: f.taskId, reason: "核对参考资料" }).nextAction.command, command);
+    assert.throws(() => confirm({ confirmReadDrift: { [input]: "0".repeat(64) } }), /confirmReadDrift|变化/);
+    f.put(input, "uncommitted");
+    assert.throws(() => confirm(), /工作树|变化|只读|确认/);
+    f.put(input, "new");
+    const confirmed = confirm();
+    assert.deepEqual(confirmed.rerunChecks, explicitInput ? ["full"] : []);
+    assert.equal(task(f).candidate, original.candidate);
+    assert.equal(task(f).state, "trial");
+    assert.deepEqual(task(f).deliveryVerification.checks.map(proof => proof.jobId), jobs);
+    if (explicitInput) {
+      assert.equal(round().state, "blocked");
+      const next = diagnose(f).nextAction;
+      assert.equal(next.command, "rework");
+      assert.deepEqual(next.args.evidence, ["full"]);
+      f.call("Lead", next.command, next.args);
+      f.wf.heartbeat(f.roles.map(role => ({ id: role.name, state: "idle", pending: 0, jobs: 0 })));
+      const rerun = await f.run("full");
+      assert.equal(rerun.state, "passed", rerun.error);
+      report(f);
+      summarize(f);
+      const newJobs = task(f).deliveryVerification.checks.map(proof => proof.jobId);
+      assert.deepEqual(newJobs, jobs.map((id, i) => original.deliveryVerification.checks[i].checkId === "full" ? rerun.id : id));
+    }
+    const review = round();
+    assert.equal(review.state, "ready");
+    assert.equal(f.call("ui", "closeRound", { requirementId: original.requirementId, reviewId: review.reviewId, evidence: "已试用" }).state, "accepted");
+  });
+}
 
 test("a historical delivery can be accepted after subsequent commits replace its writes", async t => {
   const f = await deliver(t);

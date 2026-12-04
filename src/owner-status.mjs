@@ -1,5 +1,12 @@
 export const SILENCE_THRESHOLD_MS = 10 * 60 * 1000;
 const activeJob = job => ["queued", "launching", "uncertain"].includes(job.state);
+function waitingForController(task, ownerId) {
+  if (!ownerId) return false;
+  return task.questions?.some(question => question.from === ownerId && question.blocking && !question.answer) ||
+    task.blockedReports?.some(report => report.developerId === ownerId && report.revision === task.revision &&
+      report.at >= (task.deliveredAt ?? task.admittedAt ?? 0) && report.at > (task.reportedAt ?? 0)) || false;
+}
+
 export function ownerStatus(state, task, now = Date.now(), ownerId = task.developerId) {
   const member = state.roles.find(member => member.id === ownerId);
   const heartbeat = member?.connectedAt ?? 0, observed = member?.observation;
@@ -18,9 +25,14 @@ export function ownerStatus(state, task, now = Date.now(), ownerId = task.develo
     blockers.push({ code: "unfinished-check", detail: "成员仍有未收口或待对账后台检查" });
   if (!Number.isSafeInteger(member?.pending) || member.pending < 0 || !Number.isSafeInteger(member?.jobs) || member.jobs < 0 || !["idle", "running"].includes(member?.state))
     blockers.push({ code: "owner-state-unknown", detail: "成员实时状态、排队输入或后台作业数量未知，先核对宿主遥测" });
+  // Manual recovery uses confirmed idle state. Patrol also needs to know who is expected to act next.
   const silent = !blockers.length && member?.state === "idle";
-  const since = silent ? task.ownerSilentSince ?? Math.max(task.deliveredAt ?? task.admittedAt ?? heartbeat, member.ownerIdleSince ?? observed?.since ?? heartbeat) : null;
-  return { ownerState: silent ? "silent" : blockers.some(item => item.code === "running-turn") ? "running" : "unavailable",
+  const awaitingController = waitingForController(task, ownerId);
+  const since = silent && !awaitingController
+    ? task.ownerSilentSince ?? Math.max(task.deliveredAt ?? task.admittedAt ?? heartbeat, member.ownerIdleSince ?? observed?.since ?? heartbeat)
+    : null;
+  return { ownerState: silent ? (awaitingController ? "waiting-controller" : "silent") : blockers.some(item => item.code === "running-turn") ? "running" : "unavailable",
+    awaitingController,
     ownerSilentForMs: since == null ? 0 : Math.max(task.ownerSilentForMs ?? 0, now - since),
     lastHeartbeatAt: heartbeat || null, lastTurnState: observed?.turn?.outcome ?? member?.state ?? "unknown", heartbeatState: member?.state ?? "unknown", silent, blockers };
 }
@@ -47,16 +59,27 @@ export function recoveryHint(state, task) {
       })}。缩窄或改变其他字段时由成员停写并 yieldForSchedule。` : "";
     return `${status.blockers.map(item => item.detail).join("。") || "暂无法确认成员责任"}。${widening}执行 ${inspect} 核对当前阻塞。`;
   }
+  if (status.awaitingController) return "成员已上报阻塞或正在等待答复。核对原票并处理：" + inspect;
   return `成员已静默 ${Math.floor(status.ownerSilentForMs / 60000)} 分钟；需要调整时先用 reviseSchedule。仅恢复原责任时可执行 resumeTask ${JSON.stringify({taskId:task.id,reason:"确认静默后沿原票恢复"})}，或请成员 yieldForSchedule ${JSON.stringify({taskId:task.id,reason:"已停写，交回调度"})}。`;
 }
 export function updateOwnerSilence(state, task, now) {
   const status = ownerStatus(state, task, now);
   task.lastHeartbeatAt=status.lastHeartbeatAt;task.lastTurnState=status.lastTurnState;
+  const wasWaiting = task.ownerState === "waiting-controller";
+  if (status.awaitingController || !["assigned", "rework", "paused"].includes(task.state)) {
+    if (task.deliveryIssue?.reason === "member-silent") delete task.deliveryIssue;
+  }
+  if (status.awaitingController) {
+    delete task.ownerSilentSince; delete task.ownerSilentForMs; delete task.ownerSilentNotified;
+    task.ownerState = "waiting-controller";
+    return status;
+  }
   if (!status.silent || !["assigned", "rework"].includes(task.state) || !task.deliveredAt) {
     delete task.ownerSilentSince; delete task.ownerSilentForMs; delete task.ownerSilentNotified; delete task.ownerState;
     return status;
   }
-  task.ownerSilentSince = Math.max(task.ownerSilentSince ?? 0, task.deliveredAt,
+  if (wasWaiting) delete task.ownerState;
+  task.ownerSilentSince = Math.max(wasWaiting ? now : task.ownerSilentSince ?? 0, task.deliveredAt,
     state.roles.find(member=>member.id===task.developerId)?.ownerIdleSince ?? now);
   task.ownerSilentForMs = Math.max(0, now - task.ownerSilentSince);
   if (task.ownerSilentForMs >= SILENCE_THRESHOLD_MS) task.ownerState = "silent";

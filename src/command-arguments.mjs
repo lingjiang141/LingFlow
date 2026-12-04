@@ -4,7 +4,7 @@ export const requiredArguments = Object.freeze({
   guide: [], list: [], governance: [], context: [], inbox: [], messages: [], operation: ['id'], schema: ['command'],
   inspect: ['taskId'], diagnoseTask: ['taskId'], deliveryEvidence: ['taskId'], checkEvidence: ['jobId'],
   describeDrift: ['taskId'], proposeOwnedDirty: ['taskId', 'files'],
-  checkStatus: [], inspectPlan: ['planId'], scopePreview: ['writes'],
+  checkStatus: [], inspectPlan: ['planId'], roundAcceptance: ['requirementId'], scopePreview: ['writes'],
   buildCache: ['projectId'],
   previewPlan: ['requirementId', 'sources', 'tickets'], dispatchPlan: ['requirementId', 'sources', 'tickets'],
   planIntake: ['requirementId', 'sources'],
@@ -28,7 +28,7 @@ export const requiredArguments = Object.freeze({
   registerChecks: ['taskId', 'checks'],
   report: ['taskId', 'summary'], review: ['taskId', 'candidate', 'verdict', 'findings'],
   rework: ['taskId', 'reason'], summarize: ['taskId', 'instructions'], accept: ['taskId', 'evidence'],
-  closeRound: ['evidence', 'reason'],
+  closeRound: ['evidence'],
   question: ['taskId', 'text'], answer: ['taskId', 'questionId', 'text'], progress: ['taskId', 'text'],
   retryBatch: ['batchId', 'reason'], reviseBatch: ['batchId', 'reason', 'groups'],
 });
@@ -99,7 +99,7 @@ const samples = { enabled: true, writes: [], sources: { spec: 'spec.md', tickets
 export const commandExamples = Object.entries(requiredArguments).map(([command, fields]) => {
   const args = Object.fromEntries(fields.map(field => [field, samples[field] ?? (/(Id$|^id$|^supersededBy$)/.test(field) ? '<uuid>' : '填写' + field)]));
   if (command === 'checkStatus') args.taskId = '<uuid>';
-  if (command === 'closeRound') args.confirmDrift = true;
+  if (command === 'closeRound') Object.assign(args, { requirementId: '<uuid>', reviewId: '<roundAcceptance.reviewId>' });
   if (command === 'confirmForeignDirty') args.confirmByOwnership = { 'path/to/file': { taskId: '<peerTaskId>' } };
   if (command === 'dispatch') args.readOnly = true;
   return `${command}: ${JSON.stringify({ command, args: JSON.stringify(args) })}`;
@@ -109,8 +109,9 @@ export const requireValue = (value, message) => {
   if (!value) throw Error(message);
   return value;
 };
+export const textLengthLimit = 16000;
 export const requireText = (value, label) =>
   requireValue(
-    typeof value === "string" && value.trim() && value.length <= 16000,
+    typeof value === "string" && value.trim() && value.length <= textLengthLimit,
     label + "不能为空或过长",
   ) && value.trim();

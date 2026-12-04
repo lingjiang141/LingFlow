@@ -15,10 +15,15 @@ const marker = "git-in-progress";
 const preload = `
 import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { workerData } from "node:worker_threads";
+import { parentPort, workerData } from "node:worker_threads";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 if (workerData) {
+  // Make the timed-out evidence worker exit before the reader returns its partial response.
+  if (workerData.readOnly) parentPort.on("message", ({ method, args }) => {
+    if (method === "call" && args[5] === "evidence-timeout")
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  });
   const exec = cp.execFileSync;
   let delayed = false;
   cp.execFileSync = (program, ...args) => {

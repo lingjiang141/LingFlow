@@ -41,6 +41,7 @@ export function petProgress(snapshot, selection = {}) {
       ? (board.plannedTickets ?? [])
       : [];
   for (const item of plannedTickets) {
+    total++;
     groups[2].tickets.push({
       id: `planned:${item.requirementId}:${item.key}`,
       key: item.key,

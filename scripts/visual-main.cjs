@@ -104,8 +104,8 @@ else {
       window = new BrowserWindow({
         width: 1360,
         height: 900,
-        minWidth: 880,
-        minHeight: 650,
+        minWidth: 420,
+        minHeight: 340,
         title: "LingFlow Visual",
         backgroundColor: "#10141d",
         autoHideMenuBar: true,
@@ -132,7 +132,7 @@ else {
         { name: "界面验收项目", root: fixture },
         "visual-project",
       );
-      await runtime.workflow.call(
+      const controller = await runtime.workflow.call(
         "ui",
         "addRole",
         { projectId: project.id, kind: "controller", name: "主控 · 小鲸" },
@@ -150,6 +150,30 @@ else {
         { projectId: project.id, kind: "reviewer", name: "审查 · 严工" },
         "visual-role-reviewer",
       );
+      const bindReq = await runtime.workflow.request({ roleId: controller.id, sessionId: "visual-lead", cwd: fixture });
+      await runtime.workflow.call("ui", "confirmBinding", { requestId: bindReq.id }, "visual-confirm-lead");
+      await runtime.workflow.call("ui", "enable", { roleId: controller.id, enabled: true }, "visual-enable-lead");
+      const devBind = await runtime.workflow.request({ roleId: developer.id, sessionId: "visual-dev", cwd: fixture });
+      await runtime.workflow.call("ui", "confirmBinding", { requestId: devBind.id }, "visual-confirm-dev");
+      await runtime.workflow.call("ui", "enable", { roleId: developer.id, enabled: true }, "visual-enable-dev");
+      await runtime.workflow.heartbeat([
+        { id: "visual-lead", state: "idle", pending: 0, jobs: 0 },
+        { id: "visual-dev", state: "idle", pending: 0, jobs: 0 },
+      ]);
+      const req = await runtime.workflow.call("visual-lead", "approve", { text: "实现顶部窗口自适应、侧边栏收起与票面点击空白返回", source: "visual-smoke" }, "visual-approve");
+      const dispatched = await runtime.workflow.call("visual-lead", "dispatch", {
+        requirementId: req.id,
+        developerId: developer.id,
+        title: "Win11 窗口响应式适配",
+        description: "核对半屏、三分之一屏、四分屏下的布局比例与侧边栏收起交互",
+        risk: "low",
+        readOnly: true,
+        writes: [],
+      }, "visual-dispatch");
+      await runtime.workflow.call("visual-dev", "question", {
+        taskId: dispatched.taskId,
+        text: "请核对需求与交付及协作动态的票面详情点击空白关闭行为。",
+      }, "visual-question");
       await wait(3200);
 
       // 1) 深色默认
@@ -265,6 +289,156 @@ else {
         return { width: innerWidth, height: innerHeight, backgroundSize: style.backgroundSize, backgroundPosition: style.backgroundPosition };
       })()`);
 
+      // 8) 手动收起/展开侧边栏 + Win11 常见窗口尺寸（半屏/三分之一屏/四分屏）+ 票面弹窗点击空白关闭
+      await execute(`document.getElementById("sidebar-toggle").click()`);
+      await wait(280);
+      await capture("11-wide-collapsed");
+      const wideCollapsed = await execute(`({
+        sidebar: document.documentElement.dataset.sidebar,
+        mainLeft: Math.round(document.querySelector("main").getBoundingClientRect().left),
+        mainWidth: Math.round(document.querySelector("main").getBoundingClientRect().width),
+        scrollOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      })`);
+      await execute(`document.getElementById("sidebar-toggle").click()`);
+      await wait(280);
+      const wideRestored = await execute(`document.documentElement.dataset.sidebar`);
+
+      const win11Sizes = [];
+      for (const [label, w, h] of [
+        ["12-snap-half-640x720", 640, 720],
+        ["13-snap-third-480x720", 480, 720],
+        ["14-snap-quarter-768x432", 768, 432],
+      ]) {
+        window.setSize(w, h);
+        await wait(460);
+        await capture(label);
+        const metrics = await execute(`({
+          label: ${JSON.stringify(label)},
+          innerWidth,
+          innerHeight,
+          sidebar: document.documentElement.dataset.sidebar,
+          drawer: document.documentElement.dataset.sidebarDrawer,
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+          mainWidth: Math.round(document.querySelector("main").getBoundingClientRect().width),
+        })`);
+        win11Sizes.push(metrics);
+      }
+
+      // 在窄窗口下打开抽屉，再点击遮罩关闭
+      await execute(`document.getElementById("sidebar-toggle").click()`);
+      await wait(260);
+      await capture("15-snap-drawer-open");
+      const drawerOpened = await execute(`({
+        drawer: document.documentElement.dataset.sidebarDrawer,
+        backdropHidden: document.getElementById("sidebar-backdrop").hidden,
+      })`);
+      await execute(`document.getElementById("sidebar-backdrop").click()`);
+      await wait(260);
+      const drawerClosed = await execute(`({
+        drawer: document.documentElement.dataset.sidebarDrawer,
+        backdropHidden: document.getElementById("sidebar-backdrop").hidden,
+      })`);
+
+      // 切回标准宽度测试「需求与交付」和「协作动态」详情票面点击空白关闭
+      window.setSize(1280, 800);
+      await wait(420);
+      await execute(`document.querySelector("#board .task")?.click()`);
+      await wait(260);
+      const boardModalOpened = await execute(`document.getElementById("modal").open`);
+      await capture("16-task-detail-modal");
+      window.webContents.sendInputEvent({ type: "mouseDown", x: 10, y: 10, button: "left", clickCount: 1 });
+      window.webContents.sendInputEvent({ type: "mouseUp", x: 10, y: 10, button: "left", clickCount: 1 });
+      await wait(260);
+      const boardModalClosedOnBackdrop = await execute(`!document.getElementById("modal").open`);
+
+      await execute(`[...document.querySelectorAll("#notices button")].find(b => b.textContent === "查看原票")?.click()`);
+      await wait(260);
+      const noticeModalOpened = await execute(`document.getElementById("modal").open`);
+      window.webContents.sendInputEvent({ type: "mouseDown", x: 10, y: 10, button: "left", clickCount: 1 });
+      window.webContents.sendInputEvent({ type: "mouseUp", x: 10, y: 10, button: "left", clickCount: 1 });
+      await wait(260);
+      const noticeModalClosedOnBackdrop = await execute(`!document.getElementById("modal").open`);
+
+      // 测试团队会话成员卡片：短按改名正常触发 + 长按抓取拖动重排并持久化
+      await execute(`document.querySelector(".section-roles")?.scrollIntoView({ block: "nearest" })`);
+      await wait(160);
+      const roleBoxes = await execute(`[...document.querySelectorAll("#roles article.role")].map((card) => {
+        const r = card.getBoundingClientRect();
+        const name = card.querySelector(".role-name");
+        const nr = name ? name.getBoundingClientRect() : r;
+        return {
+          id: card.dataset.roleId,
+          left: r.left,
+          top: r.top,
+          right: r.right,
+          bottom: r.bottom,
+          nameX: Math.round(nr.left + nr.width / 2),
+          nameY: Math.round(nr.top + nr.height / 2),
+        };
+      })`);
+      const roleOrderBefore = roleBoxes.map((b) => b.id);
+      const firstBox = roleBoxes[0];
+      const thirdBox = roleBoxes[2];
+      window.webContents.sendInputEvent({ type: "mouseDown", x: firstBox.nameX, y: firstBox.nameY, button: "left", clickCount: 1 });
+      await wait(60);
+      window.webContents.sendInputEvent({ type: "mouseUp", x: firstBox.nameX, y: firstBox.nameY, button: "left", clickCount: 1 });
+      await wait(200);
+      const quickRenameOpened = await execute(`document.getElementById("modal").open`);
+      await execute(`document.getElementById("modal")?.close()`);
+      await wait(160);
+
+      const dragStartX = firstBox.nameX;
+      const dragStartY = firstBox.nameY;
+      const dragEndX = Math.round(thirdBox.right - 18);
+      const dragEndY = firstBox.nameY;
+      window.webContents.sendInputEvent({ type: "mouseDown", x: dragStartX, y: dragStartY, button: "left", clickCount: 1 });
+      await wait(320);
+      for (let step = 1; step <= 4; step += 1) {
+        const mx = Math.round(dragStartX + ((dragEndX - dragStartX) * step) / 4);
+        const my = Math.round(dragStartY + ((dragEndY - dragStartY) * step) / 4);
+        window.webContents.sendInputEvent({ type: "mouseMove", x: mx, y: my, modifiers: ["leftButtonDown"] });
+        await wait(50);
+      }
+      const duringRoleDrag = await execute(`({
+        bodyReordering: document.body.classList.contains("is-reordering-roles"),
+        draggingCount: document.querySelectorAll("#roles article.role.is-dragging").length,
+        ghostCount: document.querySelectorAll(".role-drag-ghost").length,
+        dropLineCount: document.querySelectorAll("#roles .role-drop-line").length,
+        dropAfter: !!document.querySelector("#roles article.role.drop-after"),
+      })`);
+      await capture("17-role-dragging");
+      window.webContents.sendInputEvent({ type: "mouseUp", x: dragEndX, y: dragEndY, button: "left", clickCount: 1 });
+      await wait(260);
+      const renameOpenedAfterDrag = await execute(`document.getElementById("modal").open`);
+      const roleOrderAfterDrag = await execute(`[...document.querySelectorAll("#roles article.role")].map((c) => c.dataset.roleId)`);
+      await capture("18-role-reordered");
+
+      window.webContents.reload();
+      await new Promise((resolve) => window.webContents.once("did-finish-load", resolve));
+      await wait(1100);
+      const roleOrderPersisted = await execute(`[...document.querySelectorAll("#roles article.role")].map((c) => c.dataset.roleId)`);
+
+      const layoutInteractions = {
+        wideCollapsed,
+        wideRestored,
+        win11Sizes,
+        drawerOpened,
+        drawerClosed,
+        boardModalOpened,
+        boardModalClosedOnBackdrop,
+        noticeModalOpened,
+        noticeModalClosedOnBackdrop,
+        roleReorder: {
+          before: roleOrderBefore,
+          quickRenameOpened,
+          duringRoleDrag,
+          renameOpenedAfterDrag,
+          afterDrag: roleOrderAfterDrag,
+          persisted: roleOrderPersisted,
+        },
+      };
+
       const page = await execute(`(() => {
         const themeButton = document.getElementById("theme-button");
         return {
@@ -300,6 +474,7 @@ else {
             narrow,
             wide,
             cardState,
+            layoutInteractions,
           },
           null,
           2,

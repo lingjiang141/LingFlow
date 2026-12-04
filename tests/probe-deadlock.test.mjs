@@ -36,6 +36,66 @@ function heartbeat(f, override = {}) {
   })), now);
 }
 
+test("an undelivered rework can hand off to its busy developer's acknowledged successor", async t => {
+  const f = await delivered(t);
+  const original = f.store.read().tasks[0];
+  f.git("add", "--", ...original.writes);
+  f.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "deliver");
+  heartbeat(f, { state: "running" });
+  f.call("Lead", "rework", { taskId: original.id, reason: "Repeat the checks on the delivered commit", evidence: ["green"] });
+  const verification = structuredClone(original.verification);
+  for (const check of verification.checks) if (!check.expectedOutput) delete check.expectedOutput;
+  const { tasks: [next] } = f.call("Lead", "dispatchPlan", {
+    requirementId: original.requirementId, sources: { spec: "spec.md", tickets: "tickets.md", attempts: "attempts.md" },
+    tickets: [{ key: "SUCCESSOR", developerId: original.developerId, title: "Verify the delivered commit", description: "Repeat checks",
+      risk: "medium", riskReason: "Same delivery", writes: [f.testFile], reads: ["implementation.cjs"], verification }],
+  });
+  heartbeat(f);
+  f.call("Dev", "inbox");
+  heartbeat(f, { state: "running" });
+  const ticket = id => f.store.read().tasks.find(task => task.id === id);
+  assert.equal(ticket(original.id).state, "queued");
+  assert.equal(ticket(next.taskId).state, "assigned");
+  assert.ok(ticket(next.taskId).deliveredAt);
+  const diagnosis = f.call("Lead", "diagnoseTask", { taskId: original.id });
+  const action = diagnosis.nextAction;
+  assert.equal(action?.command, "supersede", diagnosis.reason);
+  assert.equal(diagnosis.recovery.requiresConfirmation, true);
+  assert.equal(diagnosis.recovery.executable, true);
+  assert.equal(action.args.supersededBy, next.taskId);
+  assert.deepEqual(action.args.confirmUncoveredWrites, ["implementation.cjs"]);
+  assert.deepEqual(f.call("Lead", "diagnoseTask", { taskId: next.taskId, supersedeConflict: original.id }).nextAction.args, action.args);
+  assert.equal(f.call("Lead", "unblock", { taskId: original.id, reason: "check available options" }).state, "confirmation-required");
+  assert.throws(() => f.call("Lead", "supersede", { ...action.args, confirmUncoveredWrites: [] }), /未覆盖/);
+  const job = { id: "unfinished", taskId: original.id, state: "uncertain", revision: original.revision };
+  f.store.change(s => s.checkJobs.push(job));
+  assert.throws(() => f.call("Lead", "supersede", action.args), /检查|停写/);
+  f.store.change(s => { s.checkJobs.pop(); });
+  const note = { id: "in-flight", taskId: original.id, key: "dispatch:" + original.id + ":" + ticket(original.id).revision };
+  f.store.change(s => s.notices.push(note));
+  assert.throws(() => f.call("Lead", "supersede", action.args), /停写|投递/);
+  f.store.change(s => { s.notices.pop(); });
+  // Replay the later handoff when the same successor has already reported.
+  const snapshot = f.store.read();
+  const peer = snapshot.tasks.find(task => task.id === next.taskId);
+  Object.assign(peer, { state: "trial", assignee: null, candidate: "successor-candidate" });
+  const report = { id: "successor-report", candidate: peer.candidate, revision: peer.revision, developerId: peer.developerId, at: Date.now() };
+  peer.reports.push(report);
+  const lead = snapshot.roles.find(role => role.name === "Lead");
+  assert.throws(() => f.wf.runRecovery(structuredClone(snapshot), lead, action, true), /停写|交付状态|收尾/);
+  peer.deliveredManifest = { reportId: report.id, revision: peer.revision };
+  const retired = f.wf.runRecovery(snapshot, lead, action, true);
+  assert.equal(retired.state, "superseded");
+  assert.deepEqual(peer.reports, [report]);
+  assert.equal(peer.state, "trial");
+  assert.equal(snapshot.tasks.find(task => task.id === original.id).supersession.stopProof.successorReportId, report.id);
+  const result = f.call("Lead", "supersede", action.args);
+  assert.equal(result.state, "superseded");
+  assert.equal(ticket(original.id).supersession.stopProof.reportId, original.reports.at(-1).id);
+  assert.deepEqual(ticket(original.id).reports, original.reports);
+  assert.equal(ticket(next.taskId).state, "assigned");
+});
+
 test("a frozen inline config probe completes the actual delivery", async t => {
   const f = await delivered(t);
   const job = await f.run(probe.id, false, "Lead");

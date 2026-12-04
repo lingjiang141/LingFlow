@@ -1,9 +1,10 @@
-const { BrowserWindow, ipcMain, screen, Menu, app } = require("electron");
+const { BrowserWindow, ipcMain, screen, Menu, Notification, app } = require("electron");
 const { mkdirSync, readFileSync, writeFileSync, renameSync } = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { createPetAssets } = require("./pet-assets.cjs");
 const { fitBounds, aroundCenter } = require("./pet-geometry.cjs");
+const { normalizePomodoro, pomodoroSnapshot, pomodoroCommand, phaseTitle } = require("./pet-pomodoro.cjs");
 
 const THEME_IDS = new Set(["dark", "white", "lavender", "sky", "mint", "sugar", "crimson", "citrus"]);
 
@@ -15,6 +16,7 @@ function createDesktopPet(mainWindow, runtime, { directory = app.getPath("userDa
   const assets = createPetAssets(path.join(directory, "pet-cache"));
   let character = assets.catalog.characters.some(item => item.id === saved.character) ? saved.character : "dsh";
   let theme = THEME_IDS.has(saved.theme) ? saved.theme : "dark";
+  let pomodoro = normalizePomodoro(saved.pomodoro);
   let selection = saved.selection ?? {}, expanded = false, dragging, regions = [], disposed = false, ignore;
   const defaultBounds = area => fitBounds({ x: area.x + area.width - 220, y: area.y + area.height - 220, width: 184, height: 184 }, area);
   let restBounds = Number.isFinite(saved.x) && Number.isFinite(saved.y)
@@ -25,10 +27,34 @@ function createDesktopPet(mainWindow, runtime, { directory = app.getPath("userDa
     webPreferences: { preload: path.join(__dirname, "pet-preload.cjs"), nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false } });
   const model = import(pathToFileURL(path.join(__dirname, "../ui/pet-model.js")));
   const save = () => {
-    writeFileSync(preferencesFile + ".tmp", JSON.stringify({ character, theme, selection, x: restBounds.x, y: restBounds.y }));
+    writeFileSync(preferencesFile + ".tmp", JSON.stringify({ character, theme, selection, pomodoro, x: restBounds.x, y: restBounds.y }));
     renameSync(preferencesFile + ".tmp", preferencesFile);
   };
-  const publish = () => { if (!disposed) pet.webContents.send("lingflow-pet:change", { character, theme, expanded }); };
+  const publish = (extra = {}) => {
+    if (!disposed) pet.webContents.send("lingflow-pet:change", { character, theme, expanded, pomodoro: pomodoroSnapshot(pomodoro), ...extra });
+  };
+  const notifyPomodoro = (transitioned) => {
+    if (!transitioned || disposed || process.env.LINGFLOW_PET_SMOKE_DIR) return;
+    try {
+      if (!Notification.isSupported()) return;
+      const doneTitle = transitioned.finishedPhase === "focus" ? "专注时间结束" : "休息时间结束";
+      const nextLabel = phaseTitle(transitioned.nextPhase);
+      const body = transitioned.autoStarted
+        ? `已自动进入「${nextLabel}」，今日累计专注 ${transitioned.completedToday} 轮`
+        : `今日累计专注 ${transitioned.completedToday} 轮，点击桌宠进入「${nextLabel}」`;
+      new Notification({ title: `LingFlow · ${doneTitle}`, body, silent: true }).show();
+    } catch {}
+  };
+  const runPomodoro = (action) => {
+    if (disposed || !action || typeof action !== "object") return pomodoroSnapshot(pomodoro);
+    const prev = pomodoro;
+    const result = pomodoroCommand(pomodoro, action);
+    pomodoro = result.state;
+    if (JSON.stringify(prev) !== JSON.stringify(pomodoro)) save();
+    publish(result.transitioned ? { pomodoroTransition: result.transitioned } : {});
+    if (result.transitioned) notifyPomodoro(result.transitioned);
+    return pomodoroSnapshot(pomodoro);
+  };
   const validSelection = value => value && typeof value === "object" && typeof value.projectId === "string" &&
     value.projectId.length < 200 && (value.specKey == null || typeof value.specKey === "string" && value.specKey.length < 2000);
   const pick = value => { if (validSelection(value)) { selection = { projectId: value.projectId, specKey: value.specKey ?? "current" }; save(); publish(); } };
@@ -48,13 +74,38 @@ function createDesktopPet(mainWindow, runtime, { directory = app.getPath("userDa
     if (!assets.catalog.characters.some(item => item.id === id)) return;
     character = id; save(); publish();
   };
-  const menu = () => Menu.buildFromTemplate([
-    { label: "更换形象", enabled: false },
-    ...assets.catalog.characters.map(item => ({ label: item.name, type: "radio", checked: character === item.id, click: () => selectCharacter(item.id) })),
-    { type: "separator" },
-    { label: "收起状态概览", enabled: expanded, click: () => setExpanded(false) },
-    { label: "打开 LingFlow", click: () => { mainWindow.restore(); mainWindow.show(); mainWindow.focus(); } },
-  ]);
+  const menu = () => {
+    const pomo = pomodoroSnapshot(pomodoro);
+    const pomoStatus = pomo.status === "running"
+      ? `${pomo.phaseLabel} ${pomo.clock}`
+      : pomo.status === "paused"
+        ? `已暂停 ${pomo.clock}`
+        : pomo.completedToday > 0
+          ? `今日 ${pomo.completedToday} 轮`
+          : "空闲";
+    return Menu.buildFromTemplate([
+      { label: "更换形象", enabled: false },
+      ...assets.catalog.characters.map(item => ({ label: item.name, type: "radio", checked: character === item.id, click: () => selectCharacter(item.id) })),
+      { type: "separator" },
+      { id: "pomodoro-visible", label: "显示番茄钟", type: "checkbox", checked: pomo.visible, click: () => {
+        const next = runPomodoro({ type: "visible", visible: !pomo.visible });
+        if (next.visible && !expanded) setExpanded(true);
+      } },
+      ...pomo.visible ? [{ id: "pomodoro-controls", label: `番茄钟（${pomoStatus}）`, submenu: [
+        { label: pomo.status === "running" ? "暂停计时" : pomo.status === "paused" ? "继续计时" : `开始${pomo.phaseLabel} (${Math.round(pomo.totalMs / 60000)} 分)`, click: () => runPomodoro({ type: "toggle" }) },
+        { label: "重置当前计时", enabled: pomo.status !== "idle", click: () => runPomodoro({ type: "reset" }) },
+        { label: "切换到下一阶段", click: () => runPomodoro({ type: "skip" }) },
+        { type: "separator" },
+        ...[15, 25, 45].map(mins => ({ label: `专注 ${mins} 分钟`, type: "checkbox", checked: pomo.focusMinutes === mins, click: () => runPomodoro({ type: "configure", focusMinutes: mins }) })),
+        { type: "separator" },
+        { label: "完成提示音", type: "checkbox", checked: !pomo.muted, click: () => runPomodoro({ type: "configure", muted: !pomo.muted }) },
+        { label: "自动连续下一阶段", type: "checkbox", checked: pomo.autoAdvance, click: () => runPomodoro({ type: "configure", autoAdvance: !pomo.autoAdvance }) },
+      ] }] : [],
+      { type: "separator" },
+      { label: "收起状态概览", enabled: expanded, click: () => setExpanded(false) },
+      { label: "打开 LingFlow", click: () => { mainWindow.restore(); mainWindow.show(); mainWindow.focus(); } },
+    ]);
+  };
   const handlers = [], listeners = [];
   const handle = (channel, action) => {
     channel = "lingflow-pet:" + channel;
@@ -66,15 +117,19 @@ function createDesktopPet(mainWindow, runtime, { directory = app.getPath("userDa
     const callback = (event, ...args) => { if (!disposed && event.sender === sender()) action(...args); };
     ipcMain.on(channel, callback); listeners.push([channel, callback]);
   };
-  handle("initialize", () => ({ catalog: assets.catalog, character, theme, expanded }));
+  handle("initialize", () => ({ catalog: assets.catalog, character, theme, expanded, pomodoro: pomodoroSnapshot(pomodoro) }));
+  handle("pomodoro", action => runPomodoro(action));
   handle("image", (id, animation) => assets.image(id, animation));
   handle("snapshot", async () => {
     let snapshot;
-    if (runtime.workflow) snapshot = await runtime.workflow.snapshot();
+    if (runtime.workflow) snapshot = await runtime.workflow.workbenchSummary(selection.projectId);
     else {
-      const response = await fetch(`http://127.0.0.1:${runtime.port}/api/ui/snapshot`, { method: "POST", headers: {
+      const request = (route, body) => fetch(`http://127.0.0.1:${runtime.port}/api/ui/${route}`, { method: "POST", headers: {
         "Content-Type": "application/json", Authorization: "Bearer " + runtime.uiToken,
-      }, body: "{}", signal: AbortSignal.timeout(4000) });
+      }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
+      let response = await request("summary", { projectId: selection.projectId });
+      if (response.status === 400 && (await response.json().catch(() => null))?.error === "未知接口")
+        response = await request("snapshot", {});
       if (!response.ok) throw Error("进度服务暂不可用");
       snapshot = await response.json();
     }
@@ -125,6 +180,16 @@ function createDesktopPet(mainWindow, runtime, { directory = app.getPath("userDa
     const next = !regions.some(rect => x >= rect.x && y >= rect.y && x <= rect.x + rect.width && y <= rect.y + rect.height);
     if (next !== ignore) { pet.setIgnoreMouseEvents(next, { forward: true }); ignore = next; }
   }, 60);
+  const pomoTimer = setInterval(() => {
+    if (disposed || pomodoro.status !== "running") return;
+    const { state, transitioned } = pomodoroCommand(pomodoro, { type: "tick" });
+    if (transitioned) {
+      pomodoro = state;
+      save();
+      publish({ pomodoroTransition: transitioned });
+      notifyPomodoro(transitioned);
+    }
+  }, 500);
   pet.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   pet.webContents.on("will-navigate", event => event.preventDefault());
   pet.on("close", event => { if (!disposed) { event.preventDefault(); pet.hide(); } });
@@ -147,7 +212,7 @@ function createDesktopPet(mainWindow, runtime, { directory = app.getPath("userDa
     toggle: () => pet.isVisible() ? pet.hide() : show({ useDefaultPosition: true }),
     dispose() {
       if (disposed) return;
-      disposed = true; clearInterval(hitTimer);
+      disposed = true; clearInterval(hitTimer); clearInterval(pomoTimer);
       for (const channel of handlers) ipcMain.removeHandler(channel);
       for (const [channel, callback] of listeners) ipcMain.removeListener(channel, callback);
       pet.destroy();

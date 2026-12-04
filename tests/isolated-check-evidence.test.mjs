@@ -71,3 +71,26 @@ test("a job releases its explicitly declared resource after the previous job fin
   f.store.change(s => { s.checkJobs.find(item => item.id === "held").state = "passed"; });
   assert.equal(f.wf.claimCheck(job.jobId)?.state, "launching");
 });
+
+test("full checks on one worktree queue through uncertain ownership and resume after release", async t => {
+  const f = await fixture(t);
+  f.put(f.testFile, "require('node:assert/strict').equal(require('../implementation.cjs'), 'new');");
+  assert.equal((await f.run("red")).state, "passed");
+  f.put("implementation.cjs", "module.exports = 'new';");
+  assert.equal((await f.run("green")).state, "passed");
+  const peer = { id: "peer-full", state: "launching", startedAt: Date.now(), taskId: "other-ticket",
+    root: f.root, check: { id: "full-project", stage: "full", timeoutMs: 60000, resources: [] } };
+  f.store.change(s => s.checkJobs.push(peer));
+  const { jobId } = f.call("Dev", "check", { taskId: f.taskId, checkId: "full", async: true });
+  const claim = () => f.wf.claimCheck(jobId);
+  assert.equal(claim(), null);
+  f.store.change(s => { s.checkJobs.find(j => j.id === peer.id).state = "uncertain"; });
+  assert.equal(claim(), null);
+  assert.equal(f.store.read().checkJobs.find(j => j.id === jobId).state, "queued");
+  f.store.change(s => {
+    s.checkJobs.find(j => j.id === peer.id).state = "interrupted";
+    s.checkJobs.push({ ...peer, id: "other-worktree", root: f.root + "-other" },
+      { ...peer, id: "local-green", check: { ...peer.check, stage: "green" } });
+  });
+  assert.equal(claim()?.state, "launching");
+});

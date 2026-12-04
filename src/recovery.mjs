@@ -20,6 +20,12 @@ export function resumeTask(state, task, role, reason, now = Date.now()) {
       delete member.patrolEpisode;
     }
   } else {
+    if (task.pausedFrom && task.candidate && task.reworkReason && !task.reworkEvidence?.length &&
+        ["waiting_review", "reviewing", "waiting_verification", "waiting_batch", "ready", "trial"].includes(task.pausedFrom)) {
+      previous.pausedFrom = task.pausedFrom;
+      previous.reworkReason = task.reworkReason;
+      delete task.reworkReason;
+    }
     task.state = task.pausedFrom ?? (task.state === "reviewing" ? "waiting_review" : task.state);
     delete task.pausedFrom;
     task.assignee = null;
@@ -41,4 +47,9 @@ export function resumeTask(state, task, role, reason, now = Date.now()) {
 }
 export function sessionIssue(task, reason, detail, now, attempt = 0) {
   task.deliveryIssue = { reason, detail, at: now, attempt };
+}
+
+export function rebindResult(receipt, operationId) {
+  return { ...receipt, state: "applied", operationId,
+    summary: receipt.summary ?? { from: receipt.rebind?.from, to: receipt.rebind?.to, confirmedPaths: receipt.rebind?.overlap } };
 }

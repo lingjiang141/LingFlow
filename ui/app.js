@@ -1,7 +1,14 @@
-import { isHistoricalTicket, specBoard, specChoices, ticketColumns } from "./spec-board.js";
+import { isHistoricalTicket, roundProgress, specBoard, specChoices, ticketColumns } from "./spec-board.js";
 import { excerpt, handoffLines, handoffRecord } from "./handoff-card.js";
 import { formatQualitySummary, noticeQualitySummary, qualityDimensions, qualityStateLabel } from "./quality-summary.js";
 import { roleDeliveryPresentation } from "./role-delivery.js";
+import {
+  findRoleDropTarget,
+  loadRoleOrder,
+  moveRoleInOrder,
+  orderedRoles,
+  saveRoleOrder,
+} from "./role-order.js";
 
 // uiToken 只在首次加载时出现在 hash 里；抹掉 hash 前先存进 sessionStorage，
 // 这样窗口内刷新（F5 / 比例变化后重载）仍然能通过服务端鉴权。
@@ -37,6 +44,7 @@ const decorateRoleCard =
 let state,
   projectId,
   polling;
+let summaryProject, summaryRevision, usingLegacySnapshot = false;
 const status = {
   queued: "等待准入",
   assigned: "开发中",
@@ -51,7 +59,7 @@ const status = {
   reviewing: "审查中",
   changes_requested: "待主控处理",
   ready: "待汇总",
-  trial: "待用户试用",
+  trial: "已汇总 · 纳入整轮验收",
   accepted: "已验收",
 };
 const taskStatus = (task) => isHistoricalTicket(task) ?
@@ -126,6 +134,7 @@ function form(title, fields, submit, submitLabel = "确认") {
   $("modal-title").textContent = title;
   $("fields").replaceChildren();
   $("form-error").textContent = "";
+  $("cancel").textContent = "取消";
   const submitButton = $("modal-form").querySelector("[type=submit]");
   submitButton.hidden = false;
   submitButton.textContent = submitLabel;
@@ -210,7 +219,7 @@ function deleteProject() {
     "删除项目",
   );
   $("fields").append(
-    node("p", "将移除 LingFlow 中的成员绑定、需求、任务和协作记录。项目文件和 DSH 会话会保留。"),
+    node("p", "将移除 LingFlow 中的成员绑定、需求、任务和协作记录。项目文件和宿主会话会保留。"),
     node("p", project.root),
   );
 }
@@ -228,7 +237,7 @@ function unbindMember(role) {
   );
   $("fields").append(
     node("p", "此成员会暂停投递并等待绑定。现有票据、未读消息和旧对话保留。"),
-    node("p", role.provider === "codex" ? "在新会话绑定同一成员，回到成员卡开启角色。" :
+    node("p", role.provider === "codex" ? "在项目的 Codex App 对话中用 lingflow_connect 申请绑定，再回这里确认并开启角色。" :
       "在同一项目的新 DSH 对话使用 lingflow_connect 申请原成员，再回这里确认绑定并开启角色。"),
   );
 }
@@ -346,6 +355,7 @@ $("add-role").onclick = () => {
   form(
     "添加团队成员",
     [
+      { name: "provider", label: "会话类型", options: [["dsh", "DSH"], ...(state.codexAvailable ? [["codex", "Codex"]] : [])] },
       {
         name: "kind",
         label: "角色类型",
@@ -365,18 +375,21 @@ $("add-role").onclick = () => {
       },
       ...memberFields,
     ],
-    (v, op) =>
-      call(
+    async (v, op) => {
+      const role = await call(
         "addRole",
         {
           projectId,
+          provider: v.provider,
           name: v.name,
           identityPrompt: v.identityPrompt,
           kind: v.kind === "custom" ? v.workflowKind : v.kind,
           customLabel: v.kind === "custom" ? v.customLabel : undefined,
         },
         op,
-      ),
+      );
+      if (role.error) throw Error(role.message ?? role.error);
+    },
   );
   const roleType = $("field-kind");
   const workflowKind = $("field-workflowKind");
@@ -422,17 +435,26 @@ function renameProject(project = state.projects.find((p) => p.id === projectId))
   );
   const input = $("field-name");
   input.maxLength = 80;
-  $("fields").append(node("p", "名称只影响 LingFlow 中的显示与成员上下文；项目目录、成员绑定和 DSH 会话保持不变。", "muted"));
+  $("fields").append(node("p", "名称用于 LingFlow 中的显示和成员上下文。", "muted"));
   input.focus();
   input.select();
 }
 const pencilIcon = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.1 2.2a1.6 1.6 0 0 1 2.3 0l.4.4a1.6 1.6 0 0 1 0 2.3l-7.6 7.6-3.2.8.8-3.2z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="m9.8 3.5 2.7 2.7" stroke="currentColor" stroke-width="1.4"/></svg>';
+const sidebarIcon = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.4" width="12.4" height="11.2" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><line x1="5.8" y1="2.4" x2="5.8" y2="13.6" stroke="currentColor" stroke-width="1.4"/></svg>';
+const sidebarCollapseIcon = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 4.2 6 8l3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><line x1="3.5" y1="3.2" x2="3.5" y2="12.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
 const folderIcon = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3.1l1.2 1.4H13c.7 0 1.2.5 1.2 1.2v6.6c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2V4.2z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 const terminalIcon = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.6" width="12.4" height="10.8" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M4.6 6.2 7 8 4.6 9.8M8.3 10.2h3.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const codexIcon = `<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round">
+  ${[0, 60, 120, 180, 240, 300].map(angle =>
+    `<path transform="rotate(${angle} 8 8)" d="M4.2 8.4v-3a3.75 3.75 0 0 1 6.35-2.7M4.2 7.1l3.8-2.2 2.7 1.55"/>`).join("")}
+</svg>`;
+const dshIcon = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.3 9.4c0-2 1.7-3.6 4-3.6 2.1 0 3.4 1.5 4 2.8.9-.1 1.6-.8 2-1.7-.8-.6-1.1-1.5-1-2.5 1 .1 1.7.6 2.2 1.2.6-.6 1.3-.9 2.3-.9 0 1.7-.9 2.7-2.1 3.2-.7 3.1-3.3 5-6.8 5-2.7 0-4.6-1.2-4.6-3.5ZM4.4 8.3h.1m-3.1 2h2.1M5 4.3V3m0 .7c-.5-.7-1.1-1-1.8-1.1M5 3.7c.5-.7 1.1-1 1.8-1.1"/></svg>';
 const pathTail = (root = "") => root.split(/[\\/]+/).filter(Boolean).slice(-2).join(" / ") || root;
 const PROJECT_ORDER_KEY = "lingflow.projectOrder";
 let draggingProjectId = null;
 let suppressProjectClick = false;
+let draggingRoleId = null;
+let suppressRoleClick = false;
 function loadProjectOrder() {
   try {
     const raw = localStorage.getItem(PROJECT_ORDER_KEY);
@@ -461,10 +483,14 @@ function projectItem(p) {
       suppressProjectClick = false;
       return;
     }
+    if (isCompactViewport() && compactDrawerOpen) {
+      compactDrawerOpen = false;
+      syncSidebarState();
+    }
     if (projectId === p.id) return;
     projectId = p.id;
     taskPage = 1;
-    render();
+    return refresh();
   }, "project-link");
   link.title = `${p.name}\n${p.root}\n双击重命名 · 长按拖动调整顺序`;
   link.ondblclick = () => renameProject(p);
@@ -559,6 +585,60 @@ function projectItem(p) {
 $("new-project").onclick = newProject;
 $("first-project").onclick = newProject;
 $("delete-project").onclick = deleteProject;
+const SIDEBAR_PREF_KEY = "lingflow.sidebar-collapsed.v1";
+const SIDEBAR_COMPACT_WIDTH = 900;
+const isCompactViewport = () => window.innerWidth <= SIDEBAR_COMPACT_WIDTH;
+let wideSidebarCollapsed = (() => {
+  try { return localStorage.getItem(SIDEBAR_PREF_KEY) === "1"; }
+  catch { return false; }
+})();
+let compactDrawerOpen = false;
+function syncSidebarState() {
+  const compact = isCompactViewport();
+  if (!compact) compactDrawerOpen = false;
+  const open = compact ? compactDrawerOpen : !wideSidebarCollapsed;
+  document.documentElement.dataset.sidebar = open && !compact ? "expanded" : "collapsed";
+  document.documentElement.dataset.sidebarDrawer = compact && compactDrawerOpen ? "open" : "closed";
+  $("sidebar-backdrop").hidden = !(compact && compactDrawerOpen);
+  const label = open ? "收起工作空间侧边栏" : "展开工作空间侧边栏";
+  const toggleBtn = $("sidebar-toggle");
+  toggleBtn.title = label;
+  toggleBtn.setAttribute("aria-label", label);
+  toggleBtn.setAttribute("aria-expanded", String(open));
+  toggleBtn.classList.toggle("is-collapsed", !open);
+}
+$("sidebar-toggle").innerHTML = sidebarIcon;
+$("sidebar-collapse").innerHTML = sidebarCollapseIcon;
+$("sidebar-toggle").onclick = () => {
+  if (isCompactViewport()) {
+    compactDrawerOpen = !compactDrawerOpen;
+  } else {
+    wideSidebarCollapsed = !wideSidebarCollapsed;
+    try { localStorage.setItem(SIDEBAR_PREF_KEY, wideSidebarCollapsed ? "1" : "0"); } catch {}
+  }
+  syncSidebarState();
+};
+$("sidebar-collapse").onclick = () => {
+  if (isCompactViewport()) {
+    compactDrawerOpen = false;
+  } else {
+    wideSidebarCollapsed = true;
+    try { localStorage.setItem(SIDEBAR_PREF_KEY, "1"); } catch {}
+  }
+  syncSidebarState();
+};
+$("sidebar-backdrop").onclick = () => {
+  compactDrawerOpen = false;
+  syncSidebarState();
+};
+window.addEventListener("resize", syncSidebarState);
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && compactDrawerOpen && !$("modal").open && !document.querySelector("dialog[open]")) {
+    compactDrawerOpen = false;
+    syncSidebarState();
+  }
+});
+syncSidebarState();
 $("open-folder").innerHTML = folderIcon;
 $("open-folder").onclick = () => {
   if (!projectId) return;
@@ -616,6 +696,7 @@ $("controller-settings").onclick = () => {
 $("check-settings").onclick = () => {
   $("modal-title").textContent = "后台检查";
   $("form-error").textContent = "";
+  $("cancel").textContent = "关闭";
   $("modal-form").onsubmit = (event) => event.preventDefault();
   $("modal-form").querySelector("[type=submit]").hidden = true;
   const jobs = (state.checkJobs ?? []).filter((job) => job.projectId === projectId).slice(-20).reverse();
@@ -636,9 +717,22 @@ $("patrol-settings").onclick = () => {
     name: "enabled", label: "项目巡检", value: project.autoPatrol === false ? "off" : "on",
     options: [["on", "开启巡检和有限续接"], ["off", "暂停自动巡检"]],
   }], (values, op) => call("setAutoPatrol", { projectId: project.id, enabled: values.enabled === "on" }, op), "保存");
-  $("fields").append(node("p", "巡检查看已开启角色的实时 DSH 状态。确认空闲且有需要续接的责任时有限重试；异常和待对账情况显示在团队会话。", "muted"));
+  $("fields").append(node("p", "巡检查看已开启角色的会话状态。确认空闲且仍有责任时有限重试。异常和待对账情况显示在团队会话。", "muted"));
 };
 $("cancel").onclick = () => $("modal").close();
+let modalPointerDownOnBackdrop = false;
+$("modal").addEventListener("pointerdown", (event) => {
+  modalPointerDownOnBackdrop = event.target === $("modal");
+});
+$("modal").addEventListener("click", (event) => {
+  const startedOnBackdrop = modalPointerDownOnBackdrop;
+  modalPointerDownOnBackdrop = false;
+  if (event.target !== $("modal")) return;
+  if (event.detail > 0 && !startedOnBackdrop) return;
+  if ($("modal-form").querySelector("[type=submit]").hidden) {
+    $("modal").close();
+  }
+});
 function showDimensions(title, record) {
   const section = node("section", undefined, "quality-dimensions");
   section.append(node("h3", title));
@@ -654,14 +748,58 @@ function showDimensions(title, record) {
   }
   return section;
 }
-function detail(task) {
-  $("modal-title").textContent = task.title;
-  $("fields").replaceChildren();
+async function showRoundAcceptance(requirementId) {
+  const review = await call("roundAcceptance", { requirementId });
+  if (review.error) throw Error(review.message ?? review.next ?? review.error);
+  if (review.state !== "ready") {
+    form("整轮验收进度", [], () => {});
+    $("cancel").textContent = "关闭";
+    $("modal-form").querySelector("[type=submit]").hidden = true;
+    const lines = (review.pending ?? []).map(item =>
+      `${item.ticketKey ?? item.title} · ${status[item.state] ?? (item.state === "planned" ? "待派发" : item.state)}`);
+    for (const item of review.skipped ?? []) lines.push(`${item.ticketKey ?? item.taskId} · ${item.reason}`);
+    $("fields").append(node("pre", lines.join("\n") || (review.state === "accepted" ? "本轮已验收" : "暂无可验收的清单")));
+    return;
+  }
+  const fields = [{ name: "evidence", label: "整轮实际试用结果", multiline: true }];
+  if (review.drifted.length) fields.push({ name: "reason", multiline: true,
+    label: `以下票的候选已变化，请填写变化原因并确认已试用清单中的最终版本：${review.drifted.join("、")}` });
+  form("整轮验收", fields, async (values, op) => {
+    const result = await call("closeRound", { requirementId, reviewId: review.reviewId, ...values,
+      ...(review.drifted.length && { confirmDrift: true }) }, op);
+    if (result.state !== "accepted") throw Error(result.reason ?? result.message ?? result.next ?? "整轮验收尚未登记");
+  }, "确认整轮通过");
+  const checklist = node("section");
+  for (const step of review.steps) {
+    checklist.append(node("h3", [step.ticketKey, step.title].filter(Boolean).join(" · ")), node("pre", step.instructions));
+    for (const ac of step.expected) checklist.append(node("p", `预期 · ${ac.text}`));
+    if (step.limits) checklist.append(node("p", `限制 · ${step.limits}`, "muted"));
+  }
+  $("fields").prepend(checklist);
+}
+async function detail(summary) {
+  $("modal-title").textContent = summary.title;
+  const loading = node("p", "正在读取原票与检查记录…", "muted");
+  $("fields").replaceChildren(loading);
   $("form-error").textContent = "";
+  $("cancel").textContent = "关闭";
+  $("modal-form").onsubmit = (event) => event.preventDefault();
   $("modal-form").querySelector("[type=submit]").hidden = true;
-  const requirement = state.requirements.find(
-    (r) => r.id === task.requirementId,
-  );
+  if (!$("modal").open) $("modal").showModal();
+  try {
+    const entry = usingLegacySnapshot ? { task: summary,
+      requirement: state.requirements.find(item => item.id === summary.requirementId),
+      checkJobs: (state.checkJobs ?? []).filter(job => job.taskId === summary.id || job.taskIds?.includes(summary.id)) }
+      : await api("task-detail", { taskId: summary.id });
+    if (loading.isConnected && $("modal").open) {
+      loading.remove();
+      renderDetail(entry);
+    }
+  } catch (error) {
+    if (loading.isConnected && $("modal").open) loading.textContent = error.message;
+  }
+}
+function renderDetail({ task, requirement, checkJobs }) {
   const timing = task.waitTimings;
   const seconds = ms => (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + " 秒";
   const content = [
@@ -670,7 +808,7 @@ function detail(task) {
     task.sources?.spec?.file && `冻结规格：${task.sources.spec.file} · ${task.sources.spec.digest?.slice(0, 8) ?? "—"}`,
     `版本：${task.revision}`,
     `受理：${new Date(task.acceptedAt).toLocaleString()}`,
-    `DSH 送达：${task.deliveredAt ? new Date(task.deliveredAt).toLocaleString() : "尚无回执"}`,
+    `会话送达：${task.deliveredAt ? new Date(task.deliveredAt).toLocaleString() : "尚无回执"}`,
     `报告入库：${task.reportedAt ? new Date(task.reportedAt).toLocaleString() : "尚未报告"}`,
     `需求：${requirement?.text}`,
     `任务：${task.description}`,
@@ -723,7 +861,7 @@ function detail(task) {
     "quality-failed": "已确认质量问题",
     "environment-failed": "环境/前置失败",
   };
-  for (const job of (state.checkJobs ?? []).filter((item) => item.taskId === task.id || item.taskIds?.includes(task.id))) {
+  for (const job of checkJobs) {
     const classification = checkClassifications[job.classification];
     $("fields").append(node("p", `后台检查 · ${job.check.id} · ${job.state}${job.source === "bridge-direct" ? " · 直连桥接" : ""}${classification ? " · " + classification : ""}${job.error ? " · " + job.error : ""}`));
     if (job.environmentFailure && job.hint) $("fields").append(node("p", job.hint));
@@ -736,12 +874,12 @@ function detail(task) {
         (values, op) => call("reconcileCheck", { jobId: job.id, ...values }, op))));
   }
   if (task.state === "ready" && task.verification && !isHistoricalTicket(task))
-    $("fields").append(node("p", "等待 DSH 主控核对证据并汇总试用步骤。", "muted"));
+    $("fields").append(node("p", "等待主控核对证据并汇总试用步骤。", "muted"));
   if (task.state === "ready" && task.readOnly && !isHistoricalTicket(task))
     actions.append(
       button("主控汇总试用", () =>
         form(
-          "交付用户试用",
+          "保存本票试用步骤",
           [
             {
               name: "instructions",
@@ -753,9 +891,11 @@ function detail(task) {
         ),
       ),
     );
-  if (task.state === "trial" && (task.readOnly || task.verification) && !isHistoricalTicket(task))
-    actions.append(
-      button("记录业务验收", () =>
+  if (task.state === "trial" && (task.readOnly || task.verification) && !isHistoricalTicket(task)) {
+    if (task.requirementId) actions.append(button("查看整轮验收", () => showRoundAcceptance(task.requirementId)));
+    const single = node("details");
+    single.append(node("summary", "单票提前验收"),
+      button("记录单票结论", () =>
         form(
           "用户业务验收",
           [
@@ -769,6 +909,8 @@ function detail(task) {
         ),
       ),
     );
+    actions.append(single);
+  }
   if (
     [
       "changes_requested",
@@ -808,6 +950,342 @@ function detail(task) {
   $("fields").append(actions);
   if (!$("modal").open) $("modal").showModal();
 }
+
+function clearRoleDropIndicators() {
+  const container = $("roles");
+  if (!container) return;
+  for (const el of container.querySelectorAll("article.role")) {
+    el.classList.remove("drop-before", "drop-after");
+    delete el.dataset.dropAxis;
+  }
+  for (const line of container.querySelectorAll(".role-drop-line")) {
+    line.remove();
+  }
+}
+
+function attachRoleReorder(card, role, currentProjectId) {
+  let holdTimer = null;
+  let dragStart = null;
+  let dropTarget = null;
+  let ghost = null;
+  let ghostOffset = null;
+
+  const isSameTarget = (a, b) =>
+    a === b || (a && b && a.id === b.id && a.after === b.after && a.axis === b.axis);
+
+  const applyDropTarget = (next) => {
+    if (isSameTarget(dropTarget, next)) return;
+    dropTarget = next;
+    clearRoleDropIndicators();
+    if (!next) return;
+    const targetEl = [...$("roles").querySelectorAll("article.role")]
+      .find((el) => el.dataset.roleId === next.id);
+    if (!targetEl) return;
+    targetEl.classList.add(next.after ? "drop-after" : "drop-before");
+    targetEl.dataset.dropAxis = next.axis;
+    const line = node("span", undefined, "role-drop-line");
+    line.setAttribute("aria-hidden", "true");
+    targetEl.append(line);
+  };
+
+  const cleanupListeners = () => {
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", onPointerCancel);
+    window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("blur", onWindowBlur);
+  };
+
+  const cancelPendingHold = () => {
+    if (holdTimer) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    dragStart = null;
+    cleanupListeners();
+  };
+
+  const finishDrag = (commit) => {
+    if (holdTimer) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    cleanupListeners();
+    if (draggingRoleId !== role.id) {
+      dragStart = null;
+      return;
+    }
+    const finalTarget = dropTarget;
+    if (dragStart?.pointerId != null) {
+      try {
+        if (card.hasPointerCapture?.(dragStart.pointerId)) {
+          card.releasePointerCapture(dragStart.pointerId);
+        }
+      } catch {}
+    }
+    card.classList.remove("is-dragging");
+    document.body.classList.remove("is-reordering-roles");
+    if (ghost) {
+      ghost.remove();
+      ghost = null;
+    }
+    clearRoleDropIndicators();
+    dropTarget = null;
+    ghostOffset = null;
+    dragStart = null;
+
+    if (commit && finalTarget && finalTarget.id !== role.id) {
+      const existingOrder = loadRoleOrder(currentProjectId);
+      const activeIds = orderedRoles(
+        (state?.roles ?? []).filter((x) => x.projectId === currentProjectId && !x.archivedAt),
+        existingOrder,
+      ).map((x) => x.id);
+      const nextActiveIds = moveRoleInOrder(activeIds, role.id, finalTarget.id, finalTarget.after);
+      const activeSet = new Set(nextActiveIds);
+      const preservedInactive = existingOrder.filter((id) => !activeSet.has(id));
+      saveRoleOrder(currentProjectId, [...nextActiveIds, ...preservedInactive]);
+    }
+
+    draggingRoleId = null;
+    suppressRoleClick = true;
+    setTimeout(() => { suppressRoleClick = false; }, 0);
+    render();
+  };
+
+  const updateDragPosition = (clientX, clientY) => {
+    if (ghost && ghostOffset) {
+      ghost.style.left = `${clientX - ghostOffset.x}px`;
+      ghost.style.top = `${clientY - ghostOffset.y}px`;
+    }
+    const items = [...$("roles").querySelectorAll("article.role")].map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        id: el.dataset.roleId,
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+      };
+    });
+    applyDropTarget(findRoleDropTarget(items, role.id, clientX, clientY));
+  };
+
+  function onPointerMove(e) {
+    if (!dragStart) return;
+    if (dragStart.pointerId != null && e.pointerId != null && e.pointerId !== dragStart.pointerId) return;
+    if (draggingRoleId !== role.id) {
+      if (Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) > 6) {
+        cancelPendingHold();
+      }
+      return;
+    }
+    updateDragPosition(e.clientX, e.clientY);
+  }
+
+  function onPointerUp(e) {
+    if (!dragStart) return;
+    if (dragStart.pointerId != null && e.pointerId != null && e.pointerId !== dragStart.pointerId) return;
+    if (draggingRoleId !== role.id) {
+      cancelPendingHold();
+      return;
+    }
+    updateDragPosition(e.clientX, e.clientY);
+    finishDrag(true);
+  }
+
+  function onPointerCancel(e) {
+    if (!dragStart) return;
+    if (dragStart.pointerId != null && e.pointerId != null && e.pointerId !== dragStart.pointerId) return;
+    if (draggingRoleId !== role.id) {
+      cancelPendingHold();
+      return;
+    }
+    finishDrag(false);
+  }
+
+  function onKeyDown(e) {
+    if (e.key === "Escape") finishDrag(false);
+  }
+
+  function onWindowBlur() {
+    if (draggingRoleId === role.id) finishDrag(false);
+    else cancelPendingHold();
+  }
+
+  card.addEventListener("dragstart", (e) => e.preventDefault());
+  card.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || draggingRoleId) return;
+    if (e.target.closest(".role-actions, .role-menu, .role-more-wrap, .card-appearance, a, input, select, textarea, button:not(.role-name)")) {
+      return;
+    }
+    if ($("roles").querySelectorAll("article.role").length < 2) return;
+    dragStart = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onWindowBlur);
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      if (!dragStart) return;
+      draggingRoleId = role.id;
+      if (openRoleMenu) {
+        openRoleMenu = null;
+        document.querySelectorAll(".role.is-menu-open").forEach((c) => c.classList.remove("is-menu-open"));
+        document.querySelectorAll(".role-menu").forEach((m) => { m.hidden = true; });
+      }
+      const rect = card.getBoundingClientRect();
+      ghostOffset = { x: dragStart.x - rect.left, y: dragStart.y - rect.top };
+      ghost = card.cloneNode(true);
+      ghost.classList.remove("is-dragging", "is-menu-open", "drop-before", "drop-after");
+      ghost.classList.add("role-drag-ghost");
+      ghost.style.width = `${rect.width}px`;
+      ghost.style.height = `${rect.height}px`;
+      ghost.style.left = `${rect.left}px`;
+      ghost.style.top = `${rect.top}px`;
+      ghost.setAttribute("aria-hidden", "true");
+      for (const menu of ghost.querySelectorAll(".role-menu")) menu.remove();
+      document.body.append(ghost);
+      card.classList.add("is-dragging");
+      document.body.classList.add("is-reordering-roles");
+      try { card.setPointerCapture(dragStart.pointerId); } catch {}
+    }, 240);
+  });
+}
+
+function roleCard(r, totalCount, currentProjectId) {
+  const isCodex = r.provider === "codex";
+  const card = node("article", undefined, "role");
+  card.dataset.roleId = r.id;
+  card.dataset.state = r.enabled ? "enabled" : r.sessionId ? "paused" : "unbound";
+  card.dataset.reorderable = totalCount > 1 ? "true" : "false";
+  card.draggable = false;
+  const head = node("div", undefined, "role-head");
+  const identity = node("div", undefined, "role-heading");
+  const harness = isCodex ? "Codex" : "DSH";
+  const icon = node("span", undefined, "role-harness-icon");
+  icon.title = harness;
+  icon.setAttribute("role", "img");
+  icon.setAttribute("aria-label", harness);
+  icon.innerHTML = isCodex ? codexIcon : dshIcon;
+  const name = button(r.name, () => {
+    if (suppressRoleClick) {
+      suppressRoleClick = false;
+      return;
+    }
+    renameMember(r);
+  }, "role-name");
+  name.title = "点击改名";
+  name.setAttribute("aria-label", `修改成员名称：${r.name}`);
+  const connState = !r.sessionId ? "unbound" : !r.connected ? "offline" : r.state === "running" ? "running" : "idle";
+  const connText = !r.sessionId ? "待绑定" : !r.connected ? "离线" : r.state === "running" ? "运行中" : "空闲";
+  const dot = node("span", connText, "role-dot");
+  dot.dataset.status = connState;
+  identity.append(icon, name);
+  head.append(identity, dot);
+  card.append(head);
+
+  const roleKind = r.customLabel ? `${r.customLabel}(${roleLabels[r.kind] ?? legacyRoleLabels[r.kind]})` : (roleLabels[r.kind] ?? legacyRoleLabels[r.kind]);
+  const metaParts = [roleKind, r.isPrimary ? "通知负责人" : "",
+    r.sessionId ? `待输入 ${r.pending ?? 0}` : "等待会话绑定"].filter(Boolean);
+  card.append(node("p", metaParts.join(" · "), "role-meta"));
+
+  const delivery = roleDeliveryPresentation(r);
+  const activity = roleActions.get(r.id);
+  const alertText = activity?.error || activity?.pending ? activity.message :
+    r.codexDeliveryIssue || delivery.issue || activity?.message;
+  if (alertText) {
+    const line = node("p", alertText, "role-feedback" + (activity?.error || delivery.issue || r.codexDeliveryIssue ? " role-feedback-error" : ""));
+    line.title = alertText;
+    line.setAttribute("role", activity?.error ? "alert" : "status");
+    card.append(line);
+  }
+
+  const legacyCodex = isCodex && r.sessionId && !r.nativeCodex;
+  if (isCodex && (!r.sessionId || legacyCodex)) card.append(node("p", legacyCodex
+    ? "请在 Codex App 的原对话申请绑定。要换对话，先在成员菜单解绑。"
+    : "在 Codex App 中用 lingflow_connect 申请绑定。", "role-feedback"));
+  const mainBtn = button(
+    !r.sessionId || legacyCodex && !r.enabled ? "等待绑定" : r.enabled ? "暂停投递" : "开启角色",
+    () => changeRoleDelivery(r, !r.enabled),
+    r.enabled ? "role-primary-btn is-enabled" : "role-primary-btn is-paused",
+  );
+  mainBtn.title = !r.sessionId || legacyCodex && !r.enabled ? ("在 " + harness + " 会话申请绑定") :
+    r.enabled ? "保留原任务，暂停 LingFlow 的投递及此角色的团队工具访问；不会终止宿主会话" :
+      "恢复投递与团队工具，沿原会话续接";
+  mainBtn.disabled = !r.sessionId || legacyCodex && !r.enabled || Boolean(activity?.pending);
+
+  const extraItems = [];
+  if (delivery.rearm) {
+    const rearm = button("恢复未读投递", async () => {
+      openRoleMenu = null;
+      const result = await call(delivery.rearm.command, delivery.rearm.args);
+      if (result.state === "blocked") throw Error(result.detail);
+      await refresh();
+    });
+    rearm.disabled = !r.connected || Boolean(activity?.pending);
+    extraItems.push(rearm);
+  }
+  if (r.enabled && r.sessionId) {
+    const resume = button("续接原会话", () => { openRoleMenu = null; return changeRoleDelivery(r, true, true); });
+    resume.disabled = Boolean(activity?.pending) || ["offline", "waiting-idle"].includes(r.resumeStatus);
+    extraItems.push(resume);
+  }
+  if (r.sessionId) {
+    const unbind = button("解绑会话", () => { openRoleMenu = null; return unbindMember(r); });
+    unbind.disabled = Boolean(activity?.pending);
+    extraItems.push(unbind);
+  }
+  if (r.kind === "controller" && !r.isPrimary) {
+    extraItems.push(button("设为通知负责人", async () => {
+      openRoleMenu = null;
+      await call("setPrimaryController", { roleId: r.id });
+      await refresh();
+    }));
+  }
+  if (!r.isPrimary && !r.enabled) {
+    extraItems.push(button("归档成员", () => {
+      openRoleMenu = null;
+      form(`归档「${r.name}」？`, [], (_v, op) => call("archiveRole", { roleId: r.id }, op), "归档成员");
+      $("fields").append(node("p", "成员会从当前团队移除。未完成的原票和协作记录保留，由主控另行处理。"));
+    }));
+  }
+
+  const actions = node("div", undefined, "role-actions");
+  actions.append(mainBtn);
+  if (extraItems.length) {
+    const moreWrap = node("div", undefined, "role-more-wrap");
+    const menu = node("div", undefined, "role-menu");
+    const isMenuOpen = openRoleMenu === r.id;
+    menu.hidden = !isMenuOpen;
+    if (isMenuOpen) card.classList.add("is-menu-open");
+    menu.append(...extraItems);
+    const moreBtn = button("···", (e) => {
+      e?.stopPropagation();
+      openRoleMenu = openRoleMenu === r.id ? null : r.id;
+      document.querySelectorAll(".role.is-menu-open").forEach((c) => c.classList.remove("is-menu-open"));
+      document.querySelectorAll(".role-menu").forEach((m) => { m.hidden = true; });
+      const nextOpen = openRoleMenu === r.id;
+      menu.hidden = !nextOpen;
+      card.classList.toggle("is-menu-open", nextOpen);
+    }, "role-more-btn");
+    moreBtn.title = "更多成员操作";
+    moreBtn.setAttribute("aria-label", "更多成员操作");
+    moreWrap.append(moreBtn, menu);
+    actions.append(moreWrap);
+  }
+  card.append(actions);
+  try {
+    decorateRoleCard(card, r);
+  } catch (error) {
+    console.warn("角色卡外观装饰失败", error);
+  }
+  if (totalCount > 1) attachRoleReorder(card, r, currentProjectId);
+  return card;
+}
+
 function render() {
   const project = state.projects.find((p) => p.id === projectId);
   $("empty").hidden = !!project;
@@ -826,113 +1304,14 @@ function render() {
   }
   if (!project) return;
   $("patrol-settings").textContent = project.autoPatrol === false ? "自动巡检 · 已暂停" : "自动巡检 · 已开启";
-  const activeRoles = state.roles.filter((r) => r.projectId === projectId && !r.archivedAt);
-  $("roles-count").textContent = `(${activeRoles.length})`;
-  $("roles").replaceChildren(
-    ...activeRoles.map((r) => {
-      const card = node("article", undefined, "role");
-      card.dataset.state = r.enabled ? "enabled" : r.sessionId ? "paused" : "unbound";
-      const head = node("div", undefined, "role-head");
-      const name = button(r.name, () => renameMember(r), "role-name");
-      name.title = "点击改名";
-      name.setAttribute("aria-label", `修改成员名称：${r.name}`);
-      const connState = !r.sessionId ? "unbound" : !r.connected ? "offline" : r.state === "running" ? "running" : "idle";
-      const connText = !r.sessionId ? "待绑定" : !r.connected ? "离线" : r.state === "running" ? "运行中" : "空闲";
-      const dot = node("span", connText, "role-dot");
-      dot.dataset.status = connState;
-      head.append(name, dot);
-      card.append(head);
-
-      const roleKind = r.customLabel ? `${r.customLabel}(${roleLabels[r.kind] ?? legacyRoleLabels[r.kind]})` : (roleLabels[r.kind] ?? legacyRoleLabels[r.kind]);
-      const metaParts = [roleKind, r.isPrimary ? "通知负责人" : "", r.sessionId ? `待输入 ${r.pending ?? 0}` : "等待会话绑定"].filter(Boolean);
-      card.append(node("p", metaParts.join(" · "), "role-meta"));
-
-      const delivery = roleDeliveryPresentation(r);
-      const activity = roleActions.get(r.id);
-      const alertText = activity?.error || activity?.pending ? activity.message : delivery.issue ? delivery.issue : activity?.message;
-      if (alertText) {
-        const line = node("p", alertText, "role-feedback" + (activity?.error || delivery.issue ? " role-feedback-error" : ""));
-        line.title = alertText;
-        line.setAttribute("role", activity?.error ? "alert" : "status");
-        card.append(line);
-      }
-
-      const mainBtn = button(
-        !r.sessionId ? "等待绑定" : r.enabled ? "暂停投递" : "开启角色",
-        () => changeRoleDelivery(r, !r.enabled),
-        r.enabled ? "role-primary-btn is-enabled" : "role-primary-btn is-paused",
-      );
-      mainBtn.title = r.enabled ? "保留原任务，暂停 LingFlow 的投递及此角色的团队工具访问；不会终止宿主会话" : "恢复投递与团队工具，沿原会话续接";
-      mainBtn.disabled = !r.sessionId || Boolean(activity?.pending);
-
-      const extraItems = [];
-      if (delivery.rearm) {
-        const rearm = button("恢复未读投递", async () => {
-          openRoleMenu = null;
-          const result = await call(delivery.rearm.command, delivery.rearm.args);
-          if (result.state === "blocked") throw Error(result.detail);
-          await refresh();
-        });
-        rearm.disabled = !r.connected || Boolean(activity?.pending);
-        extraItems.push(rearm);
-      }
-      if (r.enabled && r.sessionId) {
-        const resume = button("续接原会话", () => { openRoleMenu = null; return changeRoleDelivery(r, true, true); });
-        resume.disabled = Boolean(activity?.pending) || ["offline", "waiting-idle"].includes(r.resumeStatus);
-        extraItems.push(resume);
-      }
-      if (r.sessionId) {
-        const unbind = button("解绑会话", () => { openRoleMenu = null; return unbindMember(r); });
-        unbind.disabled = Boolean(activity?.pending);
-        extraItems.push(unbind);
-      }
-      if (r.kind === "controller" && !r.isPrimary) {
-        extraItems.push(button("设为通知负责人", async () => {
-          openRoleMenu = null;
-          await call("setPrimaryController", { roleId: r.id });
-          await refresh();
-        }));
-      }
-      if (!r.isPrimary && !r.enabled) {
-        extraItems.push(button("归档成员", () => {
-          openRoleMenu = null;
-          form(`归档「${r.name}」？`, [], (_v, op) => call("archiveRole", { roleId: r.id }, op), "归档成员");
-          $("fields").append(node("p", "成员会从当前团队移除。未完成的原票和协作记录保留，由主控另行处理。"));
-        }));
-      }
-
-      const actions = node("div", undefined, "role-actions");
-      actions.append(mainBtn);
-      if (extraItems.length) {
-        const moreWrap = node("div", undefined, "role-more-wrap");
-        const menu = node("div", undefined, "role-menu");
-        const isMenuOpen = openRoleMenu === r.id;
-        menu.hidden = !isMenuOpen;
-        if (isMenuOpen) card.classList.add("is-menu-open");
-        menu.append(...extraItems);
-        const moreBtn = button("···", (e) => {
-          e?.stopPropagation();
-          openRoleMenu = openRoleMenu === r.id ? null : r.id;
-          document.querySelectorAll(".role.is-menu-open").forEach((c) => c.classList.remove("is-menu-open"));
-          document.querySelectorAll(".role-menu").forEach((m) => { m.hidden = true; });
-          const nextOpen = openRoleMenu === r.id;
-          menu.hidden = !nextOpen;
-          card.classList.toggle("is-menu-open", nextOpen);
-        }, "role-more-btn");
-        moreBtn.title = "更多成员操作";
-        moreBtn.setAttribute("aria-label", "更多成员操作");
-        moreWrap.append(moreBtn, menu);
-        actions.append(moreWrap);
-      }
-      card.append(actions);
-      try {
-        decorateRoleCard(card, r);
-      } catch (error) {
-        console.warn("角色卡外观装饰失败", error);
-      }
-      return card;
-    }),
+  const activeRoles = orderedRoles(
+    state.roles.filter((r) => r.projectId === projectId && !r.archivedAt),
+    loadRoleOrder(projectId),
   );
+  $("roles-count").textContent = `(${activeRoles.length})`;
+  if (!draggingRoleId) {
+    $("roles").replaceChildren(...activeRoles.map((r) => roleCard(r, activeRoles.length, projectId)));
+  }
   $("no-roles").hidden = $("roles").childElementCount > 0;
   $("requests").replaceChildren(
     ...state.requests
@@ -947,7 +1326,7 @@ function render() {
       .map((r) => {
         const row = node(
           "div",
-          `绑定申请 · ${state.roles.find((a) => a.id === r.roleId).name} · ${r.sessionId}`,
+          `绑定申请 · ${r.provider === "codex" ? "Codex" : "DSH"} · ${state.roles.find((a) => a.id === r.roleId).name} · ${r.sessionId}`,
           "binding",
         );
         row.append(
@@ -1016,6 +1395,24 @@ function render() {
   m1.append(m1Row, m1Bar);
   if (visiblePlanned.length) {
     m1.append(node("div", `已规划待派发 ${visiblePlanned.length} 张（不计入收口分母）`, "metric-sub metric-planned-note"));
+  }
+  const roundNames = new Map(currentTasks.filter(task => task.state === "trial" && task.requirementId)
+    .map(task => [task.requirementId, task.ticketKey ?? task.title]));
+  const readyRounds = [...roundNames].filter(([id]) => roundProgress(state.tasks, projectPlanned, id).state === "ready");
+  if (readyRounds.length) {
+    const picker = node("select");
+    if (readyRounds.length > 1) {
+      picker.setAttribute("aria-label", "选择验收轮次");
+      const previous = $("spec-metrics").querySelector("select")?.value;
+      for (const [id, label] of readyRounds) {
+        const option = node("option", `含 ${label} 的需求`);
+        option.value = id;
+        if (id === previous) option.selected = true;
+        picker.append(option);
+      }
+      m1.append(picker);
+    }
+    m1.append(button("整轮验收", () => showRoundAcceptance(picker.value || readyRounds[0][0])));
   }
 
   const m2 = node("div", undefined, "metric-card");
@@ -1163,8 +1560,8 @@ function render() {
       .reverse()
       .map((n) => {
         const task = state.tasks.find((item) => item.id === n.taskId);
-        const report = handoffRecord(n, task);
-        const quality = noticeQualitySummary(n, task);
+        const report = n.presentation ? n.presentation.report : handoffRecord(n, task);
+        const quality = n.presentation ? n.presentation.quality : noticeQualitySummary(n, task);
         const [kind] = (n.key ?? "").split(":");
         const rawSummary = String(n.summary ?? "");
         const jsonMatch = rawSummary.match(/^(.*?)(?:\s*[:：]\s*(\{[\s\S]*\}))$/);
@@ -1198,7 +1595,7 @@ function render() {
           parsedJson ? "原始 JSON：" + JSON.stringify(parsedJson, null, 2) : null,
           quality ? (quality.fromReviewAssignment ? "开发自测 · " : "") + quality.line : null,
           report?.summary || report?.findings ? excerpt(report.summary ?? report.findings, 600) : null,
-          ...handoffLines(n, task, state.roles),
+          ...(n.presentation?.lines ?? handoffLines(n, task, state.roles)),
         ].filter(Boolean);
 
         const headActions = node("div", undefined, "notice-actions");
@@ -1239,16 +1636,28 @@ function render() {
   );
 }
 function refresh() {
-  return polling ??= api("snapshot").then((snapshot) => {
-    state = snapshot;
-    if (!state.projects.some((p) => p.id === projectId))
-      projectId = orderedProjects(state.projects)[0]?.id;
-    render();
+  const requested = projectId;
+  if (polling) return polling.then(() => requested === projectId && summaryProject !== requested ? refresh() : undefined);
+  const revision = summaryProject === requested ? summaryRevision : undefined;
+  polling = api("summary", { projectId: requested, revision }).catch(async error => {
+    if (error.message !== "未知接口") throw error;
+    return { ...await api("snapshot"), legacySnapshot: true };
+  }).then(snapshot => {
+    if (projectId !== requested) return;
     $("error").hidden = true;
+    if (snapshot.unchanged) return;
+    if (!snapshot.projects.some(p => p.id === projectId)) projectId = orderedProjects(snapshot.projects)[0]?.id;
+    state = snapshot;
+    usingLegacySnapshot = snapshot.legacySnapshot === true;
+    summaryProject = usingLegacySnapshot ? projectId : snapshot.projectId;
+    summaryRevision = snapshot.revision;
+    if (summaryProject === projectId) render();
   }).catch(showError).finally(() => { polling = undefined; });
+  return polling.then(() => projectId !== requested && summaryProject !== projectId ? refresh() : undefined);
 }
 await refresh();
-setInterval(refresh, 2500);
+setInterval(() => { if (!document.hidden) void refresh(); }, 2500);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) void refresh(); });
 if (window.lingflowDesktop) {
   $("desktop-pet").hidden = false;
   $("desktop-pet").onclick = () => window.lingflowDesktop.showPet();

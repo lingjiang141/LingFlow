@@ -281,21 +281,22 @@ export function evidenceJobs(ids, checks, label, acceptanceId) {
   return selected.map(({ checkId, jobId }) => ({ checkId, jobId }));
 }
 
-export function threeDimensions(input, checks) {
+export function threeDimensions(input, checks, field = "") {
   return Object.fromEntries(
     dimensions.map((name) => {
       const item = input?.[name];
       verify(
         ["pass", "issues", "unverified"].includes(item?.state),
         "evidence-missing",
-        "请提供需求、实现和系统影响三维检查结果",
+        (field ? `${field}.${name}.state：` : "") + "请提供需求、实现和系统影响三维检查结果",
       );
       return [
         name,
         {
           state: item.state,
           evidence: verify(typeof item.evidence === "string" && item.evidence.trim() &&
-            item.evidence.length <= 8000 && item.evidence.trim(), "evidence-missing", name + "证据不能为空或过长"),
+            item.evidence.length <= 8000 && item.evidence.trim(), "evidence-missing",
+            (field ? `${field}.${name}.note` : name) + "证据不能为空或过长"),
           ...(checks && item.state === "pass" && { evidenceJobs: evidenceJobs(item.checkIds, checks, name) }),
         },
       ];
@@ -569,9 +570,9 @@ export function candidateFingerprint(root, task, eol = fingerprintEol, fileBytes
   return fingerprint(root, candidatePaths(task), [], undefined, { eol, rawPaths: task.verification?.testWrites, fileBytes });
 }
 
-export function candidateFiles(root, task, eol = fingerprintEol) {
+export function candidateFiles(root, task, eol = fingerprintEol, onFileBytes) {
   const fileDigests = Object.create(null);
-  fingerprint(root, candidatePaths(task), [], undefined, { eol, rawPaths: task.verification.testWrites, fileDigests });
+  fingerprint(root, candidatePaths(task), [], undefined, { eol, rawPaths: task.verification.testWrites, fileDigests, onFileBytes });
   return fileDigests;
 }
 
@@ -616,6 +617,41 @@ function deliveredSnapshot(task) {
   return snapshot;
 }
 
+function firstDeliveryCommit(root, task, from, to) {
+  const history = readGit(root, ["--literal-pathspecs", "log", "--first-parent", "--full-history", "--reverse", "--format=%H",
+    `${from}..${to}`, "--", ...candidatePaths(task)]).trim().split(/\s+/).filter(Boolean);
+  return [from, ...history].find(commit => candidateTreeFingerprint(root, task, commit) === task.candidate);
+}
+
+// The delivery manifest can predate the commit that first contains its working-tree files.
+export function deliveredReadWindow(root, task, git, drift) {
+  if (!drift || drift.gitBlocker || !git.indexClean || !task.candidate || !["ready", "trial"].includes(task.state) ||
+      !drift.committedBetween.some(file => overlaps([file], task.reads ?? []) && !coversPath(task.writes, file))) return;
+  const snapshot = deliveredSnapshot(task);
+  if (!snapshot || task.deliveryVerification?.reportId !== snapshot.reportId ||
+      candidateFingerprint(root, task) !== task.candidate || candidateTreeFingerprint(root, task, git.head) !== task.candidate) return;
+  try {
+    readGit(root, ["merge-base", "--is-ancestor", snapshot.head, git.head]);
+    const from = task.confirmedCommit?.to === task.baseline.head ? task.baseline.head : snapshot.head;
+    const anchor = firstDeliveryCommit(root, task, from, git.head);
+    if (!anchor || anchor === git.head) return;
+    readGit(root, ["merge-base", "--is-ancestor", task.baseline.head, anchor]);
+    const committedBetween = readGit(root, ["diff", "--name-only", "--no-renames", "-z", anchor, git.head, "--"]).split("\0").filter(Boolean);
+    const protectedPaths = [...task.writes, ...task.reads, ...task.verification.testWrites,
+      ...task.verification.checks.flatMap(check => [...check.inputs, ...(check.requiredArtifacts ?? [])])];
+    const conflicts = committedBetween.filter(file => !livePlanningFile(task, file) && overlaps([file], protectedPaths));
+    if (!conflicts.length || conflicts.some(file => coversPath(task.writes, file) || !coversPath(task.reads, file))) return;
+    // An external input committed alongside the candidate cannot disappear at the anchor.
+    if (drift.committedBetween.some(file => !coversPath(task.writes, file) && overlaps([file], protectedPaths) &&
+        !livePlanningFile(task, file) && !conflicts.includes(file))) return;
+    return { ...drift, from: anchor, deliveryCommit: anchor, frozenBase: task.baseline.head, committedBetween, conflicts,
+      inheritedConflicts: [], blockingCondition: null, candidateEquivalent: true, contentDrift: false };
+  } catch (error) {
+    if (error.status === 1 || error.status === 128) return;
+    throw error;
+  }
+}
+
 function historicalDelivery(root, task, snapshot, git, current) {
   if (task.deliveryVerification?.reportId !== snapshot.reportId ||
       !["ready", "trial", "accepted"].includes(task.pausedFrom ?? task.state) || git.head === snapshot.head ||
@@ -627,9 +663,8 @@ function historicalDelivery(root, task, snapshot, git, current) {
     throw error;
   }
   if (candidateTreeFingerprint(root, task, git.head, candidateFiles(root, task)) !== current) return;
-  const history = readGit(root, ["--literal-pathspecs", "log", "--first-parent", "--full-history", "--reverse", "--format=%H",
-    `${snapshot.head}..${git.head}`, "--", ...candidatePaths(task)]).trim().split(/\s+/).filter(Boolean);
-  return [snapshot.head, ...history].find(commit => commit !== git.head && candidateTreeFingerprint(root, task, commit) === task.candidate);
+  const commit = firstDeliveryCommit(root, task, snapshot.head, git.head);
+  return commit === git.head ? undefined : commit;
 }
 
 function equivalentCommitPaths(root, task, git, conflicts) {
@@ -761,7 +796,7 @@ export function summarizePaths(files) {
   return files.slice(0, 8).join("、") + (files.length > 8 ? "（共 " + files.length + " 项）" : "");
 }
 
-function committedSource(root, commit, file, { allowUnsupported = false } = {}) {
+export function committedSource(root, commit, file, { allowUnsupported = false } = {}) {
   const entry = readGit(root, ["--literal-pathspecs", "ls-tree", "-z", commit, "--", file]);
   if (!entry) return null;
   const match = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry);
@@ -770,6 +805,44 @@ function committedSource(root, commit, file, { allowUnsupported = false } = {}) 
     throw Error("规划来源在 Git 中不是普通文件：" + file);
   }
   return readGit(root, ["cat-file", "blob", match[1]], "buffer");
+}
+
+// A write declaration alone cannot attribute the committed bytes to a delivery.
+export function committedReadDelivery(root, git, base, file, peers) {
+  const candidates = [];
+  for (const peer of peers) {
+    if (!["ready", "trial", "accepted"].includes(peer.state) || !peer.candidate ||
+        peer.baseline?.branch !== git.branch || !coversPath(peer.writes, file)) continue;
+    const report = peer.reports?.findLast(item => item.candidate === peer.candidate && item.revision === peer.revision);
+    const head = report?.manifest?.head;
+    const sha256 = report?.manifest?.files?.find(item => item.file === file)?.sha256;
+    if (report?.id && /^[a-f0-9]{40,64}$/.test(head ?? "") && /^[a-f0-9]{64}$/.test(sha256 ?? ""))
+      candidates.push({ taskId: peer.id, ticketKey: peer.ticketKey, reportId: report.id, head, sha256 });
+  }
+  if (!candidates.length) return;
+  const blob = committedSource(root, git.head, file, { allowUnsupported: true });
+  if (!Buffer.isBuffer(blob)) return;
+  let bytes;
+  fingerprint(root, [file], [], undefined, { onFileBytes(relative, contents) { if (relative === file) bytes = contents; } });
+  if (!bytes || !bytes.equals(blob) && (fingerprintEol === "raw" || bytes.includes(0) || blob.includes(0) ||
+      !normalizeEol(bytes).equals(normalizeEol(blob)))) return;
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  let proven;
+  for (const candidate of candidates) {
+    if (candidate.sha256 !== digest) continue;
+    // A delivery predating this ticket's base cannot explain a later change back to the same bytes.
+    try {
+      if (base !== candidate.head) readGit(root, ["merge-base", "--is-ancestor", base, candidate.head]);
+      if (candidate.head !== git.head) readGit(root, ["merge-base", "--is-ancestor", candidate.head, git.head]);
+    } catch (error) {
+      if (error.status === 1) continue;
+      if (error.status === 128) return;
+      throw error;
+    }
+    if (proven) return;
+    proven = candidate;
+  }
+  return proven;
 }
 
 // Retire clean outside fingerprints proven by Git, including inputs explicitly
@@ -966,6 +1039,7 @@ export function assertOutsideScope(root, task, foreignWrites, git, pruned = []) 
   const inheritedHiveOutputs = new Set(base.inheritedHiveOutputs ?? []);
   const relevant = new Set([...git.dirty, ...old.keys()]);
   const included = new Set(git.dirty);
+  const outsideFiles = [];
   const batch = ownershipFingerprints(root, { ...git, ignoreVersion: git.filter?.version, eol: base.fingerprintEol ?? "raw" });
   try {
     for (const file of relevant) {
@@ -975,18 +1049,20 @@ export function assertOutsideScope(root, task, foreignWrites, git, pruned = []) 
           (git.ignoredOutside?.has(file) || git.filter?.ignores(file)) && !overlaps([file], git.protectedPaths)) continue;
       if (controlDocument(task, file) || (inheritedHiveOutputs.has(file) && isUntrackedHiveOutput(task, file, untracked))) continue;
       if (git.confirmedPeerFiles?.has(file) && !overlaps([file], git.protectedPaths)) continue;
-      if (!old.has(file) && coversPath(foreignWrites, file)) continue;
+      if (!old.has(file) && coversPath(foreignWrites, file) && !overlaps([file], git.protectedPaths) &&
+          (git.fileOwners?.(file).length ?? 0) <= 1 && !git.hasFileVersion?.(file)) continue;
       if (batch.metrics.scannedFiles % 128 === 0) commandProgress({ scannedFiles: batch.metrics.scannedFiles });
       const confirmed = old.has(file) && Object.hasOwn(base.confirmedForeignDirty ?? {}, file)
         ? base.confirmedForeignDirty[file] : undefined;
       const current = confirmed
         ? fingerprint(root, [file], [], undefined, { eol: "raw" })
         : batch.file(file);
-      if ((confirmed ?? old.get(file)) !== current)
-        throw Object.assign(Error(
-        `发现未归属的改动：${file}；请用 diagnoseTask ${JSON.stringify({ taskId: task.id })} 核对，停写后由主控确认归属并调整原票。`,
-        ), { verificationCode: "contract-invalid", outsideFile: file });
+      if ((confirmed ?? old.get(file)) !== current && !git.matchesFileVersion?.(file)) outsideFiles.push(file);
+      if (outsideFiles.length > 20) break;
     }
+    if (outsideFiles.length) throw Object.assign(Error(
+      `发现未归属的改动：${summarizePaths(outsideFiles)}；用 diagnoseTask 核对文件版本和责任票。`),
+      { verificationCode: "contract-invalid", outsideFile: outsideFiles[0], outsideFiles: outsideFiles.slice(0, 20), moreOutsideFiles: outsideFiles.length > 20 });
   } finally { finishOwnership(git, batch); }
 }
 

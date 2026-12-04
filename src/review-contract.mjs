@@ -75,10 +75,10 @@ export function summarizeDimensions(task, input, report, checks) {
   const compared = threeDimensions(Object.fromEntries(dimensions.map(name => {
     const item = input[name];
     return [name, { ...item, evidence: item?.evidence ?? item?.note }];
-  })));
+  })), undefined, "decision.dimensions");
   for (const name of dimensions) {
     const item = input[name], result = compared[name];
-    result.note = verify(validText(item.note, 8000) && item.note.trim(), "evidence-missing", `${name}.note 须说明独立核对范围和比较结果`);
+    result.note = verify(validText(item.note, 8000) && item.note.trim(), "evidence-missing", `decision.dimensions.${name}.note 须说明独立核对范围和比较结果`);
     if (result.state !== "pass" || report?.dimensions?.[name]?.state !== "pass") {
       const reason = `三维核对 ${name}：${result.note}`;
       const developerChecks = checks.filter(check => !["independent", "controller"].includes(check.stage));
@@ -87,7 +87,7 @@ export function summarizeDimensions(task, input, report, checks) {
       throw Object.assign(Error(reason), { verificationCode: "evidence-missing",
         nextAction: { command: "rework", args: { taskId: task.id, reason, ...(evidence.length && { evidence }) } } });
     }
-    result.evidenceJobs = evidenceJobs(item.checkIds, checks, name);
+    result.evidenceJobs = evidenceJobs(item.checkIds, checks, `decision.dimensions.${name}.checkIds`);
   }
   return compared;
 }

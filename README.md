@@ -1,12 +1,12 @@
 # LingFlow
 
-多Agent协作工作流（目前仅适配DSH）
+支持 DSH 和 Codex 的多 Agent 协作工作流
 
-**Windows x64 安装包与便携版：[前往 Releases](https://github.com/lingjiang141/LingFlow/releases/latest)**。双击 `win-x64-Setup.exe` 安装，或将便携版 ZIP 完整解压后运行 `Start-LingFlow.cmd`。团队协作需要接入 DSH。
+**Windows x64 安装包与便携版：[前往 Releases](https://github.com/lingjiang141/LingFlow/releases/latest)**。双击 `win-x64-Setup.exe` 安装，或将便携版 ZIP 完整解压后运行 `Start-LingFlow.cmd`。团队协作可接入 DSH 或 Codex App。
 
-LingFlow 是独立运行的 Windows 桌面协作工作台，使用 DSH 会话，保留快速模式。开发负责票内验证，高风险由独立审查者审查，低、中风险的免审实施票由主控完成独立验收检查。主控核对证据和收口，用户在工作台记录业务验收。
+LingFlow 是独立运行的 Windows 桌面协作工作台，使用快速模式。开发负责票内验证，高风险由独立审查者审查，低、中风险的免审实施票由主控完成独立验收检查。主控核对证据和收口，用户在工作台记录业务验收。
 
-支持 Windows x64。源码安装需要 Node.js 24+；Windows 便携版解压完整目录后运行 `Start-LingFlow.cmd`，桌面界面无需另装 Node。团队协作需要自行安装 DSH 并绑定会话，模型与供应商由 DSH 管理。
+支持 Windows x64。源码安装需要 Node.js 24+。Windows 便携版解压完整目录后运行 `Start-LingFlow.cmd`，桌面界面无需另装 Node。团队成员需要所选宿主，模型与供应商沿用该宿主的本机配置。
 
 [安装与 GitHub 发布](docs/deployment.md) · [配套技能与分轮规划](docs/planning-workflow.md) · [数据位置与迁移](docs/data-storage.md) · [桌宠说明](docs/desktop-pet.md) · [MIT 代码许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
@@ -81,6 +81,16 @@ node scripts/panel-install.mjs --apply    # 安装/更新（link 方式，不拷
 
 详见 [panel/README.md](panel/README.md)。
 
+## 接入 Codex
+
+使用本机 Windows 商店版 Codex App。在 LingFlow 目录运行 `node scripts/register-codex.mjs` 预览 MCP 配置，加 `--apply` 登记。在 Codex App 的 MCP 服务器设置中重新加载配置，再打开目标项目对话。
+
+1. 在「团队会话 → 添加成员」选择「Codex」和项目职责。新成员等待绑定。
+2. 在 Codex App 打开同一项目的目标对话，请它用 `lingflow_connect` 查找并申请绑定对应成员。
+3. 在 LingFlow 确认申请并开启角色。回到 Codex App 的同一对话继续沟通。团队工具是 `lingflow_team`。
+
+开启角色后，LingFlow 会把项目通知投递到原 Codex App 对话。Codex 主控可以在同一项目指挥 DSH 或 Codex 成员。重启 LingFlow 后可重新开启原角色。解绑保留对话和任务历史。
+
 ## 接入 DSH
 
 先启动 LingFlow 以创建独立配置，再将 DSH 适配器加入所用的 DSH 配置层。`scripts/prepare-dsh.mjs` 接收本机 DSH `dsh-tools/lib/index.js` 的绝对路径，生成 `.validation/dsh-setup/cordis.patch.yml`。本机桌面配置的追加入口是 `node scripts/register-dsh.mjs`，默认只写预览。要应用已核对的注册项，追加 `--apply`。保留现有 DSH 配置项。
@@ -97,7 +107,9 @@ node scripts/panel-install.mjs --apply    # 安装/更新（link 方式，不拷
 
 开启有责任的角色时，启动消息提供项目、身份、工作方式和流程边界。无责任的开启提示按项目静默合并，不要求查收件箱或回报。更新成员资料后，下一次行动唤醒或 `inbox` 会提供新上下文。日常短卡写明唤醒原因、关联票和下一步。同一会话有多项待办时合发，完整内容仍可在收件箱查看。上下文压缩或丢失时，可调用 `context` 重读，工具参数用 `guide` 按需查询。身份提示词按成员保存，工作流权限仍由成员类型与原票决定。
 
-直接在 DSH 主控会话描述需求，并指出希望使用的技能。授权执行后，主控用 `lingflow_team approve` 登记依据，从 spec、tickets、planned attempts 推导读写、风险、验证和资源，再用 `dispatchPlan` 登记实施计划。新实施票使用已有提交的 Git 项目作为基线。纯调查和消息任务可用 `dispatch` 提交只读票。工作台的「进行中」「审查与处理」「交付与验收」显示任务和约束。
+直接在主控会话描述需求，并指出希望使用的技能。授权执行后，主控用 `lingflow_team approve` 登记依据，从 spec、tickets、planned attempts 推导读写、风险、验证和资源，再用 `dispatchPlan` 登记实施计划。新实施票使用已有提交的 Git 项目作为基线。纯调查和消息任务可用 `dispatch` 提交只读票。工作台的「进行中」「审查与处理」「交付与验收」显示任务和约束。
+
+默认按一轮需求集中验收。实现期间可以继续在主控会话讨论项目，确认加入本轮的工作沿同一需求登记补票。主控逐票核对技术证据并保存试用步骤。全部原票和补票都准备好后，主控一次给出整轮操作清单、预期结果和已知限制。用户可在会话回复试用结果，也可从工作台打开「整轮验收」。反馈的问题由主控沿受影响票安排返工。
 
 调度按真实读写、检查输入、独占资源和前置放行。前置可以等技术验证或用户验收。现场发现冲突时，开发先停写再沿原票 `yieldForSchedule`，主控用 `reviseSchedule` 更新依赖和范围，程序保存调整历史并重新排队。已经改动的文件在归属厘清前保留占用。
 

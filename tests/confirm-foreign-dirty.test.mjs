@@ -4,11 +4,65 @@ import { join } from "node:path";
 import test from "node:test";
 import { fixture, reviewedRisk } from "./helpers/evidence-fixture.mjs";
 import { fileSha256 } from "../src/files.mjs";
+import { scopeBaseline } from "../src/quality.mjs";
 
 const taskOf = f => f.store.read().tasks.find(task => task.id === f.taskId);
 const argsFor = f => ({ taskId: f.taskId, expectedHead: taskOf(f).baseline.head, reason: "核对票外归属" });
 const confirm = (f, args) => f.call("Lead", "confirmForeignDirty", { ...argsFor(f), ...args });
 const sha = (f, file) => fileSha256(f.root, file);
+
+test("one confirmed file version serves other tickets, with all unresolved files in a single diagnosis", async t => {
+  const f = await fixture(t, "AssertionError", { untrackedFiles: 2 });
+  const original = structuredClone(taskOf(f));
+  const observer = { ...original, id: "observer", ticketKey: "OBSERVER" };
+  f.store.change(s => s.tasks.push(observer));
+  for (const file of ["outside-0.txt", "outside-1.txt"]) f.put(file, "changed " + file);
+  const diagnose = taskId => f.call("Lead", "diagnoseTask", { taskId });
+  const first = diagnose(f.taskId);
+  assert.deepEqual(first.outsideOwnership.files.map(x => x.file), ["outside-0.txt", "outside-1.txt"]);
+  assert.equal(f.call("Lead", first.nextAction.command, first.nextAction.args).confirmed.length, 2);
+  assert.equal(diagnose(observer.id).outsideOwnership, undefined);
+  f.store.change(s => { delete s.projects[0].foreignFileVersions; });
+  assert.equal(diagnose(observer.id).outsideOwnership, undefined, "existing manual confirmations survive an upgrade");
+  const files = ["outside-0.txt", "outside-1.txt"];
+  const ownerIds = ["PEER-A", "PEER-B"];
+  f.store.change(s => {
+    for (const id of ownerIds) s.tasks.push({ ...structuredClone(original), id, ticketKey: id, writes: files, verification: null });
+  });
+  const ambiguous = diagnose(observer.id).actionRequired;
+  assert.deepEqual(ambiguous.requiredOwnerByFile, Object.fromEntries(files.map(file => [file, ownerIds])));
+  f.store.change(s => { for (const peer of s.tasks.filter(item => ownerIds.includes(item.id))) peer.state = "accepted"; });
+  f.put("outside-0.txt", "another version");
+  assert.deepEqual(diagnose(observer.id).outsideOwnership.files.map(x => x.file), ["outside-0.txt"]);
+  f.store.change(s => { s.tasks.find(t => t.id === observer.id).reads.push("outside-1.txt"); });
+  const protectedFile = diagnose(observer.id).outsideOwnership.files.find(item => item.file === "outside-1.txt");
+  assert.equal(protectedFile.reason, "protected-input");
+});
+
+test("a verified delivery attributes only its exact bytes to other tickets, including after the writer finishes", async t => {
+  const f = await fixture(t);
+  const original = taskOf(f);
+  const observer = { ...structuredClone(original), id: "observer", ticketKey: "OBSERVER",
+    writes: ["observer.cjs", "observer.test.cjs"], verification: { ...original.verification,
+      testWrites: ["observer.test.cjs"], checks: original.verification.checks.map(check => ({
+        ...check, argv: ["node", "observer.test.cjs"], inputs: ["observer.cjs", "observer.test.cjs"] })) } };
+  observer.baseline = scopeBaseline(f.root, observer, []);
+  f.store.change(s => s.tasks.push(observer));
+  f.put(f.testFile, "require('node:assert/strict').equal(require('../implementation.cjs'), 'new');");
+  assert.equal((await f.run("red")).state, "passed");
+  f.put("implementation.cjs", "module.exports = 'new';\n");
+  for (const stage of ["green", "full"]) assert.equal((await f.run(stage)).state, "passed");
+  const dimensions = Object.fromEntries(["requirements", "implementation", "system"].map(axis =>
+    [axis, { state: "pass", evidence: "核对本候选和已执行检查", checkIds: ["full"] }]));
+  f.call("Dev", "report", { taskId: f.taskId, summary: "已交付", dimensions });
+  const diagnose = () => f.call("Lead", "diagnoseTask", { taskId: observer.id });
+  assert.equal(diagnose().outsideOwnership, undefined);
+  assert.equal(f.store.read().projects[0].foreignFileVersions["implementation.cjs"].sha256, sha(f, "implementation.cjs"));
+  f.store.change(s => { s.tasks.find(t => t.id === f.taskId).state = "accepted"; });
+  assert.equal(diagnose().outsideOwnership, undefined);
+  f.put("implementation.cjs", "module.exports = 'new';\r\n");
+  assert.equal(diagnose().outsideOwnership.file, "implementation.cjs");
+});
 
 test("strict confirmation persists the successful members of a mixed batch and supports retry", async t => {
   const f = await fixture(t, "AssertionError", { initialFiles: { "vanished.txt": "tracked" } });

@@ -9,7 +9,7 @@ delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(path.resolve("node_modules/electron/dist/electron.exe"), ["--disable-gpu", "desktop/pet-smoke.cjs"], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
 let output = "";
 child.stdout.on("data", bytes => { output += bytes; }); child.stderr.on("data", bytes => { output += bytes; });
-const timeout = setTimeout(() => child.kill(), 90000);
+const timeout = setTimeout(() => child.kill(), 120000);
 const code = await new Promise((resolve, reject) => { child.on("exit", resolve); child.on("error", reject); });
 clearTimeout(timeout);
 assert.equal(code, 0, output);

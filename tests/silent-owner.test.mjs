@@ -42,6 +42,48 @@ test("silent delivered task can redeliver and list exposes growing silence",asyn
   const result=f.call("Lead","redeliver",{taskId:f.taskId});assert.equal(result.recoveredBy,"resume");
 });
 
+test("a developer waiting for the lead's answer does not become silent", async t => {
+  const f = await fixture(t);
+  const now = Date.now();
+  f.store.change(s => { s.tasks[0].deliveredAt = now - 1000; });
+  const question = f.call("Dev", "question", { taskId: f.taskId, text: "等待主控决定范围", blocking: true });
+  const sessions = f.roles.map(r => ({ id: r.name, state: "idle", pending: 0, jobs: 0,
+    ...(r.kind === "controller" && { state: "running" }) }));
+  for (let elapsed = 1000; elapsed <= 611000; elapsed += 10000) f.wf.heartbeat(sessions, now + elapsed);
+  const task = f.store.read().tasks[0];
+  assert.notEqual(task.deliveryIssue?.reason, "member-silent");
+  assert.equal(task.ownerState, "waiting-controller");
+  assert.ok(!f.store.read().notices.some(n => n.taskId === f.taskId && n.key.startsWith("owner-silent:")));
+  assert.ok(f.store.read().notices.some(n => n.key === "question:" + question.questionId && !n.readAt));
+});
+
+test("a current blocked report clears an old silent alert and remains visible to the lead", async t => {
+  const f = await fixture(t);
+  const now = Date.now();
+  f.store.change(s => {
+    const task = s.tasks[0];
+    task.deliveredAt = now - 610000;
+    task.ownerSilentSince = task.deliveredAt;
+    task.deliveryIssue = { reason: "member-silent", at: now - 100, detail: "旧静默告警" };
+    const lead = s.roles.find(role => role.kind === "controller");
+    f.wf.notice(s, lead.id, `owner-silent:${task.id}:0`, "旧静默告警", task.id);
+  });
+  const dimensions = Object.fromEntries(["requirements", "implementation", "system"]
+    .map(name => [name, { state: "unverified", evidence: "等待主控解除阻塞" }]));
+  const report = f.call("Dev", "report", { taskId: f.taskId, outcome: "blocked", summary: "等待决策",
+    blocker: "需要主控确认依赖", dimensions });
+  assert.equal(report.outcome, "blocked");
+  const sessions = f.roles.map(r => ({ id: r.name, state: "idle", pending: 0, jobs: 0 }));
+  const { deliveries } = f.wf.heartbeat(sessions, Date.now() + 30000);
+  const state = f.store.read();
+  assert.equal(state.tasks[0].deliveryIssue, undefined);
+  const lead = f.roles.find(role => role.kind === "controller");
+  const notice = state.notices.find(item => item.key === "report-blocked:" + report.reportId);
+  const wake = deliveries.find(item => item.roleId === lead.id);
+  assert.ok(wake?.payloadNoticeIds.includes(notice.id));
+  assert.ok(!wake.payloadNoticeIds.some(id => state.notices.find(item => item.id === id)?.key.startsWith("owner-silent:")));
+});
+
 test("unknown telemetry, stale heartbeat and a live turn never become a silent override",async t=>{
   const f=await fixture(t);
   const memberId=f.roles.find(r=>r.kind==="developer").id;

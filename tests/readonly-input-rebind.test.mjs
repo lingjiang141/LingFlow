@@ -75,7 +75,7 @@ async function setup(t, {
   return { ...f, task, command, heartbeat, diagnose, before, head, rebind, peerId, paths, oldGreen, oldFull };
 }
 
-test("a peer-owned check input can rebind with the original ticket and fresh green/full receipts", async t => {
+test("a peer-owned full input preserves the unrelated green receipt on rebind", async t => {
   const f = await setup(t, { delivered: true });
   assert.throws(() => f.command("Lead", "confirmCommit", {
     expectedBase: f.before.baseline.head, expectedHead: f.head, paths: f.paths, reason,
@@ -98,7 +98,7 @@ test("a peer-owned check input can rebind with the original ticket and fresh gre
   assert.equal(f.task().state, "rework", f.task().waitReason);
   const green = await f.run("green");
   assert.equal(green.state, "passed");
-  assert.notEqual(green.id, f.oldGreen.id);
+  assert.equal(green.id, f.oldGreen.id);
   const full = await f.run("full");
   assert.equal(full.state, "passed");
   assert.notEqual(full.id, f.oldFull.id);
@@ -123,7 +123,7 @@ test("authorized check revision is recorded while drift awaits explicit rebind",
 test("an explicit read still blocks rebind and identifies its check and peer owner", async t => {
   const f = await setup(t, { explicitRead: true });
   assert.throws(f.rebind, /只读输入.*peer\.test\.cjs.*full.*PEER/);
-  assert.equal(f.diagnose().nextAction, null);
+  assert.deepEqual(f.diagnose().nextAction, { command: "describeDrift", args: { taskId: f.taskId } });
   f.command("Lead", "reviseSchedule", { allowCheckRevision: true, reason });
   assert.throws(() => f.command("Dev", "registerChecks", { checks: checks(false), replace: true, reason }), /只读输入/);
   assert.equal(f.task().baseline.head, f.before.baseline.head);

@@ -187,7 +187,7 @@ test("security invariants hold: shrinking writes, laundering committed reads, di
   assert.equal(protectsAdmittedWrites(taskOf(f)), false);
   const laundered = f.call("Lead", "diagnoseTask", { taskId: f.taskId });
   assert.equal(laundered.classification, "baseline-drift-blocked");
-  assert.equal(laundered.nextAction, null);
+  assert.deepEqual(laundered.nextAction, { command: "describeDrift", args: { taskId: f.taskId } });
 
   // 2. Shrinking an admitted write is still rejected by protectsAdmittedWrites.
   const shrunk = structuredClone(taskOf(f));

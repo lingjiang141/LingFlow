@@ -1,6 +1,6 @@
 import { createHttpService } from "./http-service.mjs";
 import { parseCommandRequest } from "./command-arguments.mjs";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -8,6 +8,7 @@ import { startWorkflowRuntime } from "./workflow-runtime.mjs";
 import { defaultDataDir, readConfig } from "./config.mjs";
 import { createAppearanceLibrary, defaultAssetRoot } from "./appearance.mjs";
 import { defaultOpenProjectTool } from "./project-tool.mjs";
+import { createCodexAdapter } from "../adapters/codex/index.mjs";
 
 export { defaultDataDir };
 
@@ -51,13 +52,14 @@ export async function startServer({
   pickProjectDirectory,
   openProjectTool = defaultOpenProjectTool,
   assetRoot = defaultAssetRoot,
+  codexOptions,
 } = {}) {
   // The shared config owns both tokens, so every entrance (desktop window,
   // sidebar host, DSH adapter) can attach to whichever process bound the port.
   const config = readConfig(dataDir);
   uiToken = uiToken ?? config.uiToken;
   const startedAt = Date.now();
-  let runtime, closing;
+  let runtime, codex, closing;
   const staticRoot = fileURLToPath(new URL("../ui/", import.meta.url));
   // Imported appearance images are copied into the project folder, so this
   // library owns the bytes and the index; nothing points back to the source file.
@@ -185,8 +187,9 @@ export async function startServer({
       const raw = Buffer.concat(chunks).toString("utf8");
       const body = JSON.parse(raw || "{}");
       let argumentWarnings = [];
-      if (route === "/api/ui/call" || route === "/api/bridge/call") {
+      if (route === "/api/ui/call" || route === "/api/bridge/call" || route === "/api/bridge/codex/call") {
         const { sessionId, ...envelope } = body;
+        if (route === "/api/bridge/codex/call") delete envelope.pipe;
         const parsed = parseCommandRequest(envelope);
         if (parsed.error) {
           res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -197,9 +200,27 @@ export async function startServer({
         argumentWarnings = parsed.warnings;
       }
       let result;
-      if (route === "/api/ui/snapshot") result = workflow.snapshot();
+      if (route === "/api/ui/snapshot") result = workflow.snapshot().then(snapshot => ({
+        ...snapshot, codexAvailable: true,
+        roles: snapshot.roles.map(role => {
+          const issue = role.provider === "codex" && codex.diagnostic(role.id);
+          return issue ? { ...role, codexDeliveryIssue: issue } : role;
+        }),
+      }));
+      else if (route === "/api/ui/summary") {
+        const snapshot = await workflow.workbenchSummary(body?.projectId);
+        const roles = snapshot.roles.map(role => {
+          const issue = role.provider === "codex" && codex.diagnostic(role.id);
+          return issue ? { ...role, codexDeliveryIssue: issue } : role;
+        });
+        const summary = { ...snapshot, roles, codexAvailable: true };
+        const revision = createHash("sha256").update(JSON.stringify(summary)).digest("hex");
+        result = revision === body?.revision ? { unchanged: true, revision } : { ...summary, revision };
+      }
+      else if (route === "/api/ui/task-detail") result = workflow.workbenchTask(body?.taskId);
       else if (route === "/api/ui/call")
-        result = workflow.call("ui", body.command, body.args, body.operationId);
+        result = codex.withRoleAction(body.command, body.args?.roleId, () =>
+          workflow.call("ui", body.command, body.args, body.operationId));
       else if (route === "/api/ui/appearance") {
         const actions = {
           list: () => appearance.list(),
@@ -217,6 +238,8 @@ export async function startServer({
         if (!project) throw Error("未找到对应项目");
         result = await openProjectTool(project.root, body?.tool);
       }
+      else if (route === "/api/bridge/codex/attach") result = codex.attach(body);
+      else if (route.startsWith("/api/bridge/codex/")) result = codex.command(route.slice("/api/bridge/codex/".length), body);
       else if (route === "/api/bridge/catalog") result = workflow.catalog();
       else if (route === "/api/bridge/bindings") result = workflow.bridgeBindings();
       else if (route === "/api/bridge/request") result = workflow.request(body);
@@ -268,6 +291,7 @@ export async function startServer({
   // never disable roles belonging to the already-running instance.
   try {
     runtime = await startWorkflowRuntime(dataDir, config.execution);
+    codex = createCodexAdapter(runtime.workflow, codexOptions);
   } catch (error) {
     server.close();
     throw error;
@@ -277,7 +301,7 @@ export async function startServer({
     workflow: runtime.workflow,
     port: server.address().port,
     uiToken,
-    close: () => (closing ??= closeHttp()
+    close: () => (closing ??= Promise.all([closeHttp(), codex.close()])
       .then(() => runtime.close())),
   };
 }

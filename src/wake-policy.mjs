@@ -4,10 +4,43 @@ export const staleTurnMs = execution => {
   return Number.isSafeInteger(ms) && ms > 0 ? ms : 25000;
 };
 
-export function turnBlocksDelivery(observation) {
+export function turnStallMs(execution) {
+  const ms = execution?.turnStallMs;
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : 120000;
+}
+
+export function turnInProgress(observation) {
   const turn = observation?.turn;
   return observation?.compacting === true || Boolean(turn?.startedAt && !(turn.endedAt >= turn.startedAt));
 }
+
+// A silent turn can accept recovery input. It still owns its ticket and is
+// never considered idle for reassignment, stopping work or ordinary delivery.
+export function turnBlocksDelivery(observation, now = Date.now(), execution) {
+  if (!turnInProgress(observation)) return false;
+  if (observation.compacting || observation.activeTool) return true;
+  const lastActivity = Math.max(observation.turn.startedAt, observation.activityAt ?? 0);
+  return now - lastActivity < turnStallMs(execution);
+}
+
+export function stalledTurnId(observation, now, execution) {
+  return turnInProgress(observation) && !turnBlocksDelivery(observation, now, execution) ? observation.turn.id : null;
+}
+
+export const isDshController = role => role?.kind === "controller" && (role.provider ?? "dsh") === "dsh";
+
+export function wakeJobBlockReason(jobs, controllerObservation) {
+  if (!Number.isSafeInteger(jobs) || jobs < 0) return "jobs-unknown";
+  if (jobs === 0) return null;
+  const turn = controllerObservation?.turn;
+  // DSH admits a queued follow-up independently of its background job registry.
+  // Only use that path at a confirmed controller turn boundary.
+  return turn?.id && turn.startedAt > 0 && turn.endedAt >= turn.startedAt && !controllerObservation.compacting
+    ? null : "background-jobs";
+}
+
+export const roleWakeJobBlockReason = role =>
+  wakeJobBlockReason(role?.jobs, isDshController(role) ? role.observation : undefined);
 
 export function wakeDelay(unread, role, now, execution = {}) {
   const ms = wakeCoalesceMs(execution);

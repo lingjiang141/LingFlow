@@ -5,20 +5,37 @@ import path from "node:path";
 import test from "node:test";
 import { apply } from "../adapters/dsh/index.mjs";
 import { Workflow } from "../src/workflow.mjs";
+import { createControllerWaitPolicy } from "../adapters/dsh/controller-wait-policy.mjs";
+import { fixture } from "./helpers/evidence-fixture.mjs";
 
-test("bridge classifies only enabled, bound DSH controllers for the wait policy", () => {
+test("bridge distinguishes enabled DSH work members, controllers and human-facing sessions", () => {
   const roles = [
     { kind: "controller", sessionId: "lead", enabled: true },
     { kind: "controller", sessionId: "disabled" },
     { kind: "controller", sessionId: "codex", enabled: true, provider: "codex" },
     { kind: "controller", sessionId: "archived", enabled: true, archivedAt: 1 },
     { kind: "developer", sessionId: "dev", enabled: true },
+    { kind: "reviewer", sessionId: "review", enabled: true },
+    { kind: "supervisor", sessionId: "supervisor", enabled: true },
+    { kind: "developer", sessionId: "paused", enabled: false },
   ];
-  const wf = new Workflow({ read: () => ({ roles }) }, { readOnly: true });
-  assert.deepEqual(wf.bridgeBindings(), { sessions: ["lead", "disabled", "dev"], controllerSessions: ["lead"] });
+  const wf = new Workflow({ view: () => ({ roles, tasks: [] }) }, { readOnly: true });
+  assert.deepEqual(wf.bridgeBindings(), { sessions: ["lead", "disabled", "dev", "review", "supervisor", "paused"],
+    controllerSessions: ["lead"], memberBindings: [{ sessionId: "dev", taskId: null }, { sessionId: "review", taskId: null }] });
+});
+
+test("older hosts tolerate partial policy support", () => {
+  const dev = { id: "dev", ctx: { tools: { get: () => true } }, session: {} };
+  for (const tools of [undefined, {}, { get: () => undefined }]) {
+    const policy = createControllerWaitPolicy({ on() {}, tools });
+    policy.update([], [dev], [dev.id]);
+    policy.ensure(dev);
+    policy.dispose();
+  }
 });
 
 test("controller wait is hidden and blocked, and a wait-only step yields without dropping input", async t => {
+  const project = await fixture(t);
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "lingflow-wait-policy-"));
   const toolsModule = path.join(dataDir, "define-tool.mjs");
   const cleanup = [], hooks = new Map(), denials = new Set();
@@ -39,11 +56,19 @@ test("controller wait is hidden and blocked, and a wait-only step yields without
   const lead = createAgent("lead"), dev = createAgent("dev"), other = createAgent("other");
   const agents = [lead, dev, other];
   let controllers = [lead.id];
+  let members = [{ sessionId: dev.id, taskId: project.taskId }];
+  const forwarded = [];
   let available = true;
-  t.mock.method(globalThis, "fetch", async url => {
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.endsWith("/call")) {
+      const request = JSON.parse(options.body);
+      forwarded.push(request);
+      assert.equal(request.sessionId, dev.id);
+      return Response.json(project.call("Dev", request.command, request.args, request.operationId));
+    }
     assert.ok(url.endsWith("/bindings"), url);
     if (!available) return Response.json({ error: "offline" }, { status: 503 });
-    return Response.json({ sessions: [lead.id, dev.id], controllerSessions: controllers });
+    return Response.json({ sessions: [lead.id, dev.id, ...controllers], controllerSessions: controllers, memberBindings: members });
   });
   writeFileSync(toolsModule, "export const defineTool = (definition) => definition;");
   writeFileSync(path.join(dataDir, "config.json"), JSON.stringify({ port: 1, bridgeToken: "fixture" }));
@@ -53,7 +78,7 @@ test("controller wait is hidden and blocked, and a wait-only step yields without
   });
   await apply({
     agents: { list: () => agents }, sessionController: {},
-    tools: { get: name => name === "wait_agent", guard: fn => { denials.add(fn); return () => denials.delete(fn); } },
+    tools: { get: name => ["wait_agent", "ask_user_question"].includes(name), guard: fn => { denials.add(fn); return () => denials.delete(fn); } },
     logger: () => ({ warn() {} }),
     on(event, listener) { hooks.set(event, [...(hooks.get(event) ?? []), listener]); },
     effect(setup) { const dispose = setup(); if (typeof dispose === "function") cleanup.push(dispose); },
@@ -77,18 +102,40 @@ test("controller wait is hidden and blocked, and a wait-only step yields without
       : listeners[i]({ agent, messages, turn, step: n }, () => next(i + 1));
     return next(0);
   };
-  const preExecute = (agent, name) => {
+  const preExecute = (agent, name, extra) => {
     const listeners = hooks.get("tools/pre-execute");
     const next = i => i === listeners.length ? { kind: "allow" }
-      : listeners[i]({ agent, name }, () => next(i + 1));
+      : listeners[i]({ agent, name, ...extra }, () => next(i + 1));
     return next(0);
   };
   assert.ok(lead.restrictions.has("wait_agent"));
-  assert.equal(dev.restrictions.size + other.restrictions.size, 0);
+  assert.deepEqual([...dev.restrictions].sort(), ["ask_user_question", "wait_agent"]);
+  assert.equal(other.restrictions.size, 0);
   assert.ok(guarded(lead, "wait_agent"));
-  assert.equal(guarded(dev, "wait_agent"), undefined);
+  assert.equal(guarded(lead, "ask_user_question"), undefined);
+  assert.equal(guarded(other, "ask_user_question"), undefined);
+  for (const name of ["ask_user_question", "wait_agent"]) {
+    const denial = guarded(dev, name);
+    assert.equal(denial.info.code, "LINGFLOW_MEMBER_NO_USER_INPUT");
+    assert.match(denial.reason, /lingflow_team.*question.*taskId.*blocking/);
+  }
   assert.equal(guarded(other, "wait_agent"), undefined);
   assert.equal(guarded(lead, "lingflow_team"), undefined);
+  const call = { callId: "native-question", arguments: { questions: [{ question: "范围按原票吗？" }] } };
+  for (let i = 0; i < 2; i++) {
+    const redirected = await preExecute(dev, "ask_user_question", call);
+    assert.equal(redirected.kind, "deny");
+    assert.match(redirected.reason, /已转交.*questionId=/);
+  }
+  assert.equal(forwarded[0].command, "question");
+  assert.deepEqual(forwarded[0].args, { taskId: project.taskId, text: "范围按原票吗？", blocking: true, fromHostQuestion: true });
+  assert.deepEqual(forwarded[1], forwarded[0]);
+  const received = project.call("Lead", "inbox").notices.filter(n => n.key.startsWith("question:"));
+  assert.equal(received.length, 1);
+  assert.equal(received[0].taskId, project.taskId);
+  assert.match(received[0].summary, /范围按原票吗/);
+  assert.equal((await preExecute(other, "ask_user_question", call)).kind, "allow");
+  assert.equal((await preExecute(lead, "ask_user_question", call)).kind, "allow");
 
   assistant(lead, 1, 1, "wait_agent");
   assert.equal((await step(lead, 1, 2)).kind, "reject");
@@ -112,9 +159,14 @@ test("controller wait is hidden and blocked, and a wait-only step yields without
   assert.ok(guarded(lead, "wait_agent"), "a transient server failure keeps the last known binding");
   available = true;
   controllers = [other.id];
+  members = [{ sessionId: lead.id, taskId: null }];
   await preExecute(other, "wait_agent");
-  assert.equal(guarded(lead, "wait_agent"), undefined);
+  assert.ok(guarded(lead, "ask_user_question"));
+  assert.equal(guarded(dev, "ask_user_question"), undefined);
   assert.ok(guarded(other, "wait_agent"), "a stale proposal refreshes current bindings before the guard runs");
-  assert.equal(lead.restrictions.size, 0);
+  assert.deepEqual([...lead.restrictions].sort(), ["ask_user_question", "wait_agent"]);
+  assert.equal(dev.restrictions.size, 0);
   assert.ok(other.restrictions.has("wait_agent"));
+  assert.equal((await preExecute(lead, "ask_user_question", call)).kind, "deny");
+  assert.equal(forwarded.length, 2, "an unassigned member never forwards into a guessed ticket");
 });

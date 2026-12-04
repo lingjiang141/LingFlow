@@ -1,5 +1,6 @@
 import { parseCommandArgs } from './command-arguments.mjs';
 import { activeWake, selfDiagnosticNotice } from './wake-state.mjs';
+import { stalledTurnId } from './wake-policy.mjs';
 export const inspectionCommands = new Set(['inspect','list','checkStatus','checkEvidence','diagnoseTask','deliveryEvidence']);
 export const inspectionMetadata = Symbol.for('lingflow.inspection.metadata');
 export const silentResumeText = '本轮无你的责任，无需核对收件箱；如无异常请直接结束回合。';
@@ -7,7 +8,7 @@ export const resumeText = '角色已开启或请求续接。读取收件箱内�
 const reviewWakeKinds = /^(review|question|answer):/;
 export const admissionNoticeKind = key => /^(preflight-ready|dependency-ready):/.exec(key)?.[1];
 export const controllerPassiveNotice = notice => Boolean(admissionNoticeKind(notice.key)) ||
-  notice.key.startsWith("turn-stale:");
+  notice.key.startsWith("turn-stale:") && notice.diagnostic !== "stalled-turn";
 export const currentCheckRevisionNotice = (task, notice) => task?.state === "paused" &&
   task.assignee === notice.roleId && task.developerId === notice.roleId && !task.releasedScope &&
   task.checkRevisionApproval?.id && !task.checkRevisionApproval.revokedAt &&
@@ -53,6 +54,16 @@ export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}
     if (selfDiagnosticNotice(notice)) return { ...notice, actionable: false, suppress: true, suppressionReason: "wake-diagnostic" };
     const silent = isSilentNotice(role, notice);
     const [kind, ref, phase] = notice.key.split(':');
+    if (controller && notice.diagnostic === "stalled-turn") {
+      const member = s.roles.find(item => item.id === notice.blockedRoleId);
+      const active = member?.enabled && !member.archivedAt && member.bridgePresent !== false &&
+        member.sessionId === notice.blockedSessionId && member.jobs === 0 && ["running", "idle"].includes(member.state) &&
+        member.observation?.pendingQuestionId === notice.blockedQuestionId &&
+        stalledTurnId(member.observation, member.observation?.at, notice) === notice.blockedTurnId;
+      const suppress = !active || abandoned.has(notice.id);
+      return { ...notice, critical: Boolean(active), actionable: !suppress, suppress,
+        suppressionReason: !active ? "resolved" : suppress ? "delivery-loss-limit" : null };
+    }
     if (controller && controllerPassiveNotice(notice)) {
       let suppressionReason = "admission-broadcast";
       if (kind === "turn-stale") {
@@ -83,6 +94,7 @@ export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}
     const resolved = kind === 'check-revision-requested' && !currentCheckRevisionNotice(task, notice) ||
       kind === 'preflight' && task && !task.preflightFailure ||
       kind === 'question' && task?.questions?.some(question => question.id === ref && question.answer) ||
+      kind === 'owner-silent' && task && task.deliveryIssue?.reason !== 'member-silent' ||
       kind === 'wake-stuck' && !s.wakes.some(wake=>wake.id===ref&&wake.state!=="failed"&&wake.lostAt&&!wake.consumedAt&&!wake.supersededAt&&
         (!notice.wakeLossAt||notice.wakeLossAt===wake.lostAt));
     const releasedAtTurnEnd = notice.actionable === true && (role.controllerWakeThrough ?? 0) > 0 &&
@@ -98,6 +110,7 @@ export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}
   });
   const eligible = notices.filter(notice => !notice.suppress);
   return { notices: eligible, diagnostics: notices.filter(notice => notice.suppressionReason === "stale-turn-diagnostic"),
-    actionable: eligible.some(notice => notice.actionable), suppressed: notices.length - eligible.length,
+    actionable: eligible.some(notice => notice.actionable), businessActionableCount: eligible.filter(n => n.actionable && !n.diagnostic).length,
+    suppressed: notices.length - eligible.length,
     suppressedNotices:notices.filter(notice=>notice.suppress).map(notice=>({id:notice.id,reason:notice.suppressionReason})) };
 }

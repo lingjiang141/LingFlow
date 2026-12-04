@@ -48,7 +48,7 @@ test("digest excludes ownership hashes, file confirmations, and URLs", () => {
 
 test("only the controller receives state and the controller policy revs independently", () => {
   assert.ok(roleContext(project, lead, true, state()).stateDigest);
-  for (const [role, expected] of [[lead, 11], [dev, 7], [{ kind: "reviewer" }, 4], [{ kind: "supervisor" }, 1]]) {
+  for (const [role, expected] of [[lead, 13], [dev, 8], [{ kind: "reviewer" }, 5], [{ kind: "supervisor" }, 1]]) {
     assert.equal(policyVersion(role), expected);
     if (role !== lead) assert.equal(roleContext(project, { id: "member", ...role }, false, state()).stateDigest, "");
   }
@@ -60,6 +60,8 @@ test("lean planning and incremental sequencing apply alongside a custom controll
   assert.match(context.rules, /planned-attempts 只记跨票协调/);
   assert.match(context.rules, /开发决定票内路线并设计具体断言、夹具和反例/);
   assert.match(context.rules, /queued 原票用 insertSchedule/);
+  assert.match(context.rules, /派发任何实施票之前，必须先用 planIntake 把本批全部票面登记为计划票（plannedTickets）/);
+  assert.match(context.rules, /扫一遍 plannedTickets 中尚未派发的票/);
   assert.match(context.rules, /前票 summarize 后，按已有 Git 授权提交可安全隔离的本票改动，核对提交及工作区后再派下一票/);
   assert.match(context.rules, /本次决定缺事实时只核对相关原票/);
 });
@@ -70,6 +72,7 @@ test("cold and compact wakes keep whole digest rows ahead of the current notice"
   const short = "这是一条新通知";
   const long = short.repeat(1000);
   const cold = wakeText(project, role, true, long, data);
+  assert.match(cold, /派发任何实施票之前，必须先用 planIntake/);
   assert.match(cold, /工作流边界[\s\S]*\n当前状态\n[\s\S]*task-a\n下一步：[\s\S]*\n当前事项\n/);
   assert.ok(cold.length - cold.indexOf("\n\n当前状态\n") <= 760);
   markContextSeen(role);

@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { petProgress } from "../ui/pet-model.js";
-import { chooseIdle, playbackFrame } from "../desktop/pet/animation-policy.js";
+import { chooseIdle, playbackFrame, pomodoroMood } from "../desktop/pet/animation-policy.js";
 import { subjectBounds } from "../desktop/pet/subject-scale.js";
 const require = createRequire(import.meta.url);
 const { fitBounds, aroundCenter } = require("../desktop/pet-geometry.cjs");
 const { createPetAssets } = require("../desktop/pet-assets.cjs");
+const { normalizePomodoro, pomodoroSnapshot, pomodoroCommand, localDateKey } = require("../desktop/pet-pomodoro.cjs");
 
 test("pet follows selected spec, keeps clockwise buckets and excludes retired tickets from progress", () => {
   const tasks = ["accepted", "ready", "trial", "assigned", "reviewing", "queued", "paused", "superseded"].map((state, index) => ({
@@ -76,6 +77,11 @@ test("subject scale ignores isolated effects and tracks the character rather tha
   const after = subjectBounds(pixels, 100, 100, 100, 1, 1);
   assert.ok(Math.abs(before.height - after.height) <= 1);
   assert.equal(before.centerX, after.centerX);
+
+  const withProp = new Uint8ClampedArray(pixels);
+  for (let y = 25; y < 55; y++) for (let x = 80; x < 95; x++) withProp[(y * 100 + x) * 4 + 3] = 255;
+  const propBounds = subjectBounds(withProp, 100, 100, 100, 1, 1);
+  assert.equal(propBounds.centerX, before.centerX);
 });
 
 test("pet stays reachable at display edges and after a monitor disappears", () => {
@@ -88,8 +94,12 @@ test("pet stays reachable at display edges and after a monitor disappears", () =
 
 test("every enabled character has verified offline and normalized assets", async () => {
   const assets = createPetAssets(".validation/pet-cache-test");
-  assert.deepEqual(assets.catalog.characters.map(character => character.id), ["dsh", "claude", "gpt", "gemini", "grok"]);
-  assert.equal(assets.catalog.characters.reduce((count, character) => count + character.animations.length, 0), 539);
+  assert.deepEqual(assets.catalog.characters.map(character => character.id), ["dsh", "claude", "gpt", "gemini", "grok", "qwen", "glm", "kimi"]);
+  assert.equal(assets.catalog.characters.reduce((count, character) => count + character.animations.length, 0), 1040);
+  const dsh = assets.catalog.characters.find(character => character.id === "dsh");
+  assert.equal(dsh.animations.length, 268);
+  assert.equal(dsh.animations.find(anim => anim.id === "工作加班")?.referenceHeight, 244);
+  assert.equal(dsh.animations.find(anim => anim.id === "缝扣子")?.referenceHeight, 344);
   for (const character of assets.catalog.characters) {
     assert.ok(character.referenceHeight > 0);
     for (const anim of character.animations) {
@@ -101,7 +111,7 @@ test("every enabled character has verified offline and normalized assets", async
   await assert.rejects(assets.image("../", "unknown"), /未知/);
 });
 
-test("pet counts dispatched progress separately and places planned tickets into waiting", () => {
+test("pet includes planned tickets in total denominator and places them into waiting", () => {
   const tasks = [
     { id: "1", projectId: "p", ticketKey: "R35-01", state: "accepted", title: "已验收票", sources: { spec: { file: "spec.md", digest: "v1" } } },
     { id: "2", projectId: "p", ticketKey: "R35-02", state: "assigned", title: "开发中票", sources: { spec: { file: "spec.md", digest: "v1" } } },
@@ -111,15 +121,96 @@ test("pet counts dispatched progress separately and places planned tickets into 
     { key: "R35-04", projectId: "p", requirementId: "req2", title: "遗留收口规划票", risk: "low", dependsOn: [], specSource: { file: "spec.md", digest: "v1" }, requirementClosed: true },
   ];
   const view = petProgress({ projects: [{ id: "p", name: "项目" }], tasks, plannedTickets }, { projectId: "p", specKey: "current" });
-  assert.equal(view.total, 2);
+  assert.equal(view.total, 4);
   assert.equal(view.completed, 1);
   assert.equal(view.accepted, 1);
-  assert.equal(view.percent, 50);
+  assert.equal(view.percent, 25);
   assert.equal(view.plannedCount, 2);
+  const oneEach = petProgress({ projects: [{ id: "p", name: "项目" }], tasks, plannedTickets: [plannedTickets[0]] }, { projectId: "p", specKey: "current" });
+  assert.deepEqual([oneEach.completed, oneEach.total, oneEach.percent], [1, 3, 33]);
+  const fourPlanned = petProgress({
+    projects: [{ id: "p", name: "项目" }],
+    tasks,
+    plannedTickets: Array.from({ length: 4 }, (_, i) => ({ ...plannedTickets[0], key: `R35-0${i + 3}` })),
+  }, { projectId: "p", specKey: "current" });
+  assert.deepEqual([fourPlanned.completed, fourPlanned.total, fourPlanned.percent], [1, 6, 17]);
   const waiting = view.groups.find(g => g.id === "waiting").tickets;
   assert.equal(waiting.length, 2);
   assert.deepEqual(waiting.map(t => [t.key, t.state, t.label, t.planned]), [
     ["R35-03", "planned", "已规划 · 待派发", true],
     ["R35-04", "planned", "该需求已收口 · 未派发", true],
   ]);
+});
+
+test("pomodoro state handles start/pause/resume, daily rollover, 4-round long break, and mood selection", () => {
+  const day1 = new Date(2026, 11, 1, 9, 0, 0).getTime();
+  let state = normalizePomodoro({}, day1);
+  assert.equal(state.visible, false);
+  assert.equal(state.status, "idle");
+  assert.equal(state.phase, "focus");
+  assert.equal(pomodoroSnapshot(state, day1).clock, "25:00");
+
+  ({ state } = pomodoroCommand(state, { type: "visible", visible: true }, day1));
+  assert.equal(state.visible, true);
+
+  ({ state } = pomodoroCommand(state, { type: "configure", focusMinutes: 15 }, day1));
+  assert.equal(pomodoroSnapshot(state, day1).clock, "15:00");
+
+  ({ state } = pomodoroCommand(state, { type: "toggle" }, day1));
+  assert.equal(state.status, "running");
+  assert.equal(pomodoroMood(state), "focus");
+
+  ({ state } = pomodoroCommand(state, { type: "visible", visible: false }, day1 + 60000));
+  assert.equal(state.visible, false);
+  assert.equal(state.status, "paused", "Hiding pomodoro pauses an active countdown");
+  ({ state } = pomodoroCommand(state, { type: "visible", visible: true }, day1 + 60000));
+  assert.equal(state.visible, true);
+  ({ state } = pomodoroCommand(state, { type: "toggle" }, day1 + 60000));
+  assert.equal(state.status, "running");
+
+  ({ state } = pomodoroCommand(state, { type: "toggle" }, day1 + 5 * 60000));
+  assert.equal(state.status, "paused");
+  assert.equal(pomodoroSnapshot(state, day1 + 10 * 60000).clock, "10:00");
+  assert.equal(pomodoroMood(state), null);
+
+  ({ state } = pomodoroCommand(state, { type: "toggle" }, day1 + 10 * 60000));
+  assert.equal(state.status, "running");
+
+  const done = pomodoroCommand(state, { type: "tick" }, day1 + 20 * 60000);
+  state = done.state;
+  assert.equal(done.transitioned.finishedPhase, "focus");
+  assert.equal(done.transitioned.nextPhase, "shortBreak");
+  assert.equal(state.status, "completed");
+  assert.equal(state.phase, "shortBreak");
+  assert.equal(state.completedToday, 1);
+
+  ({ state } = pomodoroCommand(state, { type: "start" }, day1 + 21 * 60000));
+  assert.equal(pomodoroMood(state), "break");
+  ({ state } = pomodoroCommand(state, { type: "tick" }, day1 + 26 * 60000));
+  assert.equal(state.phase, "focus");
+
+  // Complete rounds 2, 3, 4 -> 4th focus completion schedules longBreak
+  for (let round = 2; round <= 4; round++) {
+    ({ state } = pomodoroCommand(state, { type: "start" }, day1 + round * 3600000));
+    const end = pomodoroCommand(state, { type: "tick" }, day1 + round * 3600000 + 20 * 60000);
+    state = end.state;
+    assert.equal(state.phase, round === 4 ? "longBreak" : "shortBreak");
+    if (round < 4) ({ state } = pomodoroCommand(state, { type: "skip" }, day1 + round * 3600000 + 21 * 60000));
+  }
+  assert.equal(pomodoroSnapshot(state, day1 + 5 * 3600000).cycleDone, 4);
+
+  // Next calendar day resets completedToday while keeping preferences
+  const day2 = new Date(2026, 11, 2, 8, 0, 0).getTime();
+  const rolled = normalizePomodoro(state, day2);
+  assert.equal(rolled.date, localDateKey(day2));
+  assert.equal(rolled.completedToday, 0);
+  assert.equal(rolled.focusMinutes, 15);
+
+  const { catalog } = createPetAssets(".validation/pet-cache-test");
+  for (const character of catalog.characters) {
+    const focusClip = chooseIdle(character, character.idle, () => 0.3, false, "focus");
+    const breakClip = chooseIdle(character, character.idle, () => 0.3, false, "break");
+    assert.notEqual(focusClip.id, character.coding);
+    assert.notEqual(breakClip.id, character.coding);
+  }
 });

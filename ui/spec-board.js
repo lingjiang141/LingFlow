@@ -140,6 +140,21 @@ export function isHistoricalTicket(task) {
   return task.state === "superseded" || task.state === "abandoned" || Boolean(task.releasedScope || task.scopeReleased);
 }
 
+// A requirement survives incremental dispatches, spec revisions and direct read-only tickets.
+export function roundProgress(tasks, plannedTickets, requirementId) {
+  const members = tasks.filter(task => task.requirementId === requirementId && !isHistoricalTicket(task));
+  const pending = (plannedTickets ?? []).filter(ticket => ticket.requirementId === requirementId)
+    .map(ticket => ({ ticketKey: ticket.key, title: ticket.title, state: "planned" }));
+  let trialCount = 0, acceptedCount = 0;
+  for (const task of members) {
+    if (task.state === "trial") trialCount++;
+    else if (task.state === "accepted") acceptedCount++;
+    else pending.push({ taskId: task.id, ticketKey: task.ticketKey, title: task.title, state: task.state });
+  }
+  const state = pending.length ? "in_progress" : trialCount ? "ready" : acceptedCount ? "accepted" : "empty";
+  return { requirementId, state, trialCount, acceptedCount, pending };
+}
+
 export function ticketColumns(tasks) {
   const current = tasks.filter(task => !isHistoricalTicket(task));
   const history = tasks.filter(isHistoricalTicket);

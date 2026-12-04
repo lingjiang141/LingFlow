@@ -178,9 +178,12 @@ test("trial fingerprint migration validates the original candidate and requires 
   assert.equal(f.snapshot().state, "ready");
   assert.equal(downstream().state, "assigned");
   assert.throws(blockedAccept, /汇总试用步骤/);
-  assert.equal(f.call("Lead", "summarize", { taskId, instructions: "重新试用",
-    decision: { candidate: fresh.candidate, limits: "无", riskNote: "核对独立审查与候选回执", acceptance: [{ id: "AC1", evidence: "新候选", checkIds: ["full"] }] } }).state, "awaiting_user");
-  assert.equal(f.call("ui", "accept", { taskId, evidence: "用户实际验收" }).state, "accepted");
+  const summary = f.call("Lead", "summarize", { taskId, instructions: "重新试用",
+    decision: { candidate: fresh.candidate, limits: "无", riskNote: "核对独立审查与候选回执", acceptance: [{ id: "AC1", evidence: "新候选", checkIds: ["full"] }] } });
+  assert.equal(summary.state, "waiting_round");
+  assert.deepEqual(summary.round.pending.map(ticket => ticket.taskId), [downstream().id]);
+  assert.equal(f.snapshot().state, "trial");
+  assert.equal(f.call("ui", "accept", { taskId, evidence: "用户已明确提前验收本票并通过" }).state, "accepted");
   const event = f.store.db.prepare("SELECT kind,data FROM events WHERE kind='fingerprint.realign'").get();
   assert.equal(JSON.parse(event.data).nextAction.args.checkId, "red");
 });

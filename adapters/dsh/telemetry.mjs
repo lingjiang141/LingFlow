@@ -83,6 +83,16 @@ export function createDshTelemetry(ctx, onTurnEnd) {
     if (!activityEvents.has(event?.type)) return;
     const at = Number.isSafeInteger(event.time) ? event.time : Date.now();
     data.activityAt = Math.max(at, data.activityAt);
+    if (event.type === "tool/call" || event.type === "tool/result") {
+      if (!data.lifecycle.turn?.open || data.lifecycle.turn.turn !== event.data?.turn) return;
+      const { callId, name, message, arguments: args } = event.data;
+      if (event.type === "tool/result") data.calls.delete(message?.toolCallId);
+      else if (callId) {
+        const question = name === "ask_user_question" ? pendingQuestionText(args).slice(0, 1500) : "";
+        data.calls.set(callId, { callId, active: name !== "ask_user_question" && name !== "wait_agent", question });
+      }
+      return;
+    }
     const [kind, edge] = event.type.split("/");
     if (kind !== "turn" && kind !== "compaction") return;
     const previous = data.lifecycle[kind];
@@ -92,6 +102,7 @@ export function createDshTelemetry(ctx, onTurnEnd) {
     if (edge === "end" && previous?.open && previous.turn != null && turn != null && previous.turn !== turn) return;
     data.lifecycle[kind] = { at, seq, turn, open: edge === "start" };
     if (kind === "compaction") return;
+    data.calls.clear();
     if (edge === "start") {
       data.turn = { id: String(seq ?? at) + ":" + at, startedAt: at };
     } else {
@@ -104,7 +115,7 @@ export function createDshTelemetry(ctx, onTurnEnd) {
   }
   const get = (session) => {
     if (sessions.has(session)) return sessions.get(session);
-    const data = { activityAt: 0, lifecycle: {} };
+    const data = { activityAt: 0, lifecycle: {}, calls: new Map() };
     sessions.set(session, data);
     try {
       // An open turn or compaction can start well before the recent activity window.
@@ -130,6 +141,25 @@ export function createDshTelemetry(ctx, onTurnEnd) {
   return function observe(agent) {
     if (!agent.session) return { activityAt: 0 };
     const data = get(agent.session);
-    return { activityAt: data.activityAt, turn: data.turn, compacting: data.lifecycle.compaction?.open === true };
+    const calls = [...data.calls.values()];
+    const pending = calls.find(call => call.question);
+    return { activityAt: data.activityAt, turn: data.turn, compacting: data.lifecycle.compaction?.open === true,
+      ...(calls.some(call => call.active) && { activeTool: true }),
+      ...(pending && { pendingQuestion: pending.question, pendingQuestionId: pending.callId }) };
   };
+}
+
+export function pendingQuestionText(raw) {
+  // Native DSH tool/call events store the model's JSON arguments as text.
+  let args = raw;
+  if (typeof raw === "string") {
+    try { args = JSON.parse(raw); } catch { return ""; }
+  }
+  if (!Array.isArray(args?.questions)) return "";
+  return args.questions.flatMap(q => {
+    if (typeof q?.question !== "string" || !q.question.trim()) return [];
+    const options = Array.isArray(q.options) ? q.options.filter(option => typeof option?.label === "string")
+      .map(option => option.description ? `${option.label}（${option.description}）` : option.label) : [];
+    return [q.question + (options.length ? "（" + options.join(" / ") + "）" : "")];
+  }).join("\n");
 }

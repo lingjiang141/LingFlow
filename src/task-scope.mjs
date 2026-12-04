@@ -13,6 +13,7 @@ const requireValue = (value, message) => {
 };
 export const releasedTaskScope = task => ['superseded','abandoned'].includes(task.state) || Boolean(task.releasedScope);
 export const originalTaskWrites = task => task.releasedScope?.writes ?? task.writes;
+export const dispatchNotice = task => `dispatch:${task.id}:${task.revision}${task.scheduleVersion ? ":" + task.scheduleVersion : ""}`;
 export function neverDeliveredTask(state, task) {
   return task.state === 'queued' && !task.deliveredAt && !task.firstDeliveredAt && !task.candidate &&
     !task.reports?.length && !task.reviews?.length && !state.checkJobs.some(job=>job.taskId===task.id||job.taskIds?.includes(task.id)) &&
@@ -24,7 +25,7 @@ export function neverDeliveredTask(state, task) {
 export function undeliveredQueuedTask(state, task) {
   if(neverDeliveredTask(state,task))return true;
   if(task.state!=='queued'||task.deliveredAt)return false;
-  const key=`dispatch:${task.id}:${task.revision}${task.scheduleVersion?':'+task.scheduleVersion:''}`;
+  const key=dispatchNotice(task);
   const notices=state.notices.filter(note=>note.taskId===task.id&&note.key===key);
   if(notices.some(note=>note.readAt)||state.wakes.some(wake=>wake.state==='enqueued'&&notices.some(note=>wake.noticeIds.includes(note.id))))return false;
   const member=state.roles.find(role=>role.id===task.developerId);
@@ -61,9 +62,60 @@ function deliveredStopProof(state, task) {
     turnEndedAt: turn.endedAt, lastHeartbeatAt: status.lastHeartbeatAt };
 }
 
-export function assertStoppedTask(state, task, { allowTrial = false, allowDelivered = false } = {}) {
+// Admission always records a dispatch notice. Check the entire new revision,
+// including earlier schedule versions, before releasing it under a busy owner.
+function undispatchedReworkReport(state, task) {
+  if (!(task.state === "paused" || task.state === "queued" && task.resumeState === "rework") || task.deliveredAt || task.candidate ||
+      task.retainedWrites?.length || releasedTaskScope(task)) return null;
+  const report = task.reports?.at(-1);
+  if (!report?.id || !report.candidate || !report.at || report.developerId !== task.developerId ||
+      report.revision !== task.revision - 1 || task.deliveredManifest?.reportId !== report.id) return null;
+  const key = `dispatch:${task.id}:${task.revision}`;
+  if (state.notices.some(note => note.taskId === task.id && (note.key === key || note.key.startsWith(key + ":"))) ||
+      state.checkJobs.some(job => (job.taskId === task.id || job.taskIds?.includes(task.id)) &&
+        (job.revision === task.revision || activeJobs.has(job.state)))) return null;
+  return report;
+}
+
+function hasSuccessorDelivery(state, task, successor, report) {
+  if (successor.id === task.id || successor.projectId !== task.projectId || successor.requirementId !== task.requirementId ||
+      !successor.planId || successor.developerId !== task.developerId || !(successor.acceptedAt >= report.at) ||
+      !(successor.deliveredAt >= report.at) || releasedTaskScope(successor) || !overlaps(task.writes, successor.writes)) return false;
+  if (["ready", "trial"].includes(successor.state)) {
+    const delivery = successor.reports?.at(-1);
+    return Boolean(successor.candidate && delivery?.id && delivery.candidate === successor.candidate && delivery.revision === successor.revision &&
+      delivery.at >= successor.deliveredAt &&
+      delivery.developerId === task.developerId && delivery.id === successor.deliveredManifest?.reportId);
+  }
+  return ["assigned", "rework"].includes(successor.state) && successor.assignee === task.developerId &&
+    state.notices.some(note => note.taskId === successor.id && note.roleId === task.developerId &&
+      note.key === dispatchNotice(successor) && note.readAt);
+}
+
+const uncoveredWrites = (task, successor) => task.writes.filter(file => !coversPath(successor.writes, file)).sort();
+
+export function reworkHandoffOption(state, task, proposedSuccessor) {
+  const report = undispatchedReworkReport(state, task);
+  if (!report) return null;
+  const successors = (proposedSuccessor ? [proposedSuccessor] : state.tasks).filter(peer => hasSuccessorDelivery(state, task, peer, report));
+  if (successors.length !== 1) return null;
+  const [successor] = successors;
+  const uncovered = uncoveredWrites(task, successor);
+  const successorName = successor.ticketKey ?? successor.id;
+  const message = `原票第 ${task.revision} 版返工尚未派发。请主控核对 ${successorName} 是否承接剩余责任。` +
+    (uncovered.length ? `后继写集未覆盖：${uncovered.join("、")}。` : "");
+  return { command: "supersede", args: { taskId: task.id, supersededBy: successor.id,
+    reason: `已核对原票与 ${successorName} 的责任范围，由后继票承接未派发的返工。`,
+    ...(uncovered.length && { confirmUncoveredWrites: uncovered }) }, message };
+}
+
+export function assertStoppedTask(state, task, { allowTrial = false, allowDelivered = false, successor } = {}) {
   requireValue(!releasedTaskScope(task),'该票已释放，请登记承接票；不能再次释放旧范围或接管后继票的改动。');
-  const stopProof = allowDelivered ? deliveredStopProof(state, task) : null;
+  const report = successor && undispatchedReworkReport(state, task);
+  const stopProof = report && hasSuccessorDelivery(state, task, successor, report)
+    ? { kind: "undispatched-rework", reportId: report.id, revision: task.revision, successorId: successor.id,
+      successorDeliveredAt: successor.deliveredAt, ...(["ready", "trial"].includes(successor.state) && { successorReportId: successor.deliveredManifest.reportId }) }
+    : allowDelivered ? deliveredStopProof(state, task) : null;
   requireValue(stoppedStates.has(task.state) || undeliveredQueuedTask(state, task) || allowTrial && stoppedTrial(task) || stopProof,
     `原票 state=${task.state}，已投递或无法证明当前责任未投递且成员已停写，必须先由责任成员用 yieldForSchedule 交回 paused；主控不能终止 active 工作。`);
   requireValue(!state.checkJobs.some(job => activeJobs.has(job.state) &&
@@ -154,11 +206,24 @@ function replacementDependencies(state, task, successor) {
   return changes;
 }
 
-export function supersedeStoppedTask(state, task, successor, git, audit) {
-  const stopProof = assertStoppedTask(state, task, { allowTrial: true, allowDelivered: true });
+export function supersedeStoppedTask(state, task, successor, git, audit, confirmUncoveredWrites) {
+  const stopProof = assertStoppedTask(state, task, { allowTrial: true, allowDelivered: true, successor });
+  requireValue(confirmUncoveredWrites === undefined || stopProof?.kind === "undispatched-rework",
+    "返工或承接票的交付状态已变化，请重新用 diagnoseTask 核对。");
+  if (stopProof?.kind === "undispatched-rework") {
+    const uncovered = uncoveredWrites(task, successor);
+    requireValue(Array.isArray(confirmUncoveredWrites ?? []) &&
+      JSON.stringify([...(confirmUncoveredWrites ?? [])].sort()) === JSON.stringify(uncovered),
+      "须按诊断确认后继写集未覆盖的原票路径 confirmUncoveredWrites：" + uncovered.join("、"));
+    const dirty = git.dirty.filter(file => coversPath(task.writes, file));
+    requireValue(!dirty.length, "两票写集交接前请核对并收口原票范围的在途文件：" + dirty.join("、"));
+    stopProof.uncoveredWrites = uncovered;
+  }
   if (stopProof) audit = { ...audit, stopProof };
   requireValue(task.id !== successor.id && task.projectId === successor.projectId, "后继票必须是同项目的另一张票。");
-  requireValue(!releasedTaskScope(successor) && !["accepted", "ready", "trial"].includes(successor.state), "后继票已经收尾或被替代，不能承接原票。");
+  requireValue(!releasedTaskScope(successor) && successor.state !== "accepted" &&
+    (!["ready", "trial"].includes(successor.state) || stopProof?.kind === "undispatched-rework"),
+    "后继票已经收尾或被替代，不能承接原票。");
   const changes = replacementDependencies(state, task, successor);
   const previous = scopeSnapshot(task);
   task.supersededBy = successor.id;
@@ -211,6 +276,7 @@ export function scopeReplacementRemedy(state, task, peer, git) {
 const deliveredStopped = "waiting_verification（当前候选已交付，责任成员回合已结束且实时空闲）";
 export const taskScopeSchemas = {
   supersede: { required: ["taskId", "supersededBy", "reason"], role: "controller", allowedStates: [...stoppedStates, "trial", deliveredStopped],
+    reworkHandoff: "已交付原票当前返工版本从未派发、无在途文件或检查，同成员已收取同需求的后继实施票时可由主控确认替代。confirmUncoveredWrites 逐项确认后继写集未覆盖的路径。",
     neverDeliveredException: 'queued 且没有投递、报告或检查历史，可由主控直接替代',
     effect: "释放原票全部调度范围，保留历史；有在途改动时返回 ownedDirty 承接提案；等待票的依赖转向后继票且保留原验收门槛", preconditions: ["原责任已停写", "无未完成检查", "同项目有效后继票", "依赖无环"], gitWrites: false },
   abandonTask: {required:['taskId','reason'],role:'controller',allowedStates:['queued (never delivered)','paused (owner stopped)','trial (no assignee)',deliveredStopped],gitWrites:false,

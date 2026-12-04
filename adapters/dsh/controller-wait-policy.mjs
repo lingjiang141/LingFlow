@@ -1,27 +1,42 @@
+import { missingTools } from "./tool-registration.mjs";
+
 const waitTool = "wait_agent";
+const memberTools = ["ask_user_question", waitTool];
 const policyCode = "LINGFLOW_CONTROLLER_WAIT";
+const memberDenial = {
+  reason: '需要主控裁决时调用 lingflow_team {command:"question", args:{taskId,text,blocking:true}}。回复主控来信用 message 并带 replyTo。确认入库，无独立事项就结束本轮。',
+  info: { name: "LingFlowMemberQuestion", code: "LINGFLOW_MEMBER_NO_USER_INPUT" },
+};
 
 export function createControllerWaitPolicy(ctx) {
   let controllers = new Set();
+  let members = new Set();
   let disposed = false;
   const restrictions = new Map(), failedRestrictions = new WeakSet(), waitSteps = new WeakMap();
   const isController = agent => controllers.has(agent?.id);
+  const isMember = agent => members.has(agent?.id) && !isController(agent) && !missingTools(agent, ["lingflow_team"]).length;
+  const denialForMember = (agent, name) => memberTools.includes(name) && isMember(agent) ? memberDenial : undefined;
 
   function forget(agent) {
-    const dispose = restrictions.get(agent);
+    const restriction = restrictions.get(agent);
     restrictions.delete(agent);
-    dispose?.();
+    restriction?.dispose?.();
     if (agent.session) waitSteps.delete(agent.session);
   }
 
   function ensure(agent) {
-    if (disposed || !isController(agent) || restrictions.has(agent)) return;
+    if (disposed) return;
     try {
-      if (!ctx.tools?.get?.(waitTool) || !agent.ctx?.tools?.restrict) return;
-      restrictions.set(agent, agent.ctx.tools.restrict({ deny: [waitTool] }));
+      const names = isController(agent) ? [waitTool] : isMember(agent) ? memberTools : [];
+      const deny = names.filter(name => ctx.tools?.get?.(name));
+      const key = deny.join(",");
+      if (restrictions.get(agent)?.key === key) return;
+      if (restrictions.has(agent)) forget(agent);
+      if (!deny.length || !agent.ctx?.tools?.restrict) return;
+      restrictions.set(agent, { key, dispose: agent.ctx.tools.restrict({ deny }) });
       failedRestrictions.delete(agent);
     } catch (error) {
-      if (!failedRestrictions.has(agent)) ctx.logger?.("lingflow")?.warn?.("无法隐藏主控等待工具：" + error.message);
+      if (!failedRestrictions.has(agent)) ctx.logger?.("lingflow")?.warn?.("无法应用 LingFlow 会话工具限制：" + error.message);
       failedRestrictions.add(agent);
     }
   }
@@ -29,7 +44,7 @@ export function createControllerWaitPolicy(ctx) {
   const unguard = ctx.tools?.guard?.(({ agent, name }) => name === waitTool && isController(agent)
     ? { reason: "LingFlow 成员回报会自动投递。无独立事项时结束本轮。",
       info: { name: "LingFlowControllerWait", code: policyCode } }
-    : undefined);
+    : denialForMember(agent, name));
 
   ctx.on("session/event", (session, event) => {
     const data = event.data;
@@ -48,12 +63,12 @@ export function createControllerWaitPolicy(ctx) {
   ctx.on("agent/disposed", ({ agent }) => forget(agent));
 
   return {
-    ensure, isController,
-    update(sessionIds, agents) {
+    ensure, isController, memberDenial: denialForMember,
+    update(sessionIds, agents, memberSessions = []) {
       if (disposed) return;
       controllers = new Set(sessionIds);
-      for (const agent of restrictions.keys()) if (!isController(agent)) forget(agent);
-      for (const agent of agents) ensure(agent);
+      members = new Set(memberSessions);
+      for (const agent of new Set([...restrictions.keys(), ...agents])) ensure(agent);
     },
     shouldYield({ agent, turn, step, messages }) {
       if (!isController(agent)) return false;
@@ -68,6 +83,7 @@ export function createControllerWaitPolicy(ctx) {
     dispose() {
       disposed = true;
       controllers.clear();
+      members.clear();
       for (const agent of restrictions.keys()) forget(agent);
       unguard?.();
     },

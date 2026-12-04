@@ -153,6 +153,10 @@ function purpose(notice, task, job, kind, ref, phase) {
     case "delivery-blocked":
       return { label: "原票投递受阻", detail: notice.summary, next: "从 list 查看原票投递状态及原因。明确拒绝达上限可用 redeliver；结果待对账时请成员在原会话读取 inbox。", priority: 0 };
     case "turn-stale":
+      if (notice.diagnostic === "stalled-turn") return {
+        label: "成员回合停滞，需主控裁决", detail: notice.summary,
+        next: `用 ${notice.nextAction.command} 核对原会话，再决定是否中断。`, priority: 0,
+      };
       return {
         label: "成员回合超时（可自愈）",
         detail: notice.summary,
@@ -267,9 +271,10 @@ function noticeItems(notices, tasks, jobs) {
 }
 
 function withStaleTurnDetails(business, items) {
-  const shown = business.slice(0, LIMIT);
-  if (shown.length && shown.length < LIMIT)
-    shown.push(...items.filter(item => item.kind === "turn-stale").slice(0, LIMIT - shown.length));
+  const diagnostics = items.filter(item => item.kind === "turn-stale" && (business.length || item.actionable));
+  const shown = business.slice(0, diagnostics.some(item => item.actionable) ? LIMIT - 1 : LIMIT);
+  if (shown.length < LIMIT)
+    shown.push(...diagnostics.slice(0, LIMIT - shown.length));
   return shown;
 }
 
@@ -303,7 +308,8 @@ export function dshWakeSummary(notices, tasks, jobs, roles, messages = []) {
   const business = actionable.filter(item => item.kind !== "resume" && item.kind !== "context");
   const results = business.length ? business : actionable;
   const shown = withStaleTurnDetails(results, items);
-  const footer = results.length > LIMIT ? `\n另有 ${results.length - LIMIT} 项，见收件箱。` : "";
+  const remaining = results.length - shown.filter(item => item.kind !== "turn-stale").length;
+  const footer = remaining ? `\n另有 ${remaining} 项，见收件箱。` : "";
   const rowBudget = Math.floor((DSH_SUMMARY_LIMIT - footer.length - shown.length + 1) / Math.max(1, shown.length));
   return shown.map(item => dshResult(item, roles, messages, rowBudget)).join("\n") + footer;
 }
@@ -325,7 +331,8 @@ export function wakeSummary(notices, tasks, jobs, roles = []) {
     const truncated = snippet.endsWith("…") && handoff.length ? "\n  摘要已截断；请用上面的 inspect 查看完整原文。" : "";
     return `- ${hasPolicy ? "[actionable: " + Boolean(actionable) + "; 主控已自查: " + Boolean(controllerChecked) + "] " : ""}${label}${ticket}${extra}${snippet ? "\n  摘要：" + snippet : ""}${next ? "\n  下一步：" + next : ""}${result}${handoff.map((line) => "\n  " + line).join("")}${truncated}`;
   });
-  const remaining = business.slice(LIMIT).reduce((total, item) => total + item.count, 0);
+  const remaining = business.slice(shown.filter(item => item.kind !== "turn-stale").length)
+    .reduce((total, item) => total + item.count, 0);
   if (remaining > 0) lines.push(`另有 ${remaining} 条，收件箱可查看全部事项。`);
   return lines.join("\n");
 }

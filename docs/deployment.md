@@ -2,7 +2,7 @@
 
 ## 源码安装（Windows x64）
 
-需要 Node.js 24+、npm，以及用于成员协作的 DSH。解压源码或 clone 到可写目录，在项目根目录运行：
+需要 Node.js 24+、npm。使用团队会话时还需要安装相应的 DSH 或 Codex App。解压源码或 clone 到可写目录，在项目根目录运行：
 
 ```powershell
 npm ci
@@ -11,7 +11,7 @@ npm test
 npm start
 ```
 
-若 npm 禁止依赖安装脚本，显式运行 `node node_modules/electron/install.js` 后再启动。Electron 下载需要网络；版本由锁文件固定。启动桌面窗口无需账号密钥，成员模型与供应商在 DSH 内配置。首次使用创建项目、团队和角色绑定，不包含作者的任何推进记录。
+若 npm 禁止依赖安装脚本，显式运行 `node node_modules/electron/install.js` 后再启动。Electron 下载需要网络，版本由锁文件固定。成员模型、供应商和登录由所选宿主管理。首次使用创建项目、团队和角色绑定。
 
 源码的 `npm run service` 可只启动本地服务。默认监听 `127.0.0.1:47831`，仅供本机使用，不是公网网站服务。独立窗口、侧边栏与适配器共用同一数据目录，见 [数据说明](data-storage.md)。
 
@@ -21,11 +21,17 @@ npm start
 
 从 [GitHub Releases](https://github.com/lingjiang141/LingFlow/releases/latest) 的 Assets 中下载名称带 `win-x64` 的 ZIP。页面中的 `Source code (zip)` 和仓库绿色“代码 → 下载 ZIP”都是源码包。
 
-便携版需要将整个文件夹解压到可写位置，再运行 `Start-LingFlow.cmd` 或 `LingFlow.exe`。请保留 `resources/`、DLL 与许可证文件。两个 Windows 包均未签名，已包含 Electron，桌面运行无需另外安装 Node.js。团队协作须先自行安装 DSH，接入脚本需要 Node.js 24+。
+便携版需要将整个文件夹解压到可写位置，再运行 `Start-LingFlow.cmd` 或 `LingFlow.exe`。请保留 `resources/`、DLL 与许可证文件。两个 Windows 包均未签名，已包含 Electron，桌面运行无需另外安装 Node.js。团队协作按需安装 DSH 或 Codex App，接入脚本使用 Node.js 24+。
 
 应用代码在 `resources/app/`，下列源码命令需在此目录运行。服务的界面和检查会真实读写用户选择的项目，请只绑定受信任的本机团队。
 
 内置技能注入默认停用。按[配套技能与分轮规划](planning-workflow.md) 将需要的技能放入宿主技能目录。
+
+## 接入 Codex App
+
+在本机 Windows 商店版 Codex App 中打开项目对话。先运行 `node scripts/register-codex.mjs` 预览，再用 `--apply` 登记 LingFlow MCP。脚本备份既有 Codex 配置并追加一个工具条目。LingFlow 使用自定义数据目录时，登记命令可加 `--data-dir <目录>`。
+
+在 LingFlow 添加 Codex 成员，然后在目标对话调用 `lingflow_connect` 找到对应成员并申请。回 LingFlow 确认绑定，再开启角色以接收任务。后续对话在 Codex App 完成。
 
 ## 接入 DSH
 

@@ -928,8 +928,9 @@ test("independent reviewers, controller short probes and a single cumulative rec
   writeFileSync(path.join(f.root, "feature-b.txt"), "stale");
   await assert.rejects(
     () => f.call("ui", "accept", { taskId: first, evidence: "旧候选" }),
-    /批次成员候选已变化/,
+    /批次成员候选已变化|发现未归属的改动：feature-b\.txt/,
   );
+  writeFileSync(path.join(f.root, "feature-b.txt"), "new");
   const rework = await f.call("Lead", "rework", { taskId: first, reason: "复审发现需要扩大范围", adjustScope: true });
   assert.equal(rework.state, "paused");
   assert.equal((await f.inspect(first)).state, "paused");
@@ -937,7 +938,7 @@ test("independent reviewers, controller short probes and a single cumulative rec
   await f.call("Lead", "reviseSchedule", { taskId: first, reason: "纳入补充实现", writes: [...high.writes, "extra.txt"] });
   const amended = await f.inspect(first);
   assert.equal(amended.id, first);
-  assert.equal(amended.state, "rework");
+  assert.equal(amended.state, "rework", amended.waitReason);
   assert.deepEqual(amended.scheduleHistory.at(-1).previous.writes, [...high.writes].sort());
   assert.ok(amended.writes.includes("extra.txt"));
 });
@@ -1539,6 +1540,7 @@ test("planIntake surfaces planned tickets cleanly across list, snapshot, partial
   }, "dispatch-plan-1");
   assert.equal(dispatched.receipt, "accepted");
   assert.deepEqual(dispatched.stillPlanned, ["PLAN-02"]);
+  assert.equal(dispatched.warnings.some(w => w.kind === "planned-tickets-missing"), false);
   const snapAfterDispatch = await f.snapshot();
   assert.equal(snapAfterDispatch.plannedTickets.length, 1);
   assert.equal(snapAfterDispatch.plannedTickets[0].key, "PLAN-02");
@@ -1554,4 +1556,343 @@ test("planIntake surfaces planned tickets cleanly across list, snapshot, partial
   const removed = await f.call("Lead", "planIntake", { requirementId: f.requirement.id, sources, remove: ["PLAN-02"] }, "plan-intake-remove");
   assert.deepEqual(removed.removed, ["PLAN-02"]);
   assert.deepEqual((await f.call("Lead", "list")).plannedTickets, []);
+});
+
+test("dispatchPlan auto-registers un-dispatched batch tickets with skipAutoPlanIntake opt-out and previewPlan hint", async (t) => {
+  const f = await setup(t, { existingTest: true });
+  const fence = (kind, value) => ["```" + kind, JSON.stringify(value), "```"].join("\n");
+  const keys = ["R22-01", "R22-02", "R22-03", "R22-04", "R22-05", "R22-06"];
+  const doc = keys.map((ticket, index) => [
+    `# 票 ${ticket}：第 ${index + 1} 张票`,
+    "",
+    "## 需求与 AC",
+    "",
+    "- **AC1**: 符合批准行为",
+    "",
+    "## 依赖与归属",
+    "- 前置：" + (index === 0 ? "无" : `${keys[index - 1]} 已落库`),
+    `- 归属：\`feature-${index + 1}.txt\`、\`behavior.txt\``,
+    "",
+    "## riskAssessment",
+    `- 等级：**${index === 1 ? "high" : "medium"}**`,
+    ...(index === 1 ? ["风险理由：涉核心模块，需独立审查"] : []),
+    "",
+    fence("lingflow-contract", {
+      ticket,
+      requiredWrites: [`feature-${index + 1}.txt`],
+      requiredTestWrites: ["behavior.txt"],
+      requiredAcceptance: ["AC1"],
+      ...(index === 1 && {
+        riskItems: [{ id: "RISK-1", reason: "涉核心模块", impact: "状态变化", coveredBy: ["AC1"], verifiedBy: ["full"] }],
+      }),
+    }),
+    fence("lingflow-checks", {
+      ticket,
+      checks: [
+        { id: "red", stage: "red", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", `feature-${index + 1}.txt`], covers: ["AC1"], expectedOutput: "assertion: approved behavior missing" },
+        { id: "green", stage: "green", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", `feature-${index + 1}.txt`], covers: ["AC1"], failureOutput: "assertion: approved behavior missing" },
+        { id: "full", stage: "full", argv: ["node", "verify.cjs", "full"], inputs: ["verify.cjs", "behavior.txt", `feature-${index + 1}.txt`], covers: ["AC1"] },
+        ...(index === 1 ? [] : [{ id: "independent", stage: "independent", argv: ["node", "probe.cjs"], inputs: ["probe.cjs", `feature-${index + 1}.txt`], covers: ["AC1"] }]),
+      ],
+    }),
+  ].join("\n")).join("\n\n");
+  writeFileSync(path.join(f.root, f.sources.tickets), doc);
+
+  const leadContext = await f.call("Lead", "context");
+  assert.match(leadContext.rules, /派发任何实施票之前，必须先用 planIntake 把本批全部票面登记为计划票（plannedTickets）/);
+  assert.match(leadContext.rules, /扫一遍 plannedTickets 中尚未派发的票/);
+  const { guide } = await f.call("Lead", "guide");
+  assert.match(guide, /stillPlanned/);
+  assert.match(guide, /autoPlanned/);
+  assert.match(guide, /skipAutoPlanIntake/);
+
+  const ticketInput = (key, developerId, extra = {}) => ({
+    key,
+    developerId,
+    title: `实施 ${key}`,
+    description: `实施 ${key}`,
+    risk: key === "R22-02" ? "high" : "medium",
+    ...(key === "R22-02" && { riskItems: [{ id: "RISK-1", reason: "涉核心模块", impact: "状态变化", coveredBy: ["AC1"], verifiedBy: ["full"] }] }),
+    writes: [`feature-${keys.indexOf(key) + 1}.txt`, "behavior.txt"],
+    reads: ["verify.cjs"],
+    after: [],
+    verification: {
+      acceptance: [{ id: "AC1", text: "符合批准行为" }],
+      testWrites: ["behavior.txt"],
+      checks: [
+        { id: "red", stage: "red", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", `feature-${keys.indexOf(key) + 1}.txt`], covers: ["AC1"], expectedOutput: "assertion: approved behavior missing" },
+        { id: "green", stage: "green", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", `feature-${keys.indexOf(key) + 1}.txt`], covers: ["AC1"], failureOutput: "assertion: approved behavior missing" },
+        { id: "full", stage: "full", argv: ["node", "verify.cjs", "full"], inputs: ["verify.cjs", "behavior.txt", `feature-${keys.indexOf(key) + 1}.txt`], covers: ["AC1"] },
+        ...(key === "R22-02" ? [] : [{ id: "independent", stage: "independent", argv: ["node", "probe.cjs"], inputs: ["probe.cjs", `feature-${keys.indexOf(key) + 1}.txt`], covers: ["AC1"] }]),
+      ],
+    },
+    ...extra,
+  });
+
+  // previewPlan stays read-only while surfacing which tickets will be auto-registered at dispatch
+  const preview = await f.call("Lead", "previewPlan", {
+    requirementId: f.requirement.id,
+    sources: f.sources,
+    tickets: [ticketInput("R22-01", f.roles.DevA.id)],
+  });
+  assert.equal(preview.state, "valid");
+  assert.deepEqual(preview.plannedTicketsToRegister, ["R22-02", "R22-03", "R22-04", "R22-05", "R22-06"]);
+  assert.match(preview.plannedTicketsNote, /正式派发时会自动登记/);
+  assert.deepEqual((await f.call("Lead", "list")).plannedTickets, []);
+
+  // Regression check: dispatching R22-01 out of 6 tickets auto-registers R22-02..06 so list shows 1 task and 5 plannedTickets
+  const firstDispatch = await f.call("Lead", "dispatchPlan", {
+    requirementId: f.requirement.id,
+    sources: f.sources,
+    tickets: [ticketInput("R22-01", f.roles.DevA.id)],
+  }, "dispatch-r22-01-auto");
+  assert.equal(firstDispatch.receipt, "accepted");
+  assert.equal(firstDispatch.runnable, true);
+  assert.deepEqual(firstDispatch.autoPlanned, ["R22-02", "R22-03", "R22-04", "R22-05", "R22-06"]);
+  assert.deepEqual(firstDispatch.stillPlanned, ["R22-02", "R22-03", "R22-04", "R22-05", "R22-06"]);
+  assert.match(firstDispatch.turnRule, /planIntake 把本批全部票面登记为计划票（plannedTickets）/);
+  const autoWarning = firstDispatch.warnings.find(w => w.kind === "planned-tickets-auto-registered");
+  assert.ok(autoWarning);
+  assert.equal(autoWarning.path, "tickets");
+  assert.deepEqual(autoWarning.tickets, ["R22-02", "R22-03", "R22-04", "R22-05", "R22-06"]);
+  assert.equal(firstDispatch.warnings.some(w => w.kind === "planned-tickets-missing"), false);
+
+  const listedAfterFirst = await f.call("Lead", "list");
+  assert.equal(listedAfterFirst.tasks.length, 1);
+  assert.equal(listedAfterFirst.tasks[0].ticketKey, "R22-01");
+  assert.equal(listedAfterFirst.plannedTickets.length, 5);
+  for (const item of listedAfterFirst.plannedTickets) {
+    assert.ok(item.key && item.title && item.risk);
+    assert.equal(typeof item.digestShort, "string");
+    assert.equal(item.digestShort.length, 8);
+    assert.ok(Array.isArray(item.dependsOn) && item.dependsOn.length === 1);
+    assert.match(item.specVersion, /^v\d+$/);
+  }
+  const r2202Planned = listedAfterFirst.plannedTickets.find(item => item.key === "R22-02");
+  assert.equal(r2202Planned.risk, "high");
+
+  // Re-running planIntake on auto-registered tickets produces identical digest (digestChanged: []) and preserves plannedAt
+  const reIntake = await f.call("Lead", "planIntake", {
+    requirementId: f.requirement.id,
+    sources: f.sources,
+    tickets: ["R22-02", "R22-03", "R22-04", "R22-05", "R22-06"].map(key => ({ key })),
+  }, "plan-intake-after-auto");
+  assert.deepEqual(reIntake.digestChanged, []);
+  assert.deepEqual(reIntake.added, []);
+  assert.deepEqual(reIntake.updated, ["R22-02", "R22-03", "R22-04", "R22-05", "R22-06"]);
+
+  // AC-2: dispatching R22-02 promotes it out of plannedTickets while keeping R22-01 in tasks and R22-03..06 in plannedTickets
+  const secondDispatch = await f.call("Lead", "dispatchPlan", {
+    requirementId: f.requirement.id,
+    sources: f.sources,
+    tickets: [ticketInput("R22-02", f.roles.DevB.id)],
+  }, "dispatch-r22-02-promote");
+  assert.equal(secondDispatch.receipt, "accepted");
+  assert.deepEqual(secondDispatch.autoPlanned, []);
+  assert.deepEqual(secondDispatch.stillPlanned, ["R22-03", "R22-04", "R22-05", "R22-06"]);
+  assert.equal(secondDispatch.warnings.some(w => w.kind === "planned-tickets-missing" || w.kind === "planned-tickets-auto-registered"), false);
+  const afterSecond = await f.call("Lead", "list");
+  assert.deepEqual(afterSecond.tasks.map(t => t.ticketKey), ["R22-01", "R22-02"]);
+  assert.deepEqual(afterSecond.plannedTickets.map(p => p.key), ["R22-03", "R22-04", "R22-05", "R22-06"]);
+
+  // skipAutoPlanIntake: true disables auto-registration and falls back to planned-tickets-missing warning
+  const dirIssues = path.join(f.root, "batch-issues");
+  mkdirSync(dirIssues, { recursive: true });
+  for (const [idx, key] of ["R23-01", "R23-02", "R23-03"].entries()) {
+    writeFileSync(path.join(dirIssues, `${key}.md`), [
+      `# 票 ${key}：目录票 ${idx + 1}`,
+      "",
+      "## 需求与 AC",
+      "",
+      "- **AC1**: 符合批准行为",
+      "",
+      "## 依赖与归属",
+      "- 前置：无",
+      `- 归属：\`feature-dir-${idx + 1}.txt\`、\`behavior.txt\``,
+      "",
+      "## riskAssessment",
+      "- 等级：**medium**",
+      "",
+      fence("lingflow-contract", {
+        ticket: key,
+        requiredWrites: [`feature-dir-${idx + 1}.txt`],
+        requiredTestWrites: ["behavior.txt"],
+        requiredAcceptance: ["AC1"],
+      }),
+      fence("lingflow-checks", {
+        ticket: key,
+        checks: [
+          { id: "red", stage: "red", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", `feature-dir-${idx + 1}.txt`], covers: ["AC1"], expectedOutput: "assertion: approved behavior missing" },
+          { id: "green", stage: "green", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", `feature-dir-${idx + 1}.txt`], covers: ["AC1"], failureOutput: "assertion: approved behavior missing" },
+          { id: "full", stage: "full", argv: ["node", "verify.cjs", "full"], inputs: ["verify.cjs", "behavior.txt", `feature-dir-${idx + 1}.txt`], covers: ["AC1"] },
+          { id: "independent", stage: "independent", argv: ["node", "probe.cjs"], inputs: ["probe.cjs", `feature-dir-${idx + 1}.txt`], covers: ["AC1"] },
+        ],
+      }),
+    ].join("\n"));
+  }
+  const dirSources = { spec: f.sources.spec, ticketsDir: "batch-issues", attempts: f.sources.attempts };
+  const dirSkippedDispatch = await f.call("Lead", "dispatchPlan", {
+    requirementId: f.requirement.id,
+    sources: dirSources,
+    skipAutoPlanIntake: true,
+    tickets: [{ key: "R23-01", developerId: f.roles.DevA.id, title: "目录票 1", description: "实施 R23-01", risk: "medium", writes: ["feature-dir-1.txt", "behavior.txt"], reads: ["verify.cjs"], after: [], verification: {
+      acceptance: [{ id: "AC1", text: "符合批准行为" }],
+      testWrites: ["behavior.txt"],
+      checks: [
+        { id: "red", stage: "red", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", "feature-dir-1.txt"], covers: ["AC1"], expectedOutput: "assertion: approved behavior missing" },
+        { id: "green", stage: "green", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", "feature-dir-1.txt"], covers: ["AC1"], failureOutput: "assertion: approved behavior missing" },
+        { id: "full", stage: "full", argv: ["node", "verify.cjs", "full"], inputs: ["verify.cjs", "behavior.txt", "feature-dir-1.txt"], covers: ["AC1"] },
+        { id: "independent", stage: "independent", argv: ["node", "probe.cjs"], inputs: ["probe.cjs", "feature-dir-1.txt"], covers: ["AC1"] },
+      ],
+    } }],
+  }, "dispatch-r23-01-skip-auto");
+  assert.equal(dirSkippedDispatch.receipt, "accepted");
+  assert.deepEqual(dirSkippedDispatch.autoPlanned, []);
+  const dirWarning = dirSkippedDispatch.warnings.find(w => w.kind === "planned-tickets-missing");
+  assert.ok(dirWarning);
+  assert.deepEqual(dirWarning.tickets, ["R23-02", "R23-03"]);
+  assert.match(dirWarning.message, /sources\.ticketsDir/);
+});
+
+test("dispatchPlan auto-planIntake satisfies AC-1..AC-5 including pre-planned preservation, malformed fallback, and full dispatch", async (t) => {
+  const f = await setup(t, { existingTest: true });
+  const fence = (kind, value) => ["```" + kind, JSON.stringify(value), "```"].join("\n");
+  const makeValidDoc = (ticket, writeFile) => [
+    `# 票 ${ticket}：${ticket} 票面`,
+    "",
+    "## 需求与 AC",
+    "",
+    "- **AC1**: 符合批准行为",
+    "",
+    "## 依赖与归属",
+    "- 前置：无",
+    `- 归属：\`${writeFile}\`、\`behavior.txt\``,
+    "",
+    "## riskAssessment",
+    "- 等级：**medium**",
+    "",
+    fence("lingflow-contract", {
+      ticket,
+      requiredWrites: [writeFile],
+      requiredTestWrites: ["behavior.txt"],
+      requiredAcceptance: ["AC1"],
+    }),
+    fence("lingflow-checks", {
+      ticket,
+      checks: [
+        { id: "red", stage: "red", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", writeFile], covers: ["AC1"], expectedOutput: "assertion: approved behavior missing" },
+        { id: "green", stage: "green", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", writeFile], covers: ["AC1"], failureOutput: "assertion: approved behavior missing" },
+        { id: "full", stage: "full", argv: ["node", "verify.cjs", "full"], inputs: ["verify.cjs", "behavior.txt", writeFile], covers: ["AC1"] },
+        { id: "independent", stage: "independent", argv: ["node", "probe.cjs"], inputs: ["probe.cjs", writeFile], covers: ["AC1"] },
+      ],
+    }),
+  ].join("\n");
+
+  const makeDispatchInput = (key, developerId, writeFile) => ({
+    key,
+    developerId,
+    title: `实施 ${key}`,
+    description: `实施 ${key}`,
+    risk: "medium",
+    writes: [writeFile, "behavior.txt"],
+    reads: ["verify.cjs"],
+    after: [],
+    verification: {
+      acceptance: [{ id: "AC1", text: "符合批准行为" }],
+      testWrites: ["behavior.txt"],
+      checks: [
+        { id: "red", stage: "red", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", writeFile], covers: ["AC1"], expectedOutput: "assertion: approved behavior missing" },
+        { id: "green", stage: "green", argv: ["node", "verify.cjs"], inputs: ["verify.cjs", "behavior.txt", writeFile], covers: ["AC1"], failureOutput: "assertion: approved behavior missing" },
+        { id: "full", stage: "full", argv: ["node", "verify.cjs", "full"], inputs: ["verify.cjs", "behavior.txt", writeFile], covers: ["AC1"] },
+        { id: "independent", stage: "independent", argv: ["node", "probe.cjs"], inputs: ["probe.cjs", writeFile], covers: ["AC1"] },
+      ],
+    },
+  });
+
+  // AC-3: pre-planned ticket keeps original plannedAt without duplicate insertion
+  writeFileSync(path.join(f.root, f.sources.tickets), [
+    makeValidDoc("A-01", "feature-a1.txt"),
+    makeValidDoc("B-01", "feature-b1.txt"),
+  ].join("\n\n"));
+  await f.call("Lead", "planIntake", {
+    requirementId: f.requirement.id,
+    sources: f.sources,
+    tickets: [{ key: "B-01" }],
+  }, "ac3-pre-intake");
+  const originalPlannedAt = (await f.snapshot()).plannedTickets.find(p => p.key === "B-01").plannedAt;
+  await delay(15);
+  const ac3Dispatch = await f.call("Lead", "dispatchPlan", {
+    requirementId: f.requirement.id,
+    sources: f.sources,
+    tickets: [makeDispatchInput("A-01", f.roles.DevA.id, "feature-a1.txt")],
+  }, "ac3-dispatch-a1");
+  assert.equal(ac3Dispatch.receipt, "accepted");
+  assert.deepEqual(ac3Dispatch.autoPlanned, []);
+  assert.deepEqual(ac3Dispatch.stillPlanned, ["B-01"]);
+  const b01Entries = (await f.snapshot()).plannedTickets.filter(p => p.key === "B-01");
+  assert.equal(b01Entries.length, 1);
+  assert.equal(b01Entries[0].plannedAt, originalPlannedAt);
+  // AC-2: dispatching B-01 removes it from plannedTickets and retains A-01
+  const ac2Dispatch = await f.call("Lead", "dispatchPlan", {
+    requirementId: f.requirement.id,
+    sources: f.sources,
+    tickets: [makeDispatchInput("B-01", f.roles.DevB.id, "feature-b1.txt")],
+  }, "ac2-dispatch-b1");
+  assert.equal(ac2Dispatch.receipt, "accepted");
+  assert.deepEqual(ac2Dispatch.stillPlanned, []);
+  assert.deepEqual((await f.snapshot()).plannedTickets, []);
+  assert.deepEqual((await f.call("Lead", "list")).tasks.map(item => item.ticketKey), ["A-01", "B-01"]);
+
+  // AC-4: a broken/missing contract on one un-dispatched ticket never blocks dispatchPlan or other auto-registered tickets
+  const brokenIssues = path.join(f.root, "broken-issues");
+  mkdirSync(brokenIssues, { recursive: true });
+  writeFileSync(path.join(brokenIssues, "C-01.md"), makeValidDoc("C-01", "feature-c1.txt"));
+  writeFileSync(path.join(brokenIssues, "C-02.md"), makeValidDoc("C-02", "feature-c2.txt"));
+  writeFileSync(path.join(brokenIssues, "C-03.md"), [
+    "# 票 C-03：坏契约票",
+    "",
+    "## 需求与 AC",
+    "",
+    "- **AC1**: 符合批准行为",
+    "",
+    "## 依赖与归属",
+    "- 前置：无",
+    "- 归属：`feature-c3.txt`、`behavior.txt`",
+    "",
+    "```lingflow-contract-broken",
+    "not-even-a-valid-contract-fence",
+    "```",
+  ].join("\n"));
+  const brokenSources = { spec: f.sources.spec, ticketsDir: "broken-issues", attempts: f.sources.attempts };
+  const ac4Dispatch = await f.call("Lead", "dispatchPlan", {
+    requirementId: f.requirement.id,
+    sources: brokenSources,
+    tickets: [makeDispatchInput("C-01", f.roles.DevA.id, "feature-c1.txt")],
+  }, "ac4-dispatch-c1");
+  assert.equal(ac4Dispatch.receipt, "accepted");
+  assert.deepEqual(ac4Dispatch.autoPlanned, ["C-02"]);
+  assert.deepEqual(ac4Dispatch.stillPlanned, ["C-02"]);
+  assert.deepEqual((await f.snapshot()).plannedTickets.map(p => p.key), ["C-02"]);
+  assert.deepEqual(ac4Dispatch.warnings.find(w => w.kind === "planned-tickets-auto-registered")?.tickets, ["C-02"]);
+  assert.deepEqual(ac4Dispatch.warnings.find(w => w.kind === "planned-tickets-missing")?.tickets, ["C-03"]);
+  await f.call("Lead", "planIntake", { requirementId: f.requirement.id, sources: brokenSources, remove: ["C-02"] }, "ac4-cleanup-c2");
+
+  // AC-5: dispatching all tickets in sources produces autoPlanned: [] and zero planned-tickets warnings
+  const fullIssues = path.join(f.root, "full-issues");
+  mkdirSync(fullIssues, { recursive: true });
+  writeFileSync(path.join(fullIssues, "D-01.md"), makeValidDoc("D-01", "feature-d1.txt"));
+  writeFileSync(path.join(fullIssues, "D-02.md"), makeValidDoc("D-02", "feature-d2.txt"));
+  const fullSources = { spec: f.sources.spec, ticketsDir: "full-issues", attempts: f.sources.attempts };
+  const ac5Dispatch = await f.call("Lead", "dispatchPlan", {
+    requirementId: f.requirement.id,
+    sources: fullSources,
+    tickets: [
+      makeDispatchInput("D-01", f.roles.DevA.id, "feature-d1.txt"),
+      makeDispatchInput("D-02", f.roles.DevB.id, "feature-d2.txt"),
+    ],
+  }, "ac5-dispatch-all");
+  assert.equal(ac5Dispatch.receipt, "accepted");
+  assert.deepEqual(ac5Dispatch.autoPlanned, []);
+  assert.deepEqual(ac5Dispatch.stillPlanned, []);
+  assert.equal(ac5Dispatch.warnings.some(w => w.kind === "planned-tickets-auto-registered" || w.kind === "planned-tickets-missing"), false);
 });

@@ -29,15 +29,43 @@
         <div id="ring" class="ring"><strong id="percentage">0<span>%</span></strong></div>
       </div>
     </header>
-    <div class="orbit" aria-hidden="true" hidden><i></i><i></i><i></i></div>
+    <div class="orbit" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></div>
     <div id="pet-wrap" class="pet-wrap">
       <button id="pet" aria-label="查看当前 Spec 进度；按住拖动，右键更换形象" aria-expanded="false"><canvas id="sprite" width="184" height="170"></canvas></button>
-      <div id="pet-caption" class="pet-caption"><span class="live-dot"></span><span id="caption">LingFlow</span></div>
+      <div id="pet-caption" class="pet-caption"><span class="live-dot"></span><span id="caption">LingFlow</span><span id="pomo-pill" class="pomo-pill" hidden><span class="pomo-sep">·</span><span class="pomo-dot"></span><span id="pomo-mini">25:00</span></span><span id="pomo-bar" class="pomo-bar" hidden></span></div>
       <p id="gesture-hint" hidden>单击收起 · 拖动移位 · 右键换形象</p>
     </div>
     <section id="closed" class="ticket-group surface closed" hidden aria-label="已收口的票"><h2><span class="sequence">01</span><span>已收口</span><b>0</b></h2><div class="tickets"></div></section>
     <section id="active" class="ticket-group surface active" hidden aria-label="开发中的票"><h2><span class="sequence">02</span><span>开发中</span><b>0</b></h2><div class="tickets"></div></section>
     <section id="waiting" class="ticket-group surface waiting" hidden aria-label="等待准入的票"><h2><span class="sequence">03</span><span>等待准入</span><b>0</b></h2><div class="tickets"></div></section>
+    <section id="pomodoro" class="pomodoro surface" hidden aria-label="番茄钟">
+      <div class="pomo-head">
+        <span class="sequence pomo-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="8" cy="9" r="5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 6.4V9l1.8 1.1M6.3 2.8h3.4M8 2.8V4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <h2>番茄钟</h2>
+        <button id="pomo-mute" class="pomo-icon-btn" type="button" title="完成提示音开关" aria-label="完成提示音开关"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6.4h2.6l3.3-2.6v8.4L5.1 9.6H2.5z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path class="sound-waves" d="M10.8 5.6a3.2 3.2 0 0 1 0 4.8M12.6 4a5.4 5.4 0 0 1 0 8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path class="sound-mute" d="M10.6 6.1l3 3.8m0-3.8-3 3.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+        <b id="pomo-badge">就绪</b>
+      </div>
+      <div class="pomo-body">
+        <div id="pomo-ring" class="pomo-ring"><span id="pomo-round" class="pomo-round">1/4</span></div>
+        <div class="pomo-meta">
+          <strong id="pomo-clock" class="pomo-clock">25:00</strong>
+          <div class="pomo-sub"><span id="pomo-phase-text">专注 25 分</span><span id="pomo-today">今日 0</span></div>
+          <div id="pomo-dots" class="pomo-dots" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+        </div>
+      </div>
+      <div class="pomo-controls">
+        <button id="pomo-toggle" class="pomo-primary" type="button">开始专注</button>
+        <button id="pomo-skip" class="pomo-icon-btn" type="button" title="切换到下一阶段" aria-label="切换到下一阶段"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4.2 9.2 8l-5.7 3.8zm7.6.2v7.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button id="pomo-reset" class="pomo-icon-btn" type="button" title="重置当前计时" aria-label="重置当前计时"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 6.8A5 5 0 1 1 4.4 11.4M3.2 3.6v3.2h3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button id="pomo-auto" class="pomo-chip-btn" type="button" title="完成后自动连续进入下一阶段" aria-pressed="false">自动</button>
+      </div>
+      <div class="pomo-presets" aria-label="时长预设">
+        <button type="button" data-focus="15">15分</button>
+        <button type="button" data-focus="25">25分</button>
+        <button type="button" data-focus="45">45分</button>
+        <button id="pomo-break-btn" type="button" data-phase="shortBreak">短休</button>
+      </div>
+    </section>
   </main>
   <script type="module" src="pet.js"></script>
 </body>

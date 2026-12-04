@@ -48,6 +48,9 @@ export function recordObservation(role, session, now) {
     activityAt: time(input.activityAt),
     turn,
     compacting: input.compacting === true,
+    ...(input.activeTool === true && { activeTool: true }),
+    ...(typeof input.pendingQuestion === "string" && input.pendingQuestion && { pendingQuestion: input.pendingQuestion.slice(0, 1500) }),
+    ...(typeof input.pendingQuestionId === "string" && input.pendingQuestion && { pendingQuestionId: input.pendingQuestionId.slice(0, 200) }),
   };
 }
 

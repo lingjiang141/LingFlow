@@ -6,6 +6,7 @@ import path from "node:path";
 import { startServer } from "../src/server.mjs";
 import { CONTROLLER_TURN_RULE } from "../src/role-context.mjs";
 import { createRelay } from "../adapters/dsh/relay.mjs";
+import { Store } from "../src/store.mjs";
 test("HTTP API authenticates, rejects foreign origin and persists state", async (t) => {
   mkdirSync(".validation", { recursive: true });
   const dataDir = mkdtempSync(path.resolve(".validation", "http-"));
@@ -64,6 +65,41 @@ test("HTTP API authenticates, rejects foreign origin and persists state", async 
     ).status,
     400,
   );
+});
+
+test("desktop summaries return only selected project cards and preserve complete evidence on demand", async t => {
+  mkdirSync(".validation", { recursive: true });
+  const dataDir = mkdtempSync(path.resolve(".validation", "workbench-summary-"));
+  const store = new Store(path.join(dataDir, "workflow.sqlite"));
+  const evidence = { id: "receipt", summary: "recorded", manifest: { large: "history".repeat(30000) } };
+  store.change(s => {
+    s.projects = [{ id: "p1", name: "First", root: dataDir }, { id: "p2", name: "Second", root: dataDir }];
+    s.requirements = [{ id: "r1", projectId: "p1", text: "frozen requirement" }];
+    s.tasks = [{ id: "first", projectId: "p1", requirementId: "r1", title: "First ticket", state: "trial", reports: [evidence], reviews: [] },
+      { id: "second", projectId: "p2", title: "Second ticket", state: "queued", reports: [], reviews: [] }];
+    s.checkJobs = [{ id: "job", projectId: "p1", taskId: "first", check: { id: "full" }, state: "passed", receipt: evidence }];
+  });
+  store.close();
+  const app = await startServer({ dataDir, port: 0 });
+  t.after(() => app.close());
+  const post = async (route, body) => {
+    const res = await fetch(`http://127.0.0.1:${app.port}/api/ui/${route}`, { method: "POST", body: JSON.stringify(body),
+      headers: { Authorization: `Bearer ${app.uiToken}`, "Content-Type": "application/json" } });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const [first, second] = await Promise.all([post("summary", { projectId: "p1" }), post("summary", { projectId: "p2" })]);
+  assert.deepEqual(first.projects.map(p => p.id), ["p1", "p2"]);
+  assert.deepEqual(first.tasks.map(task => task.id), ["first"]);
+  assert.deepEqual(second.tasks.map(task => task.id), ["second"]);
+  assert.equal(first.tasks[0].reports, undefined);
+  assert.equal(first.checkJobs[0].receipt, undefined);
+  assert.ok(Buffer.byteLength(JSON.stringify(first)) < 10000);
+  assert.deepEqual(await post("summary", { projectId: "p1", revision: first.revision }), { unchanged: true, revision: first.revision });
+  const detail = await post("task-detail", { taskId: "first" });
+  assert.deepEqual(detail.task.reports, [evidence]);
+  assert.deepEqual(detail.checkJobs[0].receipt, evidence);
+  assert.equal(detail.requirement.text, "frozen requirement");
 });
 
 test("controller gets a quiet startup card and the turn rule when reading context or receiving real work", async (t) => {

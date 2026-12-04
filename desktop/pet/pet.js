@@ -1,4 +1,5 @@
 import { PetAnimator } from "./animator.js";
+import { pomodoroMood } from "./animation-policy.js";
 const api = window.lingflowPet, $ = id => document.getElementById(id);
 const configuration = await api.initialize();
 const animator = new PetAnimator($("sprite"), api, configuration.catalog);
@@ -7,28 +8,127 @@ function applyTheme(nextTheme) {
   document.documentElement.dataset.theme = THEME_IDS.has(nextTheme) ? nextTheme : "dark";
 }
 applyTheme(configuration.theme);
-let expanded = configuration.expanded, character = configuration.character, view, refreshing, groupSignature, drag;
+let expanded = configuration.expanded, character = configuration.character, pomodoro = configuration.pomodoro;
+let view, refreshing, groupSignature, drag, audioCtx, pomoTick;
 const element = (tag, text, className) => {
   const result = document.createElement(tag); result.textContent = text; if (className) result.className = className; return result;
 };
 function regions() {
-  requestAnimationFrame(() => api.regions([$("pet"), ...expanded ? [$("overview"), $("closed"), $("active"), $("waiting")] : []]
+  const panels = expanded ? [$("overview"), $("closed"), $("active"), $("waiting"), ...(pomodoro?.visible ? [$("pomodoro")] : [])] : [];
+  requestAnimationFrame(() => api.regions([$("pet"), ...panels]
     .map(node => { const { x, y, width, height } = node.getBoundingClientRect(); return { x, y, width, height }; })));
 }
+function formatClock(ms) {
+  const seconds = Math.max(0, Math.ceil(ms / 1000));
+  return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+}
+function playChime(finishedPhase) {
+  if (pomodoro?.muted) return;
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return;
+    audioCtx ??= new Audio();
+    if (audioCtx.state === "suspended") void audioCtx.resume();
+    const notes = finishedPhase === "focus" ? [523.25, 659.25, 783.99] : [659.25, 523.25];
+    const start = audioCtx.currentTime + 0.02;
+    notes.forEach((freq, idx) => {
+      const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+      osc.type = "triangle"; osc.frequency.setValueAtTime(freq, start + idx * 0.14);
+      gain.gain.setValueAtTime(0.001, start + idx * 0.14);
+      gain.gain.exponentialRampToValueAtTime(0.08, start + idx * 0.14 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + idx * 0.14 + 0.42);
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(start + idx * 0.14); osc.stop(start + idx * 0.14 + 0.44);
+    });
+  } catch {}
+}
+function renderPomodoro() {
+  if (!pomodoro) return;
+  const remaining = pomodoro.status === "running" && Number.isFinite(pomodoro.targetEndAt)
+    ? Math.max(0, pomodoro.targetEndAt - Date.now()) : pomodoro.remainingMs;
+  const total = Math.max(1, pomodoro.totalMs || 1);
+  const progress = pomodoro.status === "completed" ? 100 : Math.max(0, Math.min(100, Math.round((1 - remaining / total) * 100)));
+  const clock = formatClock(pomodoro.status === "completed" ? total : remaining);
+  const statusLabel = pomodoro.status === "running" ? `${pomodoro.phaseLabel}中`
+    : pomodoro.status === "paused" ? "已暂停"
+      : pomodoro.status === "completed" ? (pomodoro.lastCompletedPhase === "focus" ? "专注完成" : "休息结束") : "就绪";
+  const panel = $("pomodoro");
+  panel.dataset.phase = pomodoro.phase;
+  panel.dataset.status = pomodoro.status;
+  $("pomo-badge").textContent = statusLabel;
+  $("pomo-ring").style.setProperty("--p", String(progress));
+  const roundText = pomodoro.phase === "focus" ? `${(pomodoro.round % pomodoro.roundsPerCycle) + 1}/${pomodoro.roundsPerCycle}` : `${pomodoro.cycleDone}/${pomodoro.roundsPerCycle}`;
+  $("pomo-round").textContent = roundText;
+  $("pomo-clock").textContent = clock;
+  $("pomo-phase-text").textContent = `${pomodoro.phaseLabel} ${Math.round(total / 60000)} 分`;
+  $("pomo-today").textContent = `今日 ${pomodoro.completedToday}`;
+  const dots = $("pomo-dots").children;
+  for (let idx = 0; idx < dots.length; idx++) dots[idx].classList.toggle("done", idx < pomodoro.cycleDone);
+  $("pomo-toggle").textContent = pomodoro.status === "running" ? "暂停" : pomodoro.status === "paused" ? "继续" : `开始${pomodoro.phaseLabel}`;
+  $("pomo-mute").setAttribute("aria-pressed", String(Boolean(pomodoro.muted)));
+  $("pomo-auto").setAttribute("aria-pressed", String(Boolean(pomodoro.autoAdvance)));
+  for (const btn of document.querySelectorAll(".pomo-presets [data-focus]")) {
+    const mins = Number(btn.dataset.focus);
+    btn.classList.toggle("is-active", pomodoro.phase === "focus" && pomodoro.focusMinutes === mins);
+  }
+  const breakBtn = $("pomo-break-btn");
+  const inBreak = pomodoro.phase !== "focus";
+  breakBtn.classList.toggle("is-active", inBreak);
+  breakBtn.textContent = inBreak ? "专注" : "短休";
+  breakBtn.dataset.phase = inBreak ? "focus" : "shortBreak";
+
+  const showPill = Boolean(pomodoro.visible) && pomodoro.status !== "idle";
+  const cap = $("pet-caption");
+  cap.classList.toggle("has-pomo", showPill);
+  cap.dataset.phase = pomodoro.phase;
+  cap.dataset.status = pomodoro.status;
+  cap.style.setProperty("--pomo-p", String(progress));
+  $("pomo-pill").hidden = !showPill;
+  $("pomo-bar").hidden = !showPill;
+  $("pomo-mini").textContent = clock;
+  $("pet").title = showPill ? `番茄钟 · ${statusLabel} ${clock}（今日 ${pomodoro.completedToday} 轮）` : "";
+}
+function syncPomodoroTick() {
+  if (pomodoro?.status === "running" && !pomoTick) {
+    pomoTick = setInterval(renderPomodoro, 250);
+  } else if (pomodoro?.status !== "running" && pomoTick) {
+    clearInterval(pomoTick); pomoTick = null;
+  }
+}
+async function sendPomodoro(action) {
+  pomodoro = await api.pomodoro(action);
+  renderPomodoro(); syncPomodoroTick(); layout();
+  void animator.setMode(character, expanded, pomodoro?.visible ? pomodoroMood(pomodoro) : null);
+}
 function layout() {
+  const showPomodoro = Boolean(pomodoro?.visible);
   $("stage").classList.toggle("expanded", expanded);
+  $("stage").classList.toggle("with-pomodoro", showPomodoro);
   const scale = expanded ? Math.min(innerWidth / 760, innerHeight / 640) : Math.min(innerWidth / 184, innerHeight / 184);
   $("stage").style.transform = `scale(${scale})`;
   for (const node of [$("overview"), $("closed"), $("active"), $("waiting"), $("gesture-hint"), document.querySelector(".orbit")]) node.hidden = !expanded;
+  $("pomodoro").hidden = !expanded || !showPomodoro;
   $("pet").setAttribute("aria-expanded", String(expanded));
   regions();
 }
 async function toggle(value = !expanded) { await api.expanded(value); }
 api.onChange(state => {
   if (state.theme) applyTheme(state.theme);
+  if (state.pomodoro) { pomodoro = state.pomodoro; renderPomodoro(); syncPomodoroTick(); }
+  if (state.pomodoroTransition) playChime(state.pomodoroTransition.finishedPhase);
   character = state.character; expanded = state.expanded;
-  void animator.setMode(character, expanded); layout(); void refresh();
+  void animator.setMode(character, expanded, pomodoro?.visible ? pomodoroMood(pomodoro) : null); layout(); void refresh();
 });
+$("pomo-toggle").onclick = () => void sendPomodoro({ type: "toggle" });
+$("pomo-skip").onclick = () => void sendPomodoro({ type: "skip" });
+$("pomo-reset").onclick = () => void sendPomodoro({ type: "reset" });
+$("pomo-mute").onclick = () => void sendPomodoro({ type: "configure", muted: !pomodoro?.muted });
+$("pomo-auto").onclick = () => void sendPomodoro({ type: "configure", autoAdvance: !pomodoro?.autoAdvance });
+for (const btn of document.querySelectorAll(".pomo-presets [data-focus]")) {
+  btn.onclick = () => void sendPomodoro({ type: "configure", focusMinutes: Number(btn.dataset.focus) })
+    .then(() => pomodoro?.phase !== "focus" && ["idle", "completed"].includes(pomodoro?.status) ? sendPomodoro({ type: "phase", phase: "focus" }) : null);
+}
+$("pomo-break-btn").onclick = () => void sendPomodoro({ type: "phase", phase: $("pomo-break-btn").dataset.phase || "shortBreak" });
 $("close").onclick = () => toggle(false);
 window.addEventListener("keydown", event => { if (event.key === "Escape") void toggle(false); });
 $("pet").oncontextmenu = event => { event.preventDefault(); api.menu(); };
@@ -73,21 +173,13 @@ function render(next) {
   options($("project"), next.projects.map(project => [project.id, project.name]), next.project?.id);
   options($("spec"), next.scopes, next.selectionKey);
   $("spec").title = next.spec?.file ?? "";
-  const plannedCount = next.plannedCount ?? 0;
-  $("progress-label").textContent = next.spec
-    ? (plannedCount
-      ? `已派 ${next.completed} / ${next.total} 收口 · 验收 ${next.accepted} · 规划 ${plannedCount}`
-      : `${next.completed} / ${next.total} 已收口 · ${next.accepted} 已验收`)
-    : "在主控会话登记 Spec 后查看进展";
+  $("progress-label").parentElement.hidden = Boolean(next.spec);
+  $("progress-label").textContent = next.spec ? "" : "在主控会话登记 Spec 后查看进展";
   $("percentage").replaceChildren(document.createTextNode(String(next.percent)), element("span", "%"));
   $("progress-fill").style.width = next.percent + "%";
   $("progress-accepted").style.width = (next.total ? Math.round(next.accepted / next.total * 100) : 0) + "%";
   $("ring").style.setProperty("--p", next.percent);
-  $("caption").textContent = next.spec
-    ? (plannedCount
-      ? `${next.percent}% · 已派 ${next.total} / 规划 ${plannedCount}`
-      : `${next.percent}% · ${next.completed}/${next.total} 票`)
-    : "LingFlow";
+  $("caption").textContent = next.spec ? `${next.percent}% · ${next.completed}/${next.total} 票` : "LingFlow";
   const signature = JSON.stringify(next.groups);
   if (signature !== groupSignature) {
     groupSignature = signature;
@@ -125,5 +217,6 @@ async function refresh() {
   }).finally(() => { refreshing = null; });
   return refreshing;
 }
-void animator.setMode(character, expanded); layout(); void refresh();
+renderPomodoro(); syncPomodoroTick();
+void animator.setMode(character, expanded, pomodoro?.visible ? pomodoroMood(pomodoro) : null); layout(); void refresh();
 setInterval(() => { if (!document.hidden) void refresh(); }, 2500);
