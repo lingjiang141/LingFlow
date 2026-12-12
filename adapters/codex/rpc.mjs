@@ -3,10 +3,8 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
-export const threadIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-
-// Use the App's own MCP client for its native pipe protocol.
-export function startAppTools({ pipe, runtime, resources }) {
+// Validate registration immediately, but only spawn the App's client on demand.
+export function prepareAppTools({ pipe, runtime, resources }) {
   if (typeof pipe !== "string" || !/^\\\\\.\\pipe\\codex-app-tools-[0-9a-f-]{36}$/i.test(pipe))
     throw Error("当前运行环境缺少 Codex App 连接");
   const root = resources || (typeof runtime === "string" && path.dirname(runtime));
@@ -17,6 +15,10 @@ export function startAppTools({ pipe, runtime, resources }) {
     throw Error("当前桥接需要本机 Windows 商店版 Codex App");
   const entry = path.join(root, "plugins", "openai-bundled", "plugins", "codex-app-tools", "server.mjs");
   if (!existsSync(entry)) throw Error("当前 Codex App 安装缺少内置会话工具");
+  return () => startAppTools(pipe, entry);
+}
+
+function startAppTools(pipe, entry) {
   const env = { ...process.env, CODEX_APP_TOOLS_PIPE_PATH: pipe, CODEX_APP_TOOLS_CALLER_HOST_ID: "local" };
   if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
   const child = spawn(process.execPath, [entry], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"], env });

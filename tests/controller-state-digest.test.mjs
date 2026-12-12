@@ -48,7 +48,7 @@ test("digest excludes ownership hashes, file confirmations, and URLs", () => {
 
 test("only the controller receives state and the controller policy revs independently", () => {
   assert.ok(roleContext(project, lead, true, state()).stateDigest);
-  for (const [role, expected] of [[lead, 13], [dev, 8], [{ kind: "reviewer" }, 5], [{ kind: "supervisor" }, 1]]) {
+  for (const [role, expected] of [[lead, 19], [dev, 12], [{ kind: "reviewer" }, 5], [{ kind: "supervisor" }, 1]]) {
     assert.equal(policyVersion(role), expected);
     if (role !== lead) assert.equal(roleContext(project, { id: "member", ...role }, false, state()).stateDigest, "");
   }
@@ -60,10 +60,17 @@ test("lean planning and incremental sequencing apply alongside a custom controll
   assert.match(context.rules, /planned-attempts 只记跨票协调/);
   assert.match(context.rules, /开发决定票内路线并设计具体断言、夹具和反例/);
   assert.match(context.rules, /queued 原票用 insertSchedule/);
+  assert.match(context.rules, /首批新票或中途加票.*saveTicket.*state=saved 后再 planIntake/);
   assert.match(context.rules, /派发任何实施票之前，必须先用 planIntake 把本批全部票面登记为计划票（plannedTickets）/);
   assert.match(context.rules, /扫一遍 plannedTickets 中尚未派发的票/);
-  assert.match(context.rules, /前票 summarize 后，按已有 Git 授权提交可安全隔离的本票改动，核对提交及工作区后再派下一票/);
+  assert.match(context.rules, /依赖链可同批入队.*verified/);
+  assert.match(context.rules, /只有一张可派或急需解阻时立即派/);
+  assert.match(context.rules, /checks\[\].resources.*票级 resources/);
+  assert.match(roleContext(project, dev, false, state()).duties, /registerChecks.*checkResources.*checks\[\].resources/);
+  assert.match(context.rules, /前票 summarize 后.*SHA-256.*自动派发读票/);
   assert.match(context.rules, /本次决定缺事实时只核对相关原票/);
+  assert.match(context.rules, /无需为这次交接询问提交许可/);
+  assert.match(context.rules, /rebind-required.*nextAction.*retry/);
 });
 
 test("cold and compact wakes keep whole digest rows ahead of the current notice", () => {
@@ -96,14 +103,17 @@ test("workflow context and refreshed inbox use live Git and the latest explicit 
   assert.ok(digest.includes(f.taskId));
   assert.ok(digest.endsWith("下一步：" + result.nextAction.command + " " + JSON.stringify(result.nextAction.args)));
   f.store.change(s => {
-    s.roles.find(role => role.kind === "controller").seenSupervisionPolicy = 8;
-    s.roles.find(role => role.kind === "developer").seenSupervisionPolicy = 6;
+    s.roles.find(role => role.kind === "controller").seenSupervisionPolicy = 14;
+    s.roles.find(role => role.kind === "developer").seenSupervisionPolicy = 9;
   });
   assert.equal(f.call("Lead", "inbox").context.stateDigest, digest);
   const developerContext = f.call("Dev", "inbox").context;
   assert.equal(developerContext.stateDigest, "");
   assert.match(developerContext.duties, /自行选择实现路线，常规票直接推进/);
   assert.match(developerContext.duties, /用 progress 在原票简记/);
+  assert.match(developerContext.duties, /按 rerunRed 补取真实失败/);
+  assert.match(developerContext.duties, /evidencePlan/);
+  assert.match(developerContext.duties, /evidenceProgress.*fullOnly:true/);
   f.store.change(s => { s.tasks[0].scheduleVersion = (s.tasks[0].scheduleVersion ?? 0) + 1; });
   assert.doesNotMatch(f.call("Lead", "context").stateDigest, new RegExp("下一步：" + result.nextAction.command + " "));
 });

@@ -19,16 +19,18 @@ if (Test-Path -LiteralPath $destinationPath) { throw 'Destination already exists
 if (Get-ChildItem -LiteralPath $sourcePath -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { throw 'Nested links require manual inspection. Nothing changed.' }
 $config = Get-Content -LiteralPath (Join-Path $sourcePath 'config.json') -Raw | ConvertFrom-Json
 if (Get-NetTCPConnection -State Listen -LocalPort $config.port -ErrorAction SilentlyContinue) { throw 'Exit LingFlow and its local service before migration. No process was stopped.' }
+$storeModule = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\src\store.mjs')).Path
 $probe = @'
-import {DatabaseSync} from 'node:sqlite';import path from 'node:path';import{createHash}from'node:crypto';
-const db=new DatabaseSync(path.join(process.argv[1],'workflow.sqlite'),{readOnly:true});
-try{const row=db.prepare('SELECT data FROM state WHERE id=1').get().data,s=JSON.parse(row);
+import path from 'node:path';import{createHash}from'node:crypto';import{pathToFileURL}from'node:url';
+const {Store}=await import(pathToFileURL(process.argv[2]));
+const store=new Store(path.join(process.argv[1],'workflow.sqlite'),{readOnly:true});
+try{const db=store.db,s=store.read(),row=JSON.stringify(s);
 if(s.roles.some(r=>r.enabled)||s.checkJobs.some(j=>['queued','launching','uncertain'].includes(j.state)))throw Error('Disable roles and finish/reconcile checks first.');
 const integrity=db.prepare('PRAGMA quick_check').get().quick_check;if(integrity!=='ok')throw Error(integrity);
 console.log(JSON.stringify({integrity,stateHash:createHash('sha256').update(row).digest('hex'),tasks:s.tasks.length,roles:s.roles.length,checks:s.checkJobs.length,events:db.prepare('SELECT count(*) AS n FROM events').get().n,operations:db.prepare('SELECT count(*) AS n FROM operations').get().n}));
-}finally{db.close()}
+}finally{store.close()}
 '@
-$beforeState = & node --input-type=module -e $probe -- $sourcePath
+$beforeState = & node --input-type=module -e $probe -- $sourcePath $storeModule
 if ($LASTEXITCODE -ne 0) { throw 'Database preflight failed. Nothing changed.' }
 function Inventory([string]$Root) {
   @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force | ForEach-Object {
@@ -56,7 +58,7 @@ Move-Item -LiteralPath $sourcePath -Destination $handoffPath
 try { New-Item -ItemType Junction -Path $sourcePath -Target $destinationPath | Out-Null }
 catch { if (!(Test-Path -LiteralPath $sourcePath)) { Move-Item -LiteralPath $handoffPath -Destination $sourcePath };throw }
 Assert-Same $files (Inventory $sourcePath) 'junction'
-$afterState = & node --input-type=module -e $probe -- $sourcePath
+$afterState = & node --input-type=module -e $probe -- $sourcePath $storeModule
 if ($LASTEXITCODE -ne 0 -or $beforeState -ne $afterState) { throw 'Database verification failed after switch; all backups retained.' }
 Assert-Same $files (Inventory $handoffPath) 'handoff changed after switch'
 $verifiedHandoff=Get-Item -LiteralPath $handoffPath -Force

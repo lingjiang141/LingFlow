@@ -1,4 +1,5 @@
-import { startAppTools, threadIdPattern } from "./rpc.mjs";
+import { prepareAppTools } from "./rpc.mjs";
+import { standbyMs, threadIdPattern } from "./protocol.mjs";
 import { wakeGeneration } from "../../src/wake-state.mjs";
 
 const marker = (id, generation) => `LingFlow 投递编号：${id}/${generation}`;
@@ -6,22 +7,62 @@ const status = thread => typeof thread?.status === "string" ? thread.status : th
 const loggedInput = (turns, token) => turns?.some(turn => turn.items?.some(item =>
   item.type === "userMessage" && item.content?.some(part => part.type === "text" && part.text.endsWith("\n" + token))));
 
-export function createCodexAdapter(workflow, { appToolsFactory = startAppTools, pollMs = 2500 } = {}) {
+export function createCodexAdapter(workflow, { appToolsFactory, pollMs = 2500 } = {}) {
   const locked = new Set();
   const confirmed = new Map();
   const diagnostics = new Map();
-  let link, ticking, closed = false;
+  const waiting = new Set();
+  let link, ticking, timer, enabled = false, refreshPending = false, closed = false;
 
-  function attach(body) {
+  function attach({ pipe, runtime, resources }, signal) {
     if (closed) throw Error("LingFlow 正在关闭");
-    if (link?.pipe === body.pipe && !link.client.closed) {
-      link.seenAt = Date.now();
-      return {};
+    if (!link || link.pipe !== pipe) {
+      const desktop = { pipe, runtime, resources };
+      const start = appToolsFactory ? () => appToolsFactory(desktop) : prepareAppTools(desktop);
+      link?.client?.close();
+      link = { pipe, start, users: 0 };
     }
-    const client = appToolsFactory(body);
-    link?.client.close();
-    link = { pipe: body.pipe, client, seenAt: Date.now() };
-    return {};
+    link.seenAt = Date.now();
+    // Only background requests opt into waiting. Tool calls and older bridges
+    // always need an immediate reply.
+    if (enabled || !signal || signal.aborted) return {};
+    const desktop = link;
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timeout);
+        waiting.delete(finish);
+        signal.removeEventListener("abort", finish);
+        if (!signal.aborted) desktop.seenAt = Date.now();
+        resolve({});
+      };
+      const timeout = setTimeout(finish, standbyMs);
+      timeout.unref();
+      waiting.add(finish);
+      signal.addEventListener("abort", finish);
+    });
+  }
+
+  function clientFor(desktop) {
+    if (closed) throw Error("LingFlow 正在关闭");
+    if (!desktop.client || desktop.client.closed) desktop.client = desktop.start();
+    return desktop.client;
+  }
+
+  function releaseIdle(desktop) {
+    if (!enabled && desktop?.client && !desktop.users) {
+      desktop.client.close();
+      desktop.client = undefined;
+    }
+  }
+
+  async function withClient(run) {
+    const desktop = link;
+    desktop.users++;
+    try { return await run(clientFor(desktop)); }
+    finally {
+      desktop.users--;
+      releaseIdle(desktop);
+    }
   }
 
   async function read(client, sessionId, includeTurns) {
@@ -37,7 +78,7 @@ export function createCodexAdapter(workflow, { appToolsFactory = startAppTools, 
     const { sessionId } = body;
     if (body.pipe !== link.pipe) throw Error("Codex App 已重新连接，请在当前对话重试");
     if (action === "catalog" || action === "request") {
-      const { thread } = await read(link.client, sessionId);
+      const { thread } = await withClient(client => read(client, sessionId));
       return action === "catalog" ? workflow.catalog("codex", thread.cwd) :
         workflow.request({ roleId: body.roleId, sessionId, cwd: thread.cwd }, "codex");
     }
@@ -87,59 +128,103 @@ export function createCodexAdapter(workflow, { appToolsFactory = startAppTools, 
     }
   }
 
-  async function tick() {
-    const roles = await workflow.codexBindings();
-    if (closed || !roles.length) return;
-    const client = Date.now() - (link?.seenAt ?? 0) < 20000 ? link?.client : null;
-    const sessions = client && !client.closed ? await Promise.all(roles.map(async role => {
+  async function sample(client, roles) {
+    const sessions = await Promise.all(roles.map(async role => {
       try {
         const { thread } = await read(client, role.sessionId);
         const observed = status(thread);
         if (["idle", "active"].includes(observed)) return { id: role.sessionId,
           state: observed === "idle" ? "idle" : "running", pending: 0, jobs: 0, toolsVersion: "codex-app" };
       } catch { /* The original App conversation is offline. */ }
-    })) : [];
+    }));
+    return sessions.filter(Boolean);
+  }
+
+  async function tick() {
+    const roles = await workflow.codexBindings();
+    if (closed) return;
+    // A delivery may have completed just before the last role was paused.
     for (const [id, receipt] of confirmed) {
       await workflow.acknowledge(id, receipt.sessionId, "codex", receipt);
       confirmed.delete(id);
     }
-    const { deliveries } = await workflow.heartbeat(sessions.filter(Boolean), Date.now(), "codex");
+    if (closed) return;
+    const active = roles.some(role => role.enabled);
+    if (active !== enabled) {
+      enabled = active;
+      schedule();
+      if (enabled) for (const resume of waiting) resume();
+      else releaseIdle(link);
+    }
+    if (!enabled) return;
+    const client = link && Date.now() - link.seenAt < 20000 ? clientFor(link) : null;
+    const sessions = client ? await sample(client, roles) : [];
+    const { deliveries } = await workflow.heartbeat(sessions, Date.now(), "codex");
     if (!client || client !== link?.client || closed) return;
     const bySession = new Map(roles.filter(role => role.enabled).map(role => [role.sessionId, role]));
     await Promise.all(deliveries.filter(wake => bySession.has(wake.sessionId))
       .map(wake => deliver(client, wake, bySession.get(wake.sessionId))));
   }
 
-  const timer = setInterval(() => {
-    if (!ticking) ticking = tick().catch(error => console.error("LingFlow Codex：", error.message))
-      .finally(() => { ticking = undefined; });
-  }, pollMs);
-  timer.unref();
+  function poll(refresh = false) {
+    if (closed) return;
+    if (ticking) {
+      if (refresh) refreshPending = true;
+      return;
+    }
+    ticking = tick().catch(error => console.error("LingFlow Codex：", error.message))
+      .finally(() => {
+        ticking = undefined;
+        if (refreshPending) {
+          refreshPending = false;
+          poll();
+        }
+      });
+  }
+
+  function schedule() {
+    clearInterval(timer);
+    // UI changes trigger an immediate refresh. The fallback catches writes
+    // that completed after their UI request timed out.
+    timer = setInterval(poll, enabled ? pollMs : 30000);
+    timer.unref();
+  }
+  schedule();
+  poll();
   return {
     attach,
     command,
     diagnostic: roleId => diagnostics.get(roleId),
     async withRoleAction(command, roleId, run) {
       if (!["enable", "unbindRole", "archiveRole"].includes(command) || typeof roleId !== "string") return run();
-      const role = (await workflow.codexBindings()).find(role => role.id === roleId);
+      const roles = await workflow.codexBindings();
+      const role = roles.find(role => role.id === roleId);
       if (!role) return run();
       if (locked.has(roleId)) throw Error("正在核对 Codex App 投递，请稍后重试");
       locked.add(roleId);
       try {
-        if (command !== "enable" && link && !link.client.closed) {
-          const observed = await read(link.client, role.sessionId).catch(() => null);
-          if (status(observed?.thread) === "active") throw Error("请等待原 Codex App 对话的回合结束");
+        if (command !== "enable" && link) {
+          const standby = !roles.some(item => item.enabled);
+          const sessions = await withClient(client => sample(client, standby ? roles : [role]));
+          if (sessions.some(item => item.id === role.sessionId && item.state === "running"))
+            throw Error("请等待原 Codex App 对话的回合结束");
+          // A paused conversation may have finished since its last heartbeat.
+          if (standby && sessions.length) await workflow.heartbeat(sessions, Date.now(), "codex");
         }
         const result = await run();
         if (command === "unbindRole" && result.sessionId === null || command === "archiveRole" && result.archived)
           diagnostics.delete(roleId);
         return result;
-      } finally { locked.delete(roleId); }
+      } finally {
+        locked.delete(roleId);
+        poll(true);
+      }
     },
     async close() {
       closed = true;
       clearInterval(timer);
-      link?.client.close();
+      for (const resume of waiting) resume();
+      link?.client?.close();
       await ticking;
     },
   };

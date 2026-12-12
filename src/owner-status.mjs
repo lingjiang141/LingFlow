@@ -1,3 +1,5 @@
+import { turnInProgress } from "./wake-policy.mjs";
+
 export const SILENCE_THRESHOLD_MS = 10 * 60 * 1000;
 const activeJob = job => ["queued", "launching", "uncertain"].includes(job.state);
 function waitingForController(task, ownerId) {
@@ -17,7 +19,7 @@ export function ownerStatus(state, task, now = Date.now(), ownerId = task.develo
   const fresh = Boolean(heartbeat && now - heartbeat < 15000 && member.bridgePresent !== false);
   const blockers = [];
   if (!fresh) blockers.push({ code: "heartbeat-unavailable", detail: "心跳过期或会话未连接，先等待原会话新心跳" });
-  if (member?.state === "running" || (observed?.at > heartbeat && observed.state === "running"))
+  if (member?.state === "running" || turnInProgress(observed) || (observed?.at > heartbeat && observed.state === "running"))
     blockers.push({ code: "running-turn", detail: "成员存在进行中的回合" });
   if (member?.pending > 0) blockers.push({ code: "queued-input", detail: `成员有 ${member.pending} 条排队输入` });
   if (member?.jobs > 0) blockers.push({ code: "background-jobs", detail: `成员有 ${member.jobs} 个后台作业` });

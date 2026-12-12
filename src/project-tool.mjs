@@ -1,5 +1,20 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { statSync } from "node:fs";
+import { promisify } from "node:util";
+
+export async function pickProjectDirectory({ signal } = {}) {
+  if (process.platform !== "win32") throw Error("请在项目目录栏输入绝对路径");
+  const script = [
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "$picker = New-Object System.Windows.Forms.FolderBrowserDialog",
+    "$picker.Description = 'LingFlow'",
+    "$picker.ShowNewFolderButton = $false",
+    "try { if ($picker.ShowDialog() -eq 'OK') { [Console]::Write($picker.SelectedPath) } } finally { $picker.Dispose() }",
+  ].join("\n");
+  const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-STA", "-Command", script], { windowsHide: true, signal });
+  return stdout || null;
+}
 
 /**
  * Open the project's root directory in the OS file manager or a CMD/terminal window.

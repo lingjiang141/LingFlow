@@ -11,7 +11,10 @@ const env = {
 };
 delete env.ELECTRON_RUN_AS_NODE;
 const exe = path.resolve(process.argv[2] || "node_modules/electron/dist/electron.exe");
-const child = spawn(exe, process.argv[2] ? ["--disable-gpu"] : ["--disable-gpu", "."], {
+// Keep the workbench's visible-page refresh active even if another window
+// covers the test. Normal launches still suspend polling while hidden.
+const flags = ["--disable-features=CalculateNativeWinOcclusion", "--disable-backgrounding-occluded-windows", "--disable-gpu"];
+const child = spawn(exe, process.argv[2] ? flags : [...flags, "."], {
   env,
   windowsHide: true,
   stdio: ["ignore", "pipe", "pipe"],
@@ -64,9 +67,10 @@ assert.equal(result.deliveryControls.canEnableAfterUnbind, false);
 assert.equal(result.reboundMember, true);
 assert.match(result.body, /质量工程师\(审查\)/);
 assert.deepEqual(result.errors, []);
-assert.equal(result.trayHidden, true, "Closing the window must leave the tray active");
+assert.equal(result.petInitiallyAbsent, true);
+assert.equal(result.workbenchReleased, true, "Closing the workbench must release its renderer while the pet stays open");
 assert.equal(result.serviceWhileHidden, true, "The same local service must stay responsive while hidden");
-assert.equal(result.trayRestored, true, "The tray click must restore the original renderer");
+assert.equal(result.trayRestored, true, "The tray click must open a fresh workbench renderer");
 assert.equal(result.trayMinimized, true);
 assert.equal(result.trayMenuRestored, true, "The tray menu must restore a minimized window");
 await assert.rejects(fetch("http://127.0.0.1:" + result.trayServicePort + "/api/ui/hello",

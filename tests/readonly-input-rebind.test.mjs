@@ -42,7 +42,8 @@ async function setup(t, {
     if (explicitRead) s.tasks.find(item => item.id === f.taskId).reads.push(peerTest);
   });
   f.put(localTest, assertion);
-  assert.equal((await f.run("red")).state, "passed");
+  const oldRed = await f.run("red");
+  assert.equal(oldRed.state, "passed");
   if (!delivered) command("Dev", "yieldForSchedule", { reason: "停写以核对收口提交" });
   if (changeOwn) f.put(source, "module.exports = 'new';");
   let oldGreen, oldFull;
@@ -72,10 +73,10 @@ async function setup(t, {
   const rebind = () => command("Lead", "rebindCommittedWork", {
     expectedBase: before.baseline.head, expectedHead: head, confirmPaths: paths, reason,
   });
-  return { ...f, task, command, heartbeat, diagnose, before, head, rebind, peerId, paths, oldGreen, oldFull };
+  return { ...f, task, command, heartbeat, diagnose, before, head, rebind, peerId, paths, oldRed, oldGreen, oldFull };
 }
 
-test("a peer-owned full input preserves the unrelated green receipt on rebind", async t => {
+test("a peer-owned full input preserves red and the unrelated green receipt on rebind", async t => {
   const f = await setup(t, { delivered: true });
   assert.throws(() => f.command("Lead", "confirmCommit", {
     expectedBase: f.before.baseline.head, expectedHead: f.head, paths: f.paths, reason,
@@ -93,9 +94,11 @@ test("a peer-owned full input preserves the unrelated green receipt on rebind", 
     owners: [{ taskId: f.peerId, ticketKey: "PEER" }] }]);
   assert.equal(f.task().baseline.head, f.head);
   assert.deepEqual(f.task().verification, f.before.verification);
-  assert.deepEqual(result.rebind.rerunRed ?? [], []);
+  assert.deepEqual(result.rebind.rerunRed, []);
+  assert.ok(result.preservedChecks.includes(f.oldRed.id));
   f.heartbeat();
   assert.equal(f.task().state, "rework", f.task().waitReason);
+  assert.equal((await f.run("red")).id, f.oldRed.id);
   const green = await f.run("green");
   assert.equal(green.state, "passed");
   assert.equal(green.id, f.oldGreen.id);

@@ -3,11 +3,24 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { petProgress } from "../ui/pet-model.js";
 import { chooseIdle, playbackFrame, pomodoroMood } from "../desktop/pet/animation-policy.js";
+import { displayFrames } from "../desktop/pet/animator.js";
 import { subjectBounds } from "../desktop/pet/subject-scale.js";
 const require = createRequire(import.meta.url);
 const { fitBounds, aroundCenter } = require("../desktop/pet-geometry.cjs");
 const { createPetAssets } = require("../desktop/pet-assets.cjs");
 const { normalizePomodoro, pomodoroSnapshot, pomodoroCommand, localDateKey } = require("../desktop/pet-pomodoro.cjs");
+
+test("decoded pet sheets fit display density and the bitmap budget at whole-frame boundaries", () => {
+  const source = { frameWidth: 640, frameHeight: 360, columns: 8, rows: 15 };
+  assert.deepEqual(displayFrames(source, 1), { frameWidth: 320, frameHeight: 180 });
+  for (const density of [1.25, 1.5, 2, 3]) {
+    const { frameWidth, frameHeight } = displayFrames(source, density);
+    assert.ok(Number.isInteger(frameWidth) && Number.isInteger(frameHeight));
+    assert.ok(frameWidth >= 320 && frameHeight >= 180);
+    assert.ok(frameWidth * frameHeight * source.columns * source.rows * 4 <= 32 * 1024 ** 2);
+  }
+  assert.deepEqual(displayFrames({ frameWidth: 64, frameHeight: 45, columns: 1, rows: 1 }, 2), { frameWidth: 64, frameHeight: 45 });
+});
 
 test("pet follows selected spec, keeps clockwise buckets and excludes retired tickets from progress", () => {
   const tasks = ["accepted", "ready", "trial", "assigned", "reviewing", "queued", "paused", "superseded"].map((state, index) => ({

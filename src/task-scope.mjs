@@ -12,6 +12,9 @@ const requireValue = (value, message) => {
   if (!value) throw Object.assign(Error(message), { verificationCode: "contract-invalid" });
 };
 export const releasedTaskScope = task => ['superseded','abandoned'].includes(task.state) || Boolean(task.releasedScope);
+export const occupiesTaskScope = task => !releasedTaskScope(task) &&
+  ["assigned", "rework", "paused", "blocked", "reviewing", "waiting_review", "waiting_verification"].includes(task.state);
+export const activeMemberTicket = task => ["assigned", "rework", "reviewing"].includes(task.state) && !releasedTaskScope(task);
 export const originalTaskWrites = task => task.releasedScope?.writes ?? task.writes;
 export const dispatchNotice = task => `dispatch:${task.id}:${task.revision}${task.scheduleVersion ? ":" + task.scheduleVersion : ""}`;
 export function neverDeliveredTask(state, task) {

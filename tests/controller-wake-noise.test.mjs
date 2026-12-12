@@ -58,11 +58,14 @@ test("legacy review results for summarized tickets stop waking without hiding ne
   f.wf.acknowledge(wake.id, "Lead", "dsh", { generation: wake.generation });
   const other = f.store.change(s => {
     Object.assign(s.tasks.find(task => task.id === f.taskId), { state: "trial", summarizedAt: now - 5000 });
+    f.wf.notice(s, lead(f).id, "report:legacy-delivery", "已总结的开发报告", f.taskId);
     return f.wf.notice(s, lead(f).id, "message:new-evidence", "新消息需要回复");
   });
   const next = heartbeat(f, now + WAKE_LOST_MS + 20).find(item => item.roleId === lead(f).id);
   assert.ok(next?.payloadNoticeIds.includes(other.id));
   assert.ok(!next.payloadNoticeIds.includes(review.id));
+  const summarized = f.store.read().notices.find(item => item.key === "report:legacy-delivery");
+  assert.ok(summarized.workConfirmedAt && !next.payloadNoticeIds.includes(summarized.id));
   const stored = f.store.read().notices.find(item => item.id === review.id);
   assert.ok(stored.workConfirmedAt >= now);
   assert.equal(stored.readAt, null);
@@ -150,7 +153,7 @@ test("legacy broadcasts and passive turn diagnostics cannot replace an enqueued 
   assert.ok(inbox.find(notice => notice.key === "message:business").actionable);
 });
 
-test("wake cards keep business rows, identify unknown kinds and group stale turns by member", () => {
+test("wake cards keep business rows and omit passive turn diagnostics even when space remains", () => {
   const history = ["dependency-ready", "preflight-ready"].map(kind => ({ key: kind + ":task:1", actionable: true }));
   const work = [1, 2, 3, 4].map(n => ({ key: "message:request-" + n, summary: "成员回复：" + n, actionable: true }));
   const unknown = { key: "new-kind:ref", summary: "待核对", actionable: true };
@@ -165,9 +168,7 @@ test("wake cards keep business rows, identify unknown kinds and group stale turn
     assert.doesNotMatch(full, /前置已满足|准入恢复|成员回合超时/);
     const compact = render([...history, ...diagnostics, unknown], [], [], []);
     assert.match(compact, /未分类通知（kind=new-kind）/);
-    assert.match(compact, /成员甲的当前回合/);
-    assert.match(compact, /成员乙的当前回合/);
-    assert.equal((compact.match(/成员回合超时（可自愈）/g) ?? []).length, 2);
-    assert.doesNotMatch(compact, /协作动态|成员甲的旧回合|前置已满足|准入恢复/);
+    assert.doesNotMatch(compact, /成员回合超时|成员甲|成员乙|前置已满足|准入恢复/);
+    assert.equal(render(diagnostics, [], [], []), "");
   }
 });

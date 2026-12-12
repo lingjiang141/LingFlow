@@ -479,7 +479,7 @@ export function createPanelHost({
         const target = await ensure();
         if (target.mode !== "owned")
           throw Error(
-            "当前 LingFlow 服务由独立窗口托管，侧边栏不能重启它。请退出独立窗口后重试。",
+            "请从原启动入口重启后台服务。若由独立窗口启动，请在托盘选择「退出 LingFlow」后再打开。",
           );
         service = null;
         const next = await restartService({ dataDir, port: target.port });

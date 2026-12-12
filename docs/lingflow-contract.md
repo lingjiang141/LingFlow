@@ -2,12 +2,17 @@
 
 `lingflow_team` 的 `schema {"command":"dispatchPlan"}` 返回字段示例。`previewPlan` 使用与 `dispatchPlan` 同一组规则；通过时返回 `state:"valid"`、`violations:[]`、`warnings` 和归并后的范围及检查。无效时预检返回 `state:"invalid"`，每条违规含 `path`、`message`、`expected`、`remedy`。正式派发遇到违规会拒绝，原票和投递队列保持不变。
 
+主控写首批实施票或中途加票前，先用 `schema {command:"saveTicket"}` 读取当前围栏规则，再用 `saveTicket {requirementId,file,markdown}` 提交完整草稿并带稳定 `operationId`。服务用正式围栏校验器检查新票，只有通过后才原样保存到新 Markdown 路径。`planIntake` 的 `validationScope:"structure"` 表示计划登记的检查范围。派发前继续检查已批准规划、人选、前置和资源。
+
+中途加票时，如果项目没有固定的规划目录，建议把新增票面和增量规格放在 `.lingflow/planning/` 下。原票在核对工作树时会识别该目录中的 Markdown、JSON 和 YAML 规划材料。落在原票读写范围、检查输入或必需产物内的文件仍须校验。普通目录下新增的未提交文件可能触发原票的归属检查。遇到“未归属的改动”时，先用 `diagnoseTask` 核对具体路径和责任。
+
 ## 派发、恢复与验收
 
-- `after` 只声明确需等待的 `verified` 或 `accepted` 门槛。已入库的代码依赖记录 SHA 并声明真实 `reads`。端口、数据库和环境互斥写进 `resources`。预检会提示已经核实入库的前置，原依赖门继续生效。
+- `after` 只声明确需等待的 `verified` 或 `accepted` 门槛。已入库的代码依赖记录 SHA 并声明真实 `reads`。仅检查时占用的端口、数据库和环境写进各相关检查的 `checks[].resources`，全程独占的资源写进票级 `resources`。预检会提示已经核实入库的前置，原依赖门继续生效。
 - 同分支的安全快进可以更新审计基线。准入时明确承接的脏文件仍属于本票冻结写集。与冻结范围无交集、已提交且工作树干净的票外旧脏文件可以自动出列，审计为 `baseline-other-pruned`。冻结路径暂存、非快进和未知归属继续拦截。
 - 开发检查回执复用要核对冻结配方、同内容输入、产物和完整日志。red 及 regression 不得用作 AC 验收证据。独立探针按相同规则复用。显式要求重跑或口径切换会单独标记对应旧回执失效。
 - `diagnoseTask` 在状态副本上执行建议的恢复命令，回传实际阻碍。主控可调用 `unblock {taskId,reason}` 执行可自动完成的一步。提交归属核对须按回执单独确认。
+- 主控收件箱保留普通检查状态。它们不会单独唤醒主控，也不会提前启动常规报告的合并计时。主控持续空闲时，从第一条待处理的常规报告起默认等待 25 秒，到期后在符合投递条件的心跳中合并提醒。派单、提问、答复和定向消息无需等待这个窗口。主控回合期间积累的待办可在确认回合结束后直接投递。
 - 普通提问和定向消息用 `question` 和 `message`。显式 `blocking:true` 只拦该角色的阶段。主控答复后可沿原票恢复，`resume:false` 可保留暂停。试用期间只推送真实的新责任或定向沟通。唤醒未读分别等候 120、240、480 秒。达到上限后，工具可用且原会话确认空闲时自动续接一次。主控可执行 `rearmWake {roleId,reason}`，成员面板也提供「恢复未读投递」。原通知可继续从原会话的 `inbox` 读取。
 - 试用仍以用户结论为准。工作台和主控可以用 `accept {taskId,evidence}` 记录真实试用结果，回执保存验收角色、候选及时间。规划版本变化写入交付与汇总回执，原票沿用派发时的 AC。
 
@@ -27,11 +32,19 @@
 
 派发时保存 spec 的版本、正文和原始字节摘要。没有版本的旧票用摘要审计，历史票的版本不会回填。`report` 和 `diagnoseTask` 的 `sourceNotes` 保留前后摘要，验收摘要显示派发时与当前的 spec 版本。`inspectPlan {planId,document:"spec"}` 返回派发正文、当前摘要以及变化起始行和片段。只供背景阅读的规划路径应放在 `contextReads`，避免被列为候选、脚本或检查的实际证据输入。
 
-禁止直接编辑在飞票面的 AC、写集和检查。票面按派发时的字节冻结，新增事项使用独立的新票面文件。写集需要调整时，恢复冻结票面，责任人停写后由主控执行 `reviseSchedule {taskId,reason,writes:[...]}`。AC 或检查契约需要改变时，用新票面先做 `previewPlan`，再走旧票作废与重派。原契约内的开发检查配方修订继续走下文的 `allowCheckRevision` 流程。
+实施票按派发时冻结的 AC、写集和检查执行。主控通过 `reviseSchedule` 调整允许写入的路径。需要改变验收要求时，用新票面先做 `previewPlan`，再走旧票作废与重派。原契约内的开发检查配方修订继续走下文的 `allowCheckRevision` 流程。
 
-票面已被改写时，主控可以核对 `diagnoseTask` 给出的当前原始字节摘要，并执行返回的 `reviseSchedule {refreshSourceDigest:true,expectedSourceDigest,...}` 接续原票。确认只记录该版本的来源复核，原派发 AC、检查及已有交付证据继续生效。
+只调整票面措辞时，LingFlow 对照派发原文核验写集、AC 编号及可执行契约，自动登记新摘要，继续使用原检查回执。票面同时用于执行输入、已暂存或字段无法可靠解析时，由主控用 `diagnoseTask` 核对当前摘要。人工确认使用回执给出的 `reviseSchedule {refreshSourceDigest:true,expectedSourceDigest,...}`。
 
 ## DSH 队列与投递恢复
+
+成员心跳显示 `idle` 时，还要看宿主是否确认原回合结束。仅有过期的 `running` 状态文字时，以新心跳为准。已开始但未结束的回合仍持有原票，主控应按 `diagnoseTask` 的指引续接。回合结束且满足静默恢复条件后，`resumeTask` 可让原开发票重新排队。同一 `operationId` 和参数重试时只返回原回执，避免重复派发。
+
+在 DSH 中调用 `lingflow_team` 时，直接把参数写成对象，例如 `{"command":"inspect","args":{"taskId":"<uuid>"}}`。写操作的 `operationId` 与 `command` 同层。
+
+DSH 上报 `MALFORMED_RESPONSE` 时，新桥接会为已启用的主控和工作成员使用宿主的同一步重试。使用默认错误码集合的普通重试策略时，JSON 错误与传输错误共享原有次数和退避。宿主重新请求该步，只有重新生成并通过解析的调用才会执行。
+
+若整轮仍以该错误结束，已开启自动巡检的项目会在原会话空闲、待输入和后台作业清空后安排续接。主控可在规划阶段续接，成员需有当前责任票。每个失败回合只安排一次，同一责任范围沿用巡检的两次上限。续接时用原 `operationId` 查询 `operation` 回执，从尚未完成的事项继续。重启 LingFlow 后，已有 DSH 桥接上报的错误码即可触发巡检。DSH 重新加载 LingFlow 桥接后启用同一步重试和新版工具示例。
 
 `message` 先写入 LingFlow 收件箱，由空闲心跳送出提示。开工必读事项写入原票的 `brief`、`boundaries` 或 `stopConditions`，可独立处理的信息用 `message`，允许先发消息再派票。原绑定会话空闲且无后台作业时，桥接可将已确认的 LingFlow 排队提示同新票一起唤醒。成员从同一轮的 `inbox` 读取原消息与票据。空闲心跳也可恢复重连前已排队的唤醒。
 
@@ -66,9 +79,13 @@
 
 归属诊断中的 `ownershipIgnoreDetails` 显示归属过滤排除的路径和已声明、仍需扫描的 Git 忽略路径。并行票的归属有疑问时，先用 `diagnoseTask` 核对 `outsideOwnership`。主控停写后通过 `reviseSchedule` 带 `expectedHead` 和 `confirmForeignDirty` 确认具体文件、责任票 ID 及原始 SHA-256。文件再次变化会重新触发核对。
 
+已备案的票外路径缺失、当前 Git 未跟踪且没有冻结输入或在途写入责任时，归属检查直接排除该旧指纹。持久化清理记录 `baseline-other-auto-pruned`，保留被移除的路径和摘要。主控可用 `reviseSchedule {pruneOutside:true}` 清理，或在 `confirmForeignDirty` 的逐路径声明中填 `{taskId:null,deleted:true}`。命令重新核对当前路径，文件重现后按实际字节和责任重新验证。
+
 红阶段按准入时的实现文件指纹核对（`writes` 排除 `testWrites`）。`LINGFLOW_FINGERPRINT_EOL=normalize` 是默认值，只把 CRLF 变为 LF；`raw` 比较原始字节。测试、规划文档和产物证据仍按原始字节核对。未记录口径的旧基线或运行口径变化，不复用旧证据；由主控在停写后恢复并核对原实现，再用 `reviseSchedule {refreshBaseline:true}` 明确续接。
 
-变更 `writes` 时按现行写集从可验证的原取红快照重算指纹，文件缺席也进入指纹。写集或读集调整会使原检查回执失效。无法核验原快照时，旧指纹保留在审计中，票据提示取红基线待确认。主控可停写后显式指定 `reviseSchedule {taskId,refreshBaseline:true,expectedHead,redBaselineHead,reason}`，其中两个提交参数均为当前 HEAD，原分支、干净暂存区与 HEAD 一致的实现范围须通过校验。随后仍由责任开发运行原票 red，取得真实断言失败。若原取红状态已不可恢复，可在主控确认归属后登记后继票。
+扩写集用 `reviseSchedule {taskId,writes,reason}`。程序先核对冻结范围的提交。出现归属冲突时返回 `rebind-required`，随附的 `nextAction` 给出停写或 `rebindCommittedWork` 的具体参数。核实并重绑后按 `retry` 重试扩写。
+
+新增路径在原红检查时可证与原取红版本一致，且测试、输入和失败日志完整时，`retainedChecks` 给出可复用的原作业。新增写入已有改动时需要确认归属并重新取红。`rerunRed` 列出需重跑的检查，`invalidatedBy` 记录写入重叠（`scope-overlap`）、只读输入变化（`read-drift`）、测试变化（`test-change`）或无法证实原取红快照等价（`red-baseline-behind`）。取红快照待确认时，主控停写后可按诊断回执用 `redBaselineHead` 指定可核验的未实现版本。
 
 `pruneOutside:true` 可单独用于持有冻结基线的排队、暂停、试用或执行中票。结合 `refreshBaseline:true` 时须满足刷新门槛。`prunedOutside:[]` 和 `pruneOutsideReason` 表示当前没有可证明已提交且已收口的票外基线条目。
 
@@ -76,15 +93,27 @@
 
 派发时把仅供参考的实现样板放入 `contextReads`，把影响运行结果的依赖列入对应检查的 `inputs`。预检会提示哪些 `reads` 尚未对应具体检查，供主控核对。
 
-已交付候选进入 `ready` 或 `trial` 后，别票修改只读文件时，`diagnoseTask` 和 `roundAcceptance` 可直接给出带文件摘要的 `confirmCommit`。主控先核对变动对各项检查的实际影响，再提交 `confirmReadDrift`。系统在原分支找到包含交付候选的提交，从该提交起列出后续差异，逐项核对原作业、完整日志和产物。`preservedChecks` 记录保留的作业编号，`rerunChecks` 列出需重验的检查。只改参考文件时，原票保留试用状态和原回执；变动命中个别检查时，沿原票补齐这些检查后再汇总。若发现未声明的真实运行依赖，主控应沿原票返工并修正相应检查输入。
+已交付候选进入 `ready` 或 `trial` 后，别票修改只读文件时，`diagnoseTask` 和 `roundAcceptance` 可直接给出带文件摘要的 `confirmCommit`。系统用包含原候选的提交证明交付内容，再从冻结基线到当前 HEAD 核对全部只读变化。别票只读文件可先于本票候选入库。每个新版本须匹配同分支唯一来源票的技术交付回执、Git 提交与原始字节 SHA-256。来源票在试用阶段即可证明文件版本。来源票已交回开发时，可用有对应提交的原技术交付证明原文件的归属。该归属证明独立于来源票当前的检查结果及业务验收。
 
-需要重新交付时，试用票按诊断给出的 `rework` 交回旧候选，再运行 `diagnoseTask`。主控按回执中的 `expectedBase`、`expectedHead`、`confirmPaths` 和 `confirmReadDrift` 执行 `rebindCommittedWork`。重绑保留冻结范围及仍可验证的回执。开发在新基线上补齐失效项，主控按原风险等级核验和汇总。
+主控核对变动对命令、准备步骤、传递依赖和产物的实际影响，再提交 `confirmReadDrift`。缺漏的真实依赖沿原票修正。`preservedChecks` 记录仍可验证的作业编号，`rerunChecks` 列出需补验的检查。只改参考文件且原证据完整时，票保留试用状态和原回执。确认记录保留交付提交、逐路径的来源报告与提交以及本次核对的 HEAD。
+
+`roundAcceptance` 每次核对当前工作区，只在单次请求内复用不可变的 Git 提交和对象查询。`blocked` 返回 `checkedSteps` 和 `skipped`。超时回执另外给出正在处理的票 `activeTicket`、子阶段 `phaseDetail` 和 `unverified`。主控用 `skipped[].nextAction` 处理已知阻塞，并按 `unverified` 定位尚未核验的票。整轮 `ready` 后才签发带 `reviewId` 的正式验收清单。
+
+需要重新交付时，主控按诊断核对 `expectedBase`、`expectedHead`、`confirmPaths` 和 `confirmReadDrift`。未验收的独立交付若给出 `expectedDeliveryReportId`，一次 `rebindCommittedWork` 就能交回候选并重绑。活动票仍由责任人停写后按诊断续接。重绑保留冻结范围及仍可验证的回执。只有变动进入具体红检查的冻结输入、提交确实改变被测实现、或原失败证据无法证明时，才需要重取对应的红。隔离重取时保留未实现的取红快照，并把已确认的别票检查输入按精确字节放入快照。开发补齐失效项后重新交付，主控按原风险等级核验和汇总。
+
+票据进入 `accepted` 后，即使带上最新交付报告 ID，也不能发起新的重绑。主控收到 `contract-invalid` 时，按返回的 `nextAction` 对原票执行 `diagnoseTask`。被拒绝的请求保留原验收结论、基线、调度历史和检查证据。
 
 有些项目将规格留在 Git 忽略目录，同时把它列为原票的冻结输入。如果文件在准入时已经存在，重绑会核对它在规划来源、准入基线和当前工作树中的路径与内容指纹。三者一致、期间提交未触及该路径且文件未暂存时，回执用 `unchangedPlanningSources` 记录这次核对。新增或已修改的只读文件仍需处理。
 
 在途期间不自行提交。成员用 `describeDrift` 核对提交差异，用 `report outcome=blocked` 交主控；不能自行重绑。主控显式重绑后，失效的红证据必须从原取红实现重跑，再检验新 HEAD 下的绿和完整检查。恢复原实现只操作冻结写集，不回退 Git HEAD。成员可用 `proposeOwnedDirty` 提报写集路径与原始字节 SHA-256；主控须用 `reviseSchedule` 的 `confirmOwnedDirty` 精确确认或 `rejectOwnedDirty:true` 拒绝。
 
-主控在同一工作树严格串行推进多张实施票且具备 Git 提交授权时，逐票派发。前票 `summarize` 后提交可安全隔离的本票改动，核对提交和工作区状态后，再派下一票以新 HEAD 为基线。`verified` 前置可能在提交前放行，因此下一票在提交前保留于计划中。
+同一工作树上，`previewPlan` 标出同批次一票写入、另一票读取的共享路径。前票完成 `summarize` 后，调度器用交付报告逐文件核对 SHA-256，把来源票、报告和文件版本记在后票的 `sharedInputs` 中。满足其余准入条件的读票自动派发，`summarize.round.pending` 返回调度后的状态。隔离取红也使用这份已核验的输入。来源有歧义或字节变化时，`diagnoseTask` 给出涉及的路径和前票。两票都只读同一文件时可以并行。项目的 Git 提交与整轮用户验收继续各按原授权执行。
+
+其他票的提交与本票写集及冻结输入均无交集时，收件箱标记「仅提示」，成员可以继续工作。此时显式执行 `rebindCommittedWork` 只推进工作基线，回执给出 `rerunRed: []` 并保留原取红版本。
+
+逐票提交时，若写集与已核验的交付候选完全一致，重绑可保留仍有效的原红作业。若别票随后修改本票的实现文件，程序用原交付清单定位本票的单父提交，核对别票的技术交付、提交与文件 SHA-256。`redReplay` 记录这条证据链。开发直接执行回执中的 `check`。程序在当前提交的临时副本只撤去本票实现，另从本票父提交应用别票差异，逐字节核对共有文件，并验证本票补丁往返后完整还原。
+
+新红作业绑定本次测试、实际执行的实现指纹、文件摘要和输出。能核实原配方、用例及日志时，还须复现同一断言。归属不清、补丁冲突或出现其他失败时，原票保留待核对结果。补票、调序与逐票提交沿原入口进行。新的相关提交或检查输入变化仍须按原票复核，重复查询相同证据可复用已通过的作业。
 
 ## 新增测试与红证据
 
@@ -139,16 +168,20 @@ previewPlan 对有 preSteps 且总 timeoutMs<300000 的检查给出“构建前�
 | `sources.tickets` / `sources.ticketsDir` | 三选一：聚合票面路径、原票文件路径数组、包含原票 Markdown 的目录。多文件以 H1 票号定位；旧的 `lingflow-contract` 仍支持。 |
 | `tickets[].key` / `developerId` | 稳定票号和本项目开发成员 ID。 |
 | `writes` / `reads` | 显式项目相对路径；缺省或 `"from-ticket"` 可从 Hive 归属段派生。实施票空写集也尝试派生。歧义路径由主控补足；条件写入不自动纳入。背景阅读单列 `contextReads`。 |
-| `after`、`resources` | 省略 `after` 时从票面派生 verified；显式数组（包括 `[]`）为准，未采用的票面前置记 warning。若必须等业务验收，用 accepted 显式声明。共享端口、数据库等资源必须如实声明。 |
+| `after`、`resources` | 省略 `after` 时从票面派生 verified，显式数组（包括 `[]`）为准。依赖链可同批入队，后票在前票技术证据满足时自动准入。必须等用户验收时显式用 accepted。票级 `resources` 在整个实施期间独占。 |
 | `verification.acceptance` / `testWrites` | 原票 AC 和允许写入的行为测试文件，可从已识别票面派生。测试路径仍须属于 writes；已有测试满足验证需求时，内容可以与基线完全一致，不强制修改。 |
 | `verification.browserE2E` | 具名浏览器证据：`{file,title,reason,covers}`；也接受票根声明，不能两处冲突。兼容 Hive 票面显式用例标题与能唯一定位它的票号筛选。 |
 | `verification.checks` | 新工单可在 `lingflow-checks` JSON 围栏填 `checks` 与 `browserE2E`，省略内联 verification。票面 AC 正文和 `lingflow-contract` 补足验收/测试写集。显式 verification 优先且有 warning，仍须满足契约。 |
 
 `schema {command:"dispatchPlan",requirementId,spec,ticketsDir,attempts,developerIds?}` 用正式预检生成 `args` 与检查摘要。同一目录含旧票时，用 `tickets:[本轮票面路径]` 代替 `ticketsDir`。`state=valid` 的参数可原样派发；调整过的参数可用 `previewPlan` 检查。具名浏览器选择器可按 `violations[].repair` 修正，`requiresInput` 表示须核实实际用例、路径或检查配方。
 
-参数生成优先推荐当前可接票的开发，显式 `developerIds` 优先。预检和派发可返回 `shared-resource-missing` 或 `dependency-shared-resource`，提示核对票面共享端口、派发资源及真实前置。依赖边和资源由主控确认。
+参数生成时，服务按实际前置、读写及资源冲突，为可同时开工的票推荐不同空闲开发。显式 `developerIds` 优先。首派、补票和交付时可以把同一需求内已授权且范围明确的票一起入队。预检的 `planned-batch-candidates` 列出同一规格版本下可补入预检的已登记票和来源。只派一张时也可直接推进。
 
-如开发需要读实现才能定检查，在票面的 `lingflow-contract` 加 `developerChecks:true`。派发时保留全部 AC、`testWrites`、读写边界与资源，免审票仍由主控冻结独立探针。责任开发准入后先保持原实现，用 `registerChecks {taskId,checks,browserE2E?,resources?}` 登记真实红绿和完整检查。输入、构建产物与声明资源必须在批准范围内，扩围先交主控。通过登记后仍需取得真实红绿和候选检查证据。
+预检和派发通过 `ticket-resource-contention` 列出整票独占资源的持有者、共用方和资源名称。`shared-resource-missing` 和 `dependency-shared-resource` 提示核对共用端口及真实前置。例如两张票只在浏览器验证时共用端口和临时库，把 `"resources":["port:4174","sqlite:e2e-temp-db"]` 写进各自实际使用它们的红、绿、完整或回归检查。两名开发可以同时实现，检查作业取得两个资源后才能启动。
+
+如开发需要读实现才能定检查，在票面的 `lingflow-contract` 加 `developerChecks:true`。派发时保留全部 AC、`testWrites`、读写边界与资源，免审票仍由主控冻结独立探针。在同一契约中用可选的 `checkResources` 数组预批检查专用资源。责任开发准入后先保持原实现，用 `registerChecks {taskId,checks,browserE2E?,resources?}` 将每个检查专用资源绑定到实际占用它的各项配方。登记前资源可供其他票使用。输入、构建产物与声明资源必须在批准范围内，扩围先交主控。通过登记后仍需取得真实红绿和候选检查证据。
+
+开发接票时，`inbox.tasks[].evidencePlan` 给出本票测试文件、各阶段的检查 ID 和覆盖的 AC。检查结束通知、`inbox` 及 `checkStatus {jobId}` 提供续接提示，当前回执以 `evidenceProgress` 为准。成功交付前 `checkStatus {taskId,fullOnly:true}` 只返回所有 `full` 回执是否有效及缺失 ID。正式 `report` 统一核验全部交付证据。
 
 修订冻结配方时，责任开发先 `yieldForSchedule`，主控再 `reviseSchedule {taskId,allowCheckRevision:true,reason}` 授权当前版本。责任开发用 `registerChecks {taskId,replace:true,reason,checks}` 登记完整的新配方。保留旧回执和版本审计，配方变化或被移除的检查回执失效。红配方变化时须恢复原取红实现，未变化且有效的红证据可继续使用。新配方继续覆盖冻结的 AC、`testWrites` 和独立探针。单次检查可在配方中声明 `resources`，持有资源的检查结束后释放，设备、端口和共享产物的冲突按作业协调。
 

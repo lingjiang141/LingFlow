@@ -25,6 +25,12 @@ export function commandTimeoutResult({ command, args, operationId }, elapsedMs, 
   return {
     error: "timeout", command, phase: progress.phase ?? "transport", elapsedMs,
     scannedFiles: progress.scannedFiles ?? null,
+    ...(progress.phaseDetail && { phaseDetail: progress.phaseDetail }),
+    ...(progress.phaseDetail?.startsWith("check-") && { checkId: progress.checkId }),
+    ...(progress.phaseDetail === "check-artifacts" && { artifact: progress.artifact,
+      scannedArtifacts: progress.scannedArtifacts, totalArtifacts: progress.totalArtifacts, artifactFiles: progress.artifactFiles }),
+    ...(command === "roundAcceptance" && progress.taskId && { activeTicket: { taskId: progress.taskId, ticketKey: progress.ticketKey },
+      checkedTickets: progress.checkedTickets, totalTickets: progress.totalTickets }),
     ...(operationId && { state: command === "rebindCommittedWork" ? "unknown" : "unconfirmed", operationId, confirmationRequired: false, nextAction: { command: "operation", args: { id: operationId } } }),
     next: operationId ? "用原 operationId 查回执；未入库时使用原命令、参数和同一 operationId 重试。" :
       "按需重查原事项。已有检查编号时用 checkStatus 查询。",

@@ -1,4 +1,6 @@
 import { coversPath, scopePaths } from "./files.mjs";
+import { parseHiveTicket, splitHiveTickets } from "./hive-plan.mjs";
+import { isDeepStrictEqual } from "node:util";
 
 const fields = ["requiredWrites", "requiredTestWrites", "requiredAcceptance"];
 const stableKey = (value) => typeof value === "string" && /^[\w.-]{1,80}$/.test(value);
@@ -51,12 +53,16 @@ export function readTicketContracts(document) {
   for (const input of readPlanningBlocks(document, "lingflow-contract")) {
     const { ticket } = input ?? {};
     if (!stableKey(ticket) || fields.some((name) => !Array.isArray(input[name])) ||
-        Object.keys(input).some((name) => !["ticket", "developerChecks", "riskItems"].includes(name) && !fields.includes(name)) ||
+        Object.keys(input).some((name) => !["ticket", "developerChecks", "checkResources", "riskItems"].includes(name) && !fields.includes(name)) ||
         input.developerChecks !== undefined && typeof input.developerChecks !== "boolean")
       fail(`${document.file}：lingflow-contract 须填写 ticket、requiredWrites、requiredTestWrites、requiredAcceptance`);
     if (contracts.has(ticket)) fail(`${document.file}：票 ${ticket} 的 lingflow-contract 重复`);
     if (!input.requiredAcceptance.length || input.requiredAcceptance.some((key) => !stableKey(key)))
       fail(`${document.file}：票 ${ticket} 的 requiredAcceptance 须列出稳定 AC 编号`);
+    const { checkResources } = input;
+    if (checkResources !== undefined && (!Array.isArray(checkResources) || checkResources.length > 20 ||
+        checkResources.some(name => typeof name !== "string" || !name.trim() || name.length > 8000)))
+      fail(`${document.file}：票 ${ticket} 的 checkResources 须为至多 20 个非空资源名`);
     try {
       contracts.set(ticket, {
         source: document.file,
@@ -64,6 +70,7 @@ export function readTicketContracts(document) {
         requiredTestWrites: scopePaths(input.requiredTestWrites),
         requiredAcceptance: [...new Set(input.requiredAcceptance)],
         ...(input.developerChecks && { developerChecks: true }),
+        ...(checkResources?.length && { checkResources: [...new Set(checkResources.map(name => name.trim().toLowerCase()))].sort() }),
         ...(input.riskItems !== undefined && { riskItems: input.riskItems }),
       });
     } catch (error) {
@@ -73,12 +80,54 @@ export function readTicketContracts(document) {
   return contracts;
 }
 
+function ticketTerms(document, key) {
+  const parts = splitHiveTickets(document);
+  const tickets = parts.map(part => parseHiveTicket(part));
+  const matches = tickets.filter(ticket => ticket.key === key);
+  const contracts = readTicketContracts(document);
+  const contract = contracts.get(key);
+  const keys = new Set([...tickets.map(ticket => ticket.key), ...contracts.keys()]);
+  const checks = readTicketChecks(document, keys.size === 1 ? key : undefined).get(key);
+  const [ticket] = matches;
+  if (matches.length > 1 || ticket?.unresolved.length || ticket?.unresolvedReads.length) return;
+  let acceptance = ticket?.acceptance.map(ac => ac.id).sort() ?? [];
+  let compactFields;
+  if (ticket && !acceptance.length) {
+    // Older ticket sources use one labelled field per line under the ticket heading.
+    const body = parts[tickets.indexOf(ticket)].text;
+    acceptance = [...body.matchAll(/^\s*(AC-?\d+)\s*[:：]/gm)].map(match => match[1]).sort();
+    compactFields = [...body.matchAll(/^(写集|只读|读集|测试|检查|前置|共享资源|风险)\s*[:：]\s*(.+)$/gm)]
+      .map(([, name, values]) => [name, values.trim()]).sort(([a], [b]) => a.localeCompare(b));
+  }
+  const hasWrites = ticket?.writes.length || contract || compactFields?.some(([name]) => name === "写集");
+  if (!acceptance.length && !contract?.requiredAcceptance.length ||
+      !hasWrites || new Set(acceptance).size !== acceptance.length) return;
+  return { acceptance, compactFields, writes: ticket?.writes, reads: ticket?.reads, resources: ticket?.resources, after: ticket?.after,
+    risk: ticket?.risk, browserE2E: ticket?.browserE2E, checks,
+    contract: contract && { ...contract, requiredAcceptance: [...contract.requiredAcceptance].sort() } };
+}
+
+export function sameTicketTerms(frozen, currentText, key) {
+  if (!frozen || typeof currentText !== "string") return false;
+  try {
+    const terms = ticketTerms(frozen, key);
+    return Boolean(terms && isDeepStrictEqual(terms, ticketTerms({ file: frozen.file, text: currentText }, key)));
+  } catch {
+    // Ambiguous or incomplete machine-readable fields require ordinary source review.
+    return false;
+  }
+}
+
 export function assertTicketContract(task, contract = task.ticketContract) {
   if (!contract) return;
   const { source, requiredWrites, requiredTestWrites, requiredAcceptance } = contract;
   if (!task.verification) fail(`${source}：票 ${task.ticketKey} 有实施契约，不能作为只读票派发`);
   const missing = [];
   const { testWrites, checks, acceptance } = task.verification;
+  if (!task.developerChecksPending) for (const resource of contract.checkResources ?? []) {
+    if (!checks.some(check => check.resources?.includes(resource)))
+      missing.push(`检查专用资源 ${resource} 须绑定到实际使用它的 checks[].resources`);
+  }
   for (const file of [...new Set([...requiredWrites, ...requiredTestWrites])])
     if (!coversPath(task.writes, file)) missing.push(`writes 缺少 ${file}`);
   for (const file of requiredTestWrites) {

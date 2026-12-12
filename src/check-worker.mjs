@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { redFailure } from "./red-evidence.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { redFailure, redFailureSignature } from "./red-evidence.mjs";
 import { fingerprint } from "./files.mjs";
 import { artifactsIntact, prepareCheck } from "./check-preparation.mjs";
 import { detectEnvironmentFailure, environmentRetry } from "./environment-failure.mjs";
@@ -41,15 +42,24 @@ function saveResult(result, output = "") {
         inputsIntact = false;
       }
     }
-    const verdict = result.timedOut ? "red-timeout" : result.launchError ?
+    const witness = job.redSnapshot.replay?.witnesses?.[job.check.id];
+    const compare = witness && isDeepStrictEqual(witness.check, job.check) && snapshot?.witnessTestProof === witness.testProof;
+    const signature = compare && redFailureSignature(output);
+    const changedAssertion = compare && result.failureOutputSeen && signature !== witness.signature;
+    if (changedAssertion) result.failureOutputSeen = false;
+    const verdict = result.timedOut ? "red-timeout" : result.redReplayError ?? (result.launchError ?
       result.phase === "preparation" ? "preparation-failed" : "launch-failed" : !snapshot ? "snapshot-unavailable" :
       !inputsIntact || !worktreeCleanAfter ? "snapshot-changed" :
       result.exitCode === 0 ? "baseline-passed" :
-      !result.truncated && result.failureOutputSeen && result.expectedOutputSeen ? "valid" : "assertion-unverified";
+      changedAssertion ? "red-assertion-changed" :
+      !result.truncated && result.failureOutputSeen && result.expectedOutputSeen ? "valid" : "assertion-unverified");
     result.redProofDiagnostics = {
       mode: "auto-revert", baselineHead: job.redSnapshot.head,
-      ...(snapshot && { implementationFingerprint: job.redSnapshot.sources,
+      ...(snapshot && { implementationFingerprint: snapshot.actualSources,
         redObservedImplementation: snapshot.observed, restoredFiles: snapshot.restoredFiles }),
+      ...(snapshot?.replay && { replay: snapshot.replay, historicalSources: job.redSnapshot.sources,
+        ...(witness && { witnessTestProof: snapshot.witnessTestProof }),
+        ...(compare && { originalRedJobId: witness.jobId, failureSignature: signature }) }),
       ...(result.phase && { phase: result.phase }),
       inputsIntact, worktreeCleanAfter, verdict,
     };
@@ -114,6 +124,7 @@ try {
 catch (error) {
   saveResult({ exitCode: null, failureOutputSeen: false, expectedOutputSeen: false, preparation: error.preparation,
     preparationError: error.message, launchError: error.message, phase: error.phase ?? "preparation",
+    ...(error.code === "red-patch-conflict" && { redReplayError: error.code }),
     ...(error.code === "npm-runtime-missing" && { launchErrorCode: error.code }),
     timedOut: Boolean(error.timedOut || error.code === "ETIMEDOUT") }, error.message);
   process.exit(0);

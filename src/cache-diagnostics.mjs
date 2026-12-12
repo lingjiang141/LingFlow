@@ -17,14 +17,16 @@ export function recordPromptAdmission(state, wake, at) {
     ...promptMetrics(wake.text, Boolean(wake.contextIncluded), wake.toolsVersion) });
 }
 
-export function cacheDiagnostics(state, roleId, now = Date.now()) {
+export function cacheDiagnostics(state, roleId, now = Date.now(), store) {
   const since = now - 86400000;
   const deliveries = (state.promptAdmissions ?? []).filter(item => item.roleId === roleId && item.at >= since);
   const repairs = (state.toolsRepairHistory ?? []).filter(item => item.roleId === roleId && item.at >= since);
+  const indexed = store?.toolRepairCounts(roleId, since);
   return { roleId, since, until: now, deliveries: deliveries.length,
     averagePromptBytes: deliveries.length ? Math.round(deliveries.reduce((sum,item)=>sum+item.promptBytes,0)/deliveries.length) : 0,
     contextFullCount: deliveries.filter(item=>item.contextFull).length,
-    toolsReinstallCount: repairs.length, toolsReinstallSuccesses: repairs.filter(item=>item.ok).length,
+    toolsReinstallCount: repairs.length + (indexed?.total ?? 0),
+    toolsReinstallSuccesses: repairs.filter(item=>item.ok).length + (indexed?.successes ?? 0),
     toolsVersion: state.roles.find(role=>role.id===roleId)?.toolsVersion ?? null, recent: deliveries.slice(-10),
     note: '仅统计部署后已确认送达的记录；字节数不代表模型提供商的缓存命中率。' };
 }

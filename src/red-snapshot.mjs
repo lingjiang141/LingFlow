@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { coversPath, implementationFingerprint, overlaps, scopePaths } from "./files.mjs";
-import { readGit } from "./quality.mjs";
+import { coversPath, fingerprint, implementationFingerprint, overlaps, scopePaths, sharedInputBytes } from "./files.mjs";
+import { implementationSnapshotAtCommit, readGit, replayPatch } from "./quality.mjs";
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const status = root => readGit(root, ["status", "--porcelain=v1", "-z"]);
@@ -100,6 +101,64 @@ function materializeTree(root, snapshot, entries, checkBudget) {
   writeBatch();
 }
 
+// Both directions are checked in disposable directories, outside the project's
+// Git discovery. Keep Git blobs byte-exact even on a CRLF checkout.
+function replayInSnapshot(root, snapshot, replay, writes, testWrites, tracked, checkBudget) {
+  const scratch = path.dirname(snapshot);
+  const env = { ...process.env, GIT_CEILING_DIRECTORIES: scratch };
+  for (const name of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[name];
+  const apply = (cwd, patch, reverse = false) => {
+    checkBudget();
+    try {
+      execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--whitespace=nowarn",
+        ...(reverse ? ["--reverse"] : []), "-"], { cwd, env, input: patch, stdio: ["pipe","pipe","pipe"], timeout: 15000, windowsHide: true });
+    } catch (cause) {
+      throw Object.assign(Error("两票补丁无法在隔离副本中独立应用。请核对实际代码重叠及原票范围", { cause }),
+        { code: "red-patch-conflict" });
+    }
+  };
+  const paths = scopePaths(replay.paths);
+  if (paths.some(file => !coversPath(writes, file) || overlaps([file], testWrites)))
+    throw Error("已调票，原交付补丁与当前实施范围不匹配");
+  const bytes = (cwd, file) => {
+    const target = path.join(cwd, file);
+    if (!existsSync(target)) return null;
+    if (!lstatSync(target).isFile() || realpathSync(target) !== target) throw Error("隔离补丁仅支持普通文件：" + file);
+    return readFileSync(target);
+  };
+  const hashAt = (cwd, file) => { const data = bytes(cwd, file); return data === null ? null : sha256(data); };
+  const patch = replayPatch(root, replay.parent, replay.deliveryCommit, paths);
+  if (sha256(patch) !== replay.patchSha256) throw Error("原交付补丁摘要已变化");
+  if (!paths.length) return {};
+  const current = paths.map(file => hashAt(snapshot, file));
+  apply(snapshot, patch, true);
+  const projected = Object.fromEntries(paths.map(file => [file, hashAt(snapshot, file)]));
+  const shared = readGit(root, ["--literal-pathspecs", "diff", "--no-renames", "--name-only", "-z",
+    replay.deliveryCommit, replay.targetHead, "--", ...paths]).split("\0").filter(Boolean);
+  if (shared.some(file => !replay.peers.some(p => p.file === file && p.reportId && p.commit && /^[a-f0-9]{64}$/.test(p.sha256))))
+    throw Error("共享实现缺少对应的别票交付版本");
+  if (shared.length) {
+    const peerDir = path.join(scratch, "peer-proof");
+    mkdirSync(peerDir);
+    for (const file of shared) {
+      const target = path.join(peerDir, file);
+      const entry = readGit(root, ["--literal-pathspecs", "ls-tree", "-z", replay.parent, "--", file]);
+      if (!/^100(?:644|755) blob /.test(entry)) throw Error("共享路径缺少可独立合成的原始普通文件：" + file);
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, readGit(root, ["cat-file", "blob", replay.parent + ":" + file], "buffer"), { flag: "wx" });
+    }
+    apply(peerDir, replayPatch(root, replay.deliveryCommit, replay.targetHead, shared));
+    if (shared.some(file => hashAt(peerDir, file) !== projected[file])) throw Error("隔离反演未能逐字节保留别票改动");
+  }
+  apply(snapshot, patch);
+  if (paths.some((file, i) => hashAt(snapshot, file) !== current[i])) throw Error("隔离补丁往返校验失败");
+  apply(snapshot, patch, true);
+  if (paths.some(file => hashAt(snapshot, file) !== projected[file])) throw Error("重复反演的实现不一致");
+  // Include removed or introduced files when recording the observed implementation.
+  for (const file of paths) if (!tracked.has(file)) tracked.set(file, null);
+  return projected;
+}
+
 export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
   const { root, redSnapshot, rawPaths } = job;
   const { head, writes, sources } = redSnapshot;
@@ -109,7 +168,21 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
   if (!/^[a-f0-9]{40,64}$/.test(head)) throw Error("隔离取红须绑定有效 Git 提交");
   if (job.check.argv.some(arg => arg.replaceAll("\\", "/").toLowerCase().includes(root.replaceAll("\\", "/").toLowerCase())))
     throw Error("隔离取红须使用相对项目路径");
-  const beforeStatus = status(root);
+  const replay = redSnapshot.replay;
+  const task = { writes, verification: { testWrites: rawPaths } };
+  const relevant = scopePaths([...job.files, ...rawPaths, ...(redSnapshot.sharedInputs ?? []).map(i => i.file)]);
+  const scopedStatus = () => readGit(root, ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--", ...relevant]);
+  const replayCurrent = () => {
+    if (readGit(root, ["rev-parse", "--abbrev-ref", "HEAD"]).trim() !== replay.branch) return false;
+    const tip = readGit(root, ["rev-parse", "HEAD"]).trim();
+    if (tip === replay.targetHead) return true;
+    readGit(root, ["merge-base", "--is-ancestor", replay.targetHead, tip]);
+    return !readGit(root, ["--literal-pathspecs", "diff", "--name-only", "-z", replay.targetHead, tip, "--", ...relevant]);
+  };
+  if (replay && (replay.basisHead !== head || ![replay.parent, replay.deliveryCommit, replay.targetHead].every(c => /^[a-f0-9]{40,64}$/.test(c)) ||
+      implementationSnapshotAtCommit(root, task, replay.parent)?.sources !== sources || !replayCurrent()))
+    throw Error("调票或提交已改变冻结输入，请重新核对原票取红范围和提交");
+  const beforeStatus = replay ? scopedStatus() : status(root);
   const scratchRoot = realpathSync(tmpdir());
   const scratch = mkdtempSync(path.join(scratchRoot, "lingflow-red-"));
   const cleanup = () => {
@@ -120,7 +193,8 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
   try {
     const snapshot = path.join(scratch, "project");
     mkdirSync(snapshot);
-    const rows = readGit(root, ["ls-tree", "-r", "-l", "-z", head, "--"]).split("\0").filter(Boolean);
+    const treeHead = replay?.targetHead ?? head;
+    const rows = readGit(root, ["ls-tree", "-r", "-l", "-z", treeHead, "--"]).split("\0").filter(Boolean);
     const entries = rows.map(row => {
       const match = /^100(644|755) blob ([a-f0-9]+) +([0-9]+)\t([^\r\n]+)$/.exec(row);
       if (!match || scopePaths([match[4]])[0] !== match[4] || /(?:^|\/)[^/]*[. ](?:\/|$)/.test(match[4]))
@@ -128,8 +202,25 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
       return { path: match[4], blob: match[2], size: Number(match[3]), mode: Number.parseInt(match[1], 8) };
     });
     const tracked = new Map(entries.map(file => [file.path, file.blob]));
-    materializeTree(root, snapshot, entries, checkBudget);
-    const packages = ["", ...[...tracked.keys()].filter(file => file.endsWith("/package.json")).map(file => path.dirname(file))];
+    materializeTree(root, snapshot, replay ? entries.filter(file => !coversPath(rawPaths, file.path)) : entries, checkBudget);
+    const projected = replay ? replayInSnapshot(root, snapshot, replay, writes, rawPaths, tracked, checkBudget) : {};
+    const shared = new Map();
+    for (const input of redSnapshot.sharedInputs ?? []) {
+      checkBudget();
+      if (overlaps([input.file], writes)) throw Error("交付的只读输入与取红写集冲突：" + input.file);
+      const bytes = sharedInputBytes(root, input);
+      const target = path.join(snapshot, input.file);
+      if (bytes === null) {
+        if (existsSync(target)) unlinkSync(target);
+      } else {
+        mkdirSync(path.dirname(target), { recursive: true });
+        writeFileSync(target, bytes);
+      }
+      shared.set(input.file, input.sha256);
+    }
+    const files = new Set([...tracked.keys(), ...shared.keys(), ...job.files]);
+    const packages = ["", ...[...files].filter(file => file.endsWith("/package.json") &&
+      (shared.has(file) ? shared.get(file) !== null : tracked.has(file))).map(file => path.dirname(file))];
     const builds = workspaceBuilds(root, snapshot, packages, job.check, rawPaths);
     const conflictingOutputs = builds.flatMap(step => step.outputs).filter(output => overlaps([output], job.files));
     if (conflictingOutputs.length)
@@ -137,24 +228,26 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
     preflight(builds);
 
     const restoredFiles = [];
-    const observed = {};
-    for (const file of new Set([...tracked.keys(), ...job.files])) {
-      if (coversPath(rawPaths, file) || !coversPath(job.files, file)) continue;
+    const observed = Object.create(null);
+    for (const file of files) {
+      if (coversPath(rawPaths, file) || !shared.has(file) && !coversPath(job.files, file)) continue;
       checkBudget();
       const from = path.join(root, file), to = path.join(snapshot, file);
       if (existsSync(to) && lstatSync(to).isDirectory()) continue;
       const bytes = existsSync(to) ? readFileSync(to) : null;
       const blob = bytes && createHash(head.length === 64 ? "sha256" : "sha1")
         .update("blob " + bytes.length + "\0").update(bytes).digest("hex");
-      if ((tracked.get(file) ?? null) !== blob) throw Error("隔离取红输入与提交字节不符：" + file);
       const before = existsSync(from) && lstatSync(from).isFile() ? sha256(readFileSync(from)) : null;
       const after = bytes ? sha256(bytes) : null;
+      const expected = shared.has(file) ? shared.get(file) : Object.hasOwn(projected, file) ? projected[file] : undefined;
+      if (expected !== undefined ? expected !== after : (tracked.get(file) ?? null) !== blob)
+        throw Error("隔离取红输入与冻结字节不符：" + file);
       observed[file] = after;
       if (before !== after) restoredFiles.push({ path: file, before, after });
     }
 
-    const task = { writes, verification: { testWrites: rawPaths } };
-    if (implementationFingerprint(realpathSync(snapshot), task, job.fingerprintEol).sources !== sources)
+    const actualSources = implementationFingerprint(realpathSync(snapshot), task, job.fingerprintEol).sources;
+    if (!replay && actualSources !== sources)
       throw Error("隔离取红提交与冻结的实现写集指纹不符");
     for (const file of rawPaths) {
       checkBudget();
@@ -173,16 +266,27 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
         root, snapshot, checkBudget);
     }
     const executionRoot = realpathSync(snapshot);
+    const rawProof = () => fingerprint(executionRoot, rawPaths, [], undefined, { eol: "raw" });
+    if (replay && rawProof() !== job.redTestProof) throw Error("隔离测试字节与本次冻结测试不符");
+    const witness = replay?.witnesses[job.check.id];
+    const witnessTestProof = witness && fingerprint(executionRoot, witness.testPaths, [], undefined, { eol: "raw" });
     const readObserved = () => Object.fromEntries(Object.keys(observed).map(file => {
       const target = path.join(executionRoot, file);
       if (!existsSync(target)) return [file, null];
       if (!lstatSync(target).isFile() || realpathSync(target) !== target) throw Error("隔离输入变成链接或非普通文件：" + file);
       return [file, sha256(readFileSync(target))];
     }));
-    return { root: executionRoot, cleanup, observed, restoredFiles,
+    return { root: executionRoot, cleanup, observed, restoredFiles, actualSources,
+      ...(replay && { witnessTestProof, replay: { targetHead: replay.targetHead, deliveryCommit: replay.deliveryCommit,
+        parent: replay.parent, patchSha256: replay.patchSha256, sources: actualSources, files: projected } }),
       workspaceBuilds: builds,
-      inputsIntact: () => JSON.stringify(readObserved()) === JSON.stringify(observed),
-      statusIntact: () => status(root) === beforeStatus };
+      inputsIntact: () => (!replay || rawProof() === job.redTestProof &&
+        implementationFingerprint(executionRoot, task, job.fingerprintEol).sources === actualSources) &&
+        JSON.stringify(readObserved()) === JSON.stringify(observed),
+      statusIntact: () => {
+        for (const input of redSnapshot.sharedInputs ?? []) sharedInputBytes(root, input);
+        return replay ? replayCurrent() && scopedStatus() === beforeStatus : status(root) === beforeStatus;
+      } };
   } catch (error) {
     cleanup();
     throw error;

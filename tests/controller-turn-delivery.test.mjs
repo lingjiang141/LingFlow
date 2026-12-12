@@ -15,8 +15,8 @@ async function setup(t) {
     session: { snapshotEvents: () => events } };
   const observe = createDshTelemetry({ on: (name, listener) => listeners.set(name, listener) });
   let now = Date.now();
-  const emit = (type, turn) => {
-    const event = { type, time: ++now, seq: events.length + 1, data: { turn, reason: { kind: "completed" } } };
+  const emit = (type, turn, reason = { kind: "completed" }) => {
+    const event = { type, time: ++now, seq: events.length + 1, data: { turn, reason } };
     events.push(event);
     listeners.get("session/event")(agent.session, event);
   };
@@ -39,6 +39,89 @@ async function setup(t) {
   return { ...f, role, agent, emit, notice, heartbeat, relayOptions, prompts, observe,
     advance: ms => { now += ms; } };
 }
+
+test("a malformed tool call reported by the existing DSH bridge resumes the original controller chat once", async t => {
+  const f = await setup(t);
+  const reason = { kind: "error", error: { code: "MALFORMED_RESPONSE",
+    message: 'Tool call "lingflow_team": Expected comma\n\nReceived arguments:\n{"args": "{}, "command": "diagnoseTask"}' } };
+  f.emit("turn/start", 269);
+  f.emit("turn/end", 269, reason);
+  f.agent.jobs = 1;
+  for (let i = 0; i < 5; i++) { assert.deepEqual(f.heartbeat(), []); f.advance(10000); }
+  f.agent.jobs = 0;
+  const [wake] = f.heartbeat();
+  assert.ok(wake, "a terminal JSON error needs a recovery delivery even when no controller ticket exists");
+  assert.match(wake.text, /MALFORMED_RESPONSE/);
+  assert.match(wake.text, /operationId/);
+  const relay = createRelay(f.relayOptions);
+  await relay.accept([wake]);
+  await relay.accept([wake]);
+  assert.equal(f.prompts.length, 1);
+  const inbox = f.call("Lead", "inbox");
+  const notice = inbox.notices.find(item => item.key.startsWith("patrol-resume:"));
+  assert.match(notice.summary, /operation/);
+  assert.ok(!JSON.stringify(notice).includes("Received arguments"));
+  for (let i = 0; i < 15; i++) { f.advance(10000); assert.deepEqual(f.heartbeat(), []); }
+  f.emit("turn/start", 270);
+  f.emit("turn/end", 270, { kind: "aborted", reason: { kind: "user" } });
+  f.advance(10000);
+  assert.deepEqual(f.heartbeat(), []);
+});
+
+for (const priorState of ["pending", "failed"]) test(`a newer turn retires a ${priorState} malformed-call wake and repeated failures hit the patrol limit`, async t => {
+  const f = await setup(t);
+  const fail = turn => {
+    f.emit("turn/start", turn);
+    f.emit("turn/end", turn, { kind: "error", error: { code: "MALFORMED_RESPONSE" } });
+    return f.heartbeat();
+  };
+  const tick = () => { f.advance(10000); return f.heartbeat(); };
+  assert.deepEqual(fail(269), []);
+  for (let i = 0; i < 2; i++) assert.deepEqual(tick(), []);
+  const [first] = tick();
+  const valid = wake => f.wf.validWake(wake.id, f.agent.id, wake.generation).valid;
+  assert.equal(valid(first), true);
+  if (priorState === "failed") {
+    f.store.change(s => Object.assign(s.wakes.find(wake => wake.id === first.id), { state: "failed", failedNoticeIds: first.payloadNoticeIds }));
+    assert.deepEqual(f.heartbeat(), []);
+    assert.equal(f.store.read().roles.find(item => item.id === f.role.id).patrolStatus.state, "delivery-failed");
+  }
+  assert.deepEqual(fail(270), []);
+  assert.equal(valid(first), false);
+  for (let i = 0; i < 11; i++) assert.deepEqual(tick(), []);
+  const [second] = tick();
+  assert.ok(second);
+  assert.ok(!second.payloadNoticeIds.some(id => first.payloadNoticeIds.includes(id)));
+  const inbox = f.call("Lead", "inbox");
+  assert.ok(inbox.notices.some(notice => second.payloadNoticeIds.includes(notice.id)));
+  assert.ok(!inbox.notices.some(notice => first.payloadNoticeIds.includes(notice.id)));
+  assert.deepEqual(fail(271), []);
+  for (let i = 0; i < 13; i++) assert.deepEqual(tick(), []);
+  assert.equal(f.store.read().roles.find(item => item.id === f.role.id).patrolStatus.state, "retry-limit");
+  assert.equal(f.store.read().notices.filter(item => item.roleId === f.role.id && item.key.startsWith("patrol-resume:malformed:")).length, 2);
+});
+
+test("malformed-call patrol wakes the assigned member, respects opt-out and leaves permanent failures for inspection", async t => {
+  const f = await fixture(t);
+  f.call("Dev", "inbox");
+  const start = Date.now();
+  const tick = elapsed => f.wf.heartbeat(f.roles.map(role => ({
+    id: role.name, state: "idle", pending: 0, jobs: 0,
+    telemetry: { activityAt: start, turn: { id: "failure-" + role.name, startedAt: start, endedAt: start, outcome: "failed",
+      code: role.kind === "controller" ? "AUTH" : "MALFORMED_RESPONSE" } },
+  })), start + elapsed).deliveries;
+  for (const elapsed of [0, 10000, 20000]) assert.deepEqual(tick(elapsed), []);
+  const [wake] = tick(30000);
+  assert.equal(wake.sessionId, "Dev");
+  assert.match(wake.text, /operationId/);
+  const state = f.store.read();
+  assert.equal(state.notices.find(n => wake.payloadNoticeIds.includes(n.id)).taskId, f.taskId);
+  assert.equal(state.roles.find(r => r.kind === "reviewer").patrolStatus.state, "idle");
+  assert.equal(state.roles.find(r => r.kind === "controller").patrolStatus.state, "error");
+  f.call("ui", "setAutoPatrol", { projectId: f.roles[0].projectId, enabled: false });
+  assert.equal(f.wf.validWake(wake.id, "Dev", wake.generation).valid, false);
+  assert.deepEqual(tick(40000), []);
+});
 
 test("controller returns accumulate across a turn and compaction, then queue once on the matched end", async t => {
   const f = await setup(t);

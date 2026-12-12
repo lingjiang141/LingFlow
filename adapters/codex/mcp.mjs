@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { request } from "node:http";
 import { createInterface } from "node:readline";
 import { readConfig } from "../../src/config.mjs";
-import { threadIdPattern } from "./rpc.mjs";
+import { keepAliveMs, standbyMs, threadIdPattern } from "./protocol.mjs";
 
 const [dataDir] = process.argv.slice(2);
 const desktop = {
@@ -53,15 +54,44 @@ function identity(meta) {
   return sessionId;
 }
 
-const attach = () => api("attach", desktop);
-if (desktop.pipe) {
-  void attach().catch(() => {});
-  setInterval(() => void attach().catch(() => {}), 6000).unref();
+// Keep a single outstanding registration. The server can hold it in standby
+// until a member is enabled. Idle MCP processes never need to load fetch.
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let registration, retry, stopped = false;
+function reconnect() {
+  registration = undefined;
+  if (!stopped) {
+    retry = setTimeout(register, keepAliveMs);
+    retry.unref();
+  }
 }
+
+function register() {
+  try {
+    const { port, bridgeToken } = readConfig(dataDir);
+    const req = request({
+      host: "127.0.0.1", port, path: "/api/bridge/codex/attach", method: "POST", agent: false,
+      headers: { Authorization: "Bearer " + bridgeToken, "Content-Type": "application/json" },
+    }, response => response.resume());
+    registration = req;
+    req.once("error", () => {}).once("close", reconnect);
+    req.setTimeout(standbyMs + 5000, () => req.destroy());
+    req.end(JSON.stringify({ ...desktop, waitForEnable: true }));
+  } catch {
+    if (registration) registration.destroy();
+    else reconnect();
+  }
+}
+lines.once("close", () => {
+  stopped = true;
+  clearTimeout(retry);
+  registration?.destroy();
+});
+if (desktop.pipe) register();
 
 async function toolCall({ name, arguments: args = {}, _meta: meta }) {
   const input = { pipe: desktop.pipe, sessionId: identity(meta) };
-  await attach();
+  await api("attach", desktop);
   if (name === "lingflow_connect") {
     if (args.roleId) {
       const request = await api("request", { ...input, roleId: args.roleId });
@@ -78,7 +108,7 @@ async function toolCall({ name, arguments: args = {}, _meta: meta }) {
 }
 
 const reply = (id, response) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...response }) + "\n");
-createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => {
+lines.on("line", line => {
   let message;
   try { message = JSON.parse(line); } catch { return; }
   if (!message || !Object.hasOwn(message, "id")) return;

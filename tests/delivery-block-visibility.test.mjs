@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fixture } from "./helpers/evidence-fixture.mjs";
-import { selectWakeNotices } from "../src/controller-notices.mjs";
 
 const dev = f => f.roles.find(role => role.name === "Dev");
 const message = f => f.call("Lead", "message", { roleId: dev(f).id, text: "请查看原票的更新" });
@@ -34,7 +33,7 @@ test("a direct message exposes queued delivery and blocked reasons", async t => 
   assert.equal(message(f).delivery.state, "queued");
 });
 
-test("a long open turn exposes an overdue message, a single alert and automatic delivery after idle", async t => {
+test("an active turn exposes overdue mail in diagnostics without inserting it into a business wake", async t => {
   const f = await fixture(t);
   const now = Date.now();
   const turn = { id: "busy-turn", startedAt: now - 33000, outcome: "running" };
@@ -49,31 +48,102 @@ test("a long open turn exposes an overdue message, a single alert and automatic 
   assert.equal(f.call("Lead", "inspect", { taskId: f.taskId }).deliveryState, "blocked-busy");
   const state = f.store.read();
   const alerts = state.notices.filter(notice => notice.key.startsWith("turn-stale:"));
-  assert.equal(alerts.length, 1);
+  assert.equal(alerts.length, 0);
   const lead = state.roles.find(role => role.name === "Lead");
-  const selection = selectWakeNotices(state, lead, alerts);
-  assert.equal(selection.actionable, false);
-  assert.equal(selection.diagnostics[0].critical, false);
-  assert.equal(selection.diagnostics[0].actionable, false);
   const q = f.call("Dev", "question", { taskId: f.taskId, text: "这条原票需要主控判断" });
   const [business] = heartbeat(f, { state: "running", telemetry: { turn } }, now + 3).deliveries.filter(item => item.roleId === lead.id);
   assert.match(business.text, /成员提问/);
-  assert.match(business.text, /成员回合超时（可自愈）/);
-  assert.ok(!business.payloadNoticeIds.includes(alerts[0].id));
+  assert.doesNotMatch(business.text, /成员回合超时/);
   assert.ok(f.call("Lead", "inbox").notices.some(notice => notice.key === "question:" + q.questionId));
   const idleAt = Date.now();
   const idle = heartbeat(f, { telemetry: { turn: { ...turn, endedAt: idleAt, outcome: "ended" } } }, idleAt);
   const wake = idle.deliveries.find(item => item.noticeIds.includes(sent.delivery.noticeId));
   assert.ok(wake);
   assert.ok(!idle.deliveries.some(item => item.roleId === lead.id));
-  const recovered = f.store.read();
-  assert.deepEqual(selectWakeNotices(recovered, lead, alerts).suppressedNotices,
-    [{ id: alerts[0].id, reason: "resolved" }]);
   f.wf.acknowledge(wake.id, "Dev", "dsh", { generation: wake.generation });
   assert.equal(roleStatus(f).deliveryBlock, undefined);
   assert.equal(f.call("Lead", "messages", { messageId: sent.messageId }).delivery.state, "handed-off");
   assert.equal(f.call("Dev", "inbox").messages.find(item => item.id === sent.messageId).text, "请查看原票的更新");
   assert.equal(f.call("Lead", "messages", { messageId: sent.messageId }).delivery.state, "read");
+});
+
+test("background work stays visible without alerting the controller, and a completed turn releases the message", async t => {
+  const f = await fixture(t);
+  f.call("Dev", "inbox");
+  f.call("Lead", "inbox");
+  const now = Date.now(), turn = { id: "long", startedAt: now - 200000 };
+  const sent = message(f);
+  f.store.change(s => { s.notices.find(n => n.id === sent.delivery.noticeId).at = now - 180000; });
+  for (let i = 0; i < 3; i++) {
+    assert.ok(!heartbeat(f, { state: "running", jobs: 1, telemetry: { turn } }, now + i).deliveries.length);
+  }
+  const blocked = roleStatus(f).deliveryBlock;
+  assert.ok(blocked.waitedMs >= 180000);
+  assert.ok(blocked.blockedHeartbeats >= 3);
+  assert.ok(!f.store.read().notices.some(n => n.key.startsWith("turn-stale:")));
+  const ended = heartbeat(f, { telemetry: { turn: { ...turn, outcome: "ended" } } }, now + 4);
+  const wake = ended.deliveries.find(w => w.sessionId === "Dev");
+  assert.ok(wake?.payloadNoticeIds.includes(sent.delivery.noticeId));
+  heartbeat(f, { telemetry: { turn } }, now + 5);
+  assert.equal(f.wf.validWake(wake.id, "Dev", wake.generation).valid, true, "an old sample cannot reopen this turn");
+  assert.equal(roleStatus(f).wakeHealth.stuck, 0);
+});
+
+test("a literal stop command expires after yielding, while an independent message still reaches the member", async t => {
+  const f = await fixture(t);
+  f.call("Dev", "inbox");
+  const to = { roleId: dev(f).id };
+  const stop = f.call("Lead", "message", { ...to, text: '请执行：`yieldForSchedule ' + JSON.stringify({ taskId: f.taskId, reason: "停写核对" }) + '`' });
+  const other = message(f);
+  const first = heartbeat(f, {}).deliveries.find(w => w.sessionId === "Dev");
+  assert.ok(first.payloadNoticeIds.includes(stop.delivery.noticeId));
+  f.call("Dev", "yieldForSchedule", { taskId: f.taskId, reason: "已停写" });
+  assert.equal(f.wf.validWake(first.id, "Dev", first.generation).valid, false);
+  const next = heartbeat(f, {}).deliveries.find(w => w.sessionId === "Dev");
+  assert.deepEqual(next.payloadNoticeIds, [other.delivery.noticeId]);
+  assert.equal(f.call("Lead", "messages", { messageId: stop.messageId }).delivery.state, "expired");
+  assert.deepEqual(f.call("Dev", "inbox").messages.map(m => m.id), [other.messageId]);
+  heartbeat(f, {});
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM events WHERE kind='notice.expired' AND json_extract(data,'$.noticeId')=?").get(stop.delivery.noticeId).n, 1);
+});
+
+test("only explicit supersession and exact recipient reads retire independent messages", async t => {
+  const f = await fixture(t);
+  f.call("Dev", "inbox");
+  const to = { roleId: dev(f).id };
+  const first = f.call("Lead", "message", { ...to, taskId: f.taskId, text: "旧安排" });
+  const other = message(f);
+  const replacement = f.call("Lead", "message", { ...to, taskId: f.taskId, text: "新安排", supersedesMessageId: first.messageId });
+  assert.equal(f.call("Lead", "messages", { messageId: first.messageId }).delivery.reason, "message-replaced");
+  const lookup = { messageId: other.messageId };
+  f.call("Lead", "messages", lookup);
+  f.call("Dev", "messages");
+  const firstWake = heartbeat(f, {}).deliveries.find(w => w.sessionId === "Dev");
+  assert.deepEqual(firstWake.payloadNoticeIds, [other.delivery.noticeId, replacement.delivery.noticeId]);
+  assert.equal(f.call("Dev", "messages", lookup).text, "请查看原票的更新");
+  assert.equal(f.call("Lead", "messages", lookup).delivery.state, "read");
+  assert.equal(f.wf.validWake(firstWake.id, "Dev", firstWake.generation).valid, false);
+  assert.deepEqual(heartbeat(f, {}).deliveries.find(w => w.sessionId === "Dev").payloadNoticeIds, [replacement.delivery.noticeId]);
+  f.store.change(s => { s.tasks.find(task => task.id === f.taskId).scheduleVersion = 2; });
+  assert.ok(!heartbeat(f, {}).deliveries.some(w => w.sessionId === "Dev"));
+  assert.equal(f.call("Lead", "messages", { messageId: replacement.messageId }).delivery.reason, "schedule-changed");
+});
+
+test("legacy stop mail cannot bind itself to a later assignment after a committed-work rebind", async t => {
+  const f = await fixture(t);
+  f.call("Dev", "inbox");
+  const stop = f.call("Lead", "message", { roleId: dev(f).id, text: '请执行：`yieldForSchedule ' + JSON.stringify({ taskId: f.taskId }) + '`' });
+  f.store.change(s => {
+    const n = s.notices.find(n => n.id === stop.delivery.noticeId);
+    delete n.assignment;
+    n.taskId = null;
+    const task = s.tasks.find(t => t.id === f.taskId);
+    task.scheduleHistory = [{ at: n.at + 1, previous: { writes: task.writes }, rebind: { from: "before", to: "after" } }];
+    task.scheduleVersion = 1;
+    task.state = "rework";
+  });
+  assert.ok(!heartbeat(f, {}).deliveries.some(w => w.sessionId === "Dev"));
+  assert.equal(f.call("Lead", "messages", { messageId: stop.messageId }).delivery.reason, "schedule-changed");
 });
 
 test("a stop reaches the member's running turn and requires the member's receipt", async t => {

@@ -2,8 +2,9 @@ import { chooseIdle, playbackFrame } from "./animation-policy.js";
 import { subjectBounds } from "./subject-scale.js";
 
 // Find the union of alpha bounds over every frame, so props are not cropped.
-function cropBounds(bitmap, animation) {
-  const scale = 4, fw = Math.ceil(animation.frameWidth / scale), fh = Math.ceil(animation.frameHeight / scale);
+function cropBounds(bitmap, animation, source) {
+  const fw = Math.ceil(source.frameWidth / 4), fh = Math.ceil(source.frameHeight / 4);
+  const sx = animation.frameWidth / fw, sy = animation.frameHeight / fh;
   const scratch = document.createElement("canvas");
   scratch.width = fw * animation.columns; scratch.height = fh * animation.rows;
   const context = scratch.getContext("2d", { willReadFrequently: true });
@@ -19,10 +20,19 @@ function cropBounds(bitmap, animation) {
   }
   scratch.width = scratch.height = 1;
   if (right <= left) return { x: 0, y: 0, width: animation.frameWidth, height: animation.frameHeight };
-  const x = Math.max(0, left * scale - 8), y = Math.max(0, top * scale - 8);
-  return { x, y, width: Math.min(animation.frameWidth, (right + 1) * scale + 8) - x,
-    height: Math.min(animation.frameHeight, (bottom + 1) * scale + 8) - y,
-    subject: { centerX: subject.centerX * scale, bottom: subject.bottom * scale, height: subject.height * scale } };
+  const x = Math.max(0, (left - 2) * sx), y = Math.max(0, (top - 2) * sy);
+  return { x, y, width: Math.min(animation.frameWidth, (right + 3) * sx) - x,
+    height: Math.min(animation.frameHeight, (bottom + 3) * sy) - y,
+    subject: { centerX: subject.centerX * sx, bottom: subject.bottom * sy, height: subject.height * sy } };
+}
+
+// The sprite occupies a 170 CSS pixel canvas. Keep transparent overscan and
+// whole frame boundaries, with at most 32 MiB per retained RGBA sheet on HiDPI.
+export function displayFrames(source, density) {
+  const pixels = source.frameWidth * source.frameHeight * source.columns * source.rows;
+  const scale = Math.min(1, 180 * density / source.frameHeight, Math.sqrt(32 * 1024 ** 2 / (4 * pixels)));
+  return { frameWidth: Math.max(1, Math.floor(source.frameWidth * scale)),
+    frameHeight: Math.max(1, Math.floor(source.frameHeight * scale)) };
 }
 
 export class PetAnimator {
@@ -39,9 +49,15 @@ export class PetAnimator {
   async load(character, animation, generation = this.generation) {
     const result = await this.api.image(character.id, animation.id);
     if (generation !== this.generation) throw Error("Animation request replaced");
-    const bitmap = await createImageBitmap(new Blob([result.bytes], { type: "image/webp" }));
+    const frames = displayFrames(animation, devicePixelRatio || 1);
+    const bitmap = await createImageBitmap(new Blob([result.bytes], { type: "image/webp" }), {
+      resizeWidth: frames.frameWidth * animation.columns, resizeHeight: frames.frameHeight * animation.rows, resizeQuality: "high",
+    });
     if (generation !== this.generation) { bitmap.close(); throw Error("Animation request replaced"); }
-    return { bitmap, animation, character: character.id, crop: cropBounds(bitmap, animation) };
+    const reference = animation.referenceHeight ?? character.referenceHeight;
+    const scaled = { ...animation, ...frames, referenceHeight: reference && reference * frames.frameHeight / animation.frameHeight };
+    try { return { bitmap, animation: scaled, character: character.id, crop: cropBounds(bitmap, scaled, animation) }; }
+    catch (error) { bitmap.close(); throw error; }
   }
   async setMode(characterId, viewing, mood = null) {
     const moodChanged = this.mood !== mood;
@@ -68,14 +84,16 @@ export class PetAnimator {
     }
   }
   prefetch(generation) {
-    if (this.viewing) return;
+    if (this.viewing || this.prefetching === generation) return;
+    this.prefetching = generation;
     const character = this.character;
     const target = chooseIdle(character, this.current.animation.id, Math.random, false, this.mood);
-    void this.load(character, target).catch(error => {
+    void this.load(character, target, generation).catch(error => {
       if (generation !== this.generation) throw error;
-      return this.load(character, chooseIdle(character, this.current?.animation.id, Math.random, true, this.mood));
+      return this.load(character, chooseIdle(character, this.current?.animation.id, Math.random, true, this.mood), generation);
     })
-      .then(next => { if (generation !== this.generation) next.bitmap.close(); else this.next = next; }).catch(() => {});
+      .then(next => { if (generation !== this.generation) next.bitmap.close(); else this.next = next; }).catch(() => {})
+      .finally(() => { if (this.prefetching === generation) this.prefetching = null; });
   }
   draw(generation) {
     if (generation !== this.generation || document.hidden) return;
@@ -93,7 +111,7 @@ export class PetAnimator {
       const context = this.canvas.getContext("2d"); context.setTransform(ratio, 0, 0, ratio, 0, 0); context.clearRect(0, 0, 184, 170);
       context.imageSmoothingEnabled = true; context.imageSmoothingQuality = "high";
       const subject = crop.subject ?? { centerX: crop.x + crop.width / 2, bottom: crop.y + crop.height, height: crop.height };
-      const scale = 128 / (animation.referenceHeight ?? this.character?.referenceHeight ?? subject.height);
+      const scale = 128 / (animation.referenceHeight ?? subject.height);
       const dx = 92 + (crop.x - subject.centerX) * scale;
       let dy = 162 + (crop.y - subject.bottom) * scale;
       const subjTop = dy + (subject.bottom - subject.height - crop.y) * scale;
@@ -104,6 +122,7 @@ export class PetAnimator {
         Math.floor(position.frame / animation.columns) * animation.frameHeight + crop.y, crop.width, crop.height,
         dx, dy, crop.width * scale, crop.height * scale);
       this.canvas.dataset.subjectHeight = String(Math.round(subject.height * scale));
+      this.canvas.dataset.bitmapBytes = String(bitmap.width * bitmap.height * 4);
       this.canvas.dataset.animation = animation.id;
       this.canvas.dataset.character = this.current.character;
       this.canvas.dataset.frame = String(position.frame);

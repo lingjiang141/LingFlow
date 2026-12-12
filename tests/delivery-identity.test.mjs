@@ -46,8 +46,9 @@ function summarize(f) {
   } });
 }
 
-async function commitNextTicket(f, file, contents, assertion) {
-  const requirement = f.call("Lead", "approve", { text: "A subsequent change", source: "approved" });
+async function commitNextTicket(f, file, contents, assertion, { sameRound = false } = {}) {
+  const requirementId = sameRound ? task(f).requirementId :
+    f.call("Lead", "approve", { text: "A subsequent change", source: "approved" }).id;
   const nextTest = "e2e/next-case.cjs";
   const checks = ["red", "green", "full", "independent"].map(stage => ({
     id: stage, stage, covers: ["AC1"],
@@ -58,7 +59,7 @@ async function commitNextTicket(f, file, contents, assertion) {
   // The test and controller probe have different entry points and resolve the same project file.
   f.wf.heartbeat(f.roles.map(role => ({ id: role.name, state: "idle", pending: 0, jobs: 0 })));
   const { tasks: [{ taskId }] } = f.call("Lead", "dispatchPlan", {
-    requirementId: requirement.id, sources: { spec: "spec.md", tickets: "tickets.md", attempts: "attempts.md" },
+    requirementId, sources: { spec: "spec.md", tickets: "tickets.md", attempts: "attempts.md" },
     tickets: [{ key: "NEXT", developerId: f.roles.find(role => role.kind === "developer").id,
       title: "Later change", description: "Verify the later change", risk: "medium", writes: [file, nextTest], reads: [],
       verification: { testWrites: [nextTest], checks, acceptance: [{ id: "AC1", text: "Later behavior" }] } }],
@@ -67,9 +68,14 @@ async function commitNextTicket(f, file, contents, assertion) {
   assert.equal((await f.run("red", false, "Dev", taskId)).state, "passed");
   f.put(file, contents);
   for (const check of ["green", "full"]) assert.equal((await f.run(check, false, "Dev", taskId)).state, "passed");
-  f.call("Dev", "report", { taskId, summary: "later delivery", dimensions });
+  const { candidate } = f.call("Dev", "report", { taskId, summary: "later delivery", dimensions });
   assert.equal((await f.run("independent", false, "Lead", taskId)).state, "passed");
+  if (sameRound) f.call("Lead", "summarize", { taskId, instructions: "Try the peer delivery", decision: {
+    candidate, limits: "isolated fixture", dimensions: reviewedDimensions("independent"),
+    acceptance: [{ id: "AC1", evidence: "verified", checkIds: ["independent"] }],
+  } });
   commit(f, file, nextTest);
+  return taskId;
 }
 
 test("a committed external check input invalidates its receipt without changing the delivered candidate", async t => {
@@ -145,6 +151,47 @@ for (const explicitInput of [false, true]) {
     assert.equal(f.call("ui", "closeRound", { requirementId: original.requirementId, reviewId: review.reviewId, evidence: "已试用" }).state, "accepted");
   });
 }
+
+test("same-round acceptance reuses unchanged checks when the peer commit precedes the reader's own commit", async t => {
+  const f = await deliver(t, { reads: [input] });
+  summarize(f);
+  const original = task(f);
+  const round = () => f.call("Lead", "roundAcceptance", { requirementId: original.requirementId });
+  const peerId = await commitNextTicket(f, input, "new",
+    "require('node:assert/strict').equal(require('node:fs').readFileSync('external.txt','utf8'),'new');", { sameRound: true });
+  const peerHead = f.call("Lead", "describeDrift", { taskId: f.taskId }).to;
+  commit(f, implementation, testFile);
+  f.store.change(state => {
+    state.tasks.find(item => item.id === f.taskId).resources = ["port:4174"];
+    state.tasks.push({ id: "other-round-active", projectId: original.projectId, state: "assigned",
+      resources: ["port:4174"], writes: [], reads: [], readScopeKnown: true });
+  });
+  const diagnosis = diagnose(f);
+  assert.equal(diagnosis.nextAction?.command, "confirmCommit", diagnosis.reason);
+  assert.notEqual(diagnosis.deliveryCommit, peerHead);
+  assert.equal(diagnosis.readDeliveries[0].taskId, peerId);
+  assert.equal(diagnosis.readDeliveries[0].commit, peerHead);
+  assert.equal(f.store.read().tasks.find(item => item.id === peerId).state, "trial");
+  assert.deepEqual(diagnosis.rerunChecks, []);
+  assert.deepEqual(round().skipped[0].nextAction.args, diagnosis.nextAction.args);
+  const snapshot = structuredClone(f.store.read());
+  const lead = snapshot.roles.find(role => role.kind === "controller");
+  f.wf.runRecovery(snapshot, lead, { command: "rework", args: {
+    taskId: peerId, reason: "补验来源票的完整检查", evidence: ["full"],
+  } }, true);
+  assert.equal(snapshot.tasks.find(item => item.id === peerId).candidate, null);
+  assert.equal(f.wf.runRecovery(snapshot, lead, diagnosis.nextAction, true).state, "applied");
+  snapshot.checkJobs.find(job => job.taskId === peerId && job.check.id === "full").receipt.outputHash = "damaged";
+  assert.throws(() => f.wf.runRecovery(snapshot, lead, diagnosis.nextAction, true), /工作树、交付证据或只读范围|提交触及只读输入/);
+  const confirmed = f.call("Lead", "confirmCommit", diagnosis.nextAction.args);
+  assert.deepEqual(confirmed.preservedChecks, original.deliveryVerification.checks.map(item => item.jobId));
+  assert.equal(task(f).state, "trial");
+  const review = round();
+  assert.equal(review.state, "ready");
+  assert.deepEqual(review.steps.map(item => item.taskId), [f.taskId, peerId]);
+  assert.equal(f.call("ui", "closeRound", { requirementId: original.requirementId,
+    reviewId: review.reviewId, evidence: "已集中试用" }).state, "accepted");
+});
 
 test("a historical delivery can be accepted after subsequent commits replace its writes", async t => {
   const f = await deliver(t);

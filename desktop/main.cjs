@@ -1,15 +1,20 @@
-const { app, BrowserWindow, dialog } = require("electron");
-const { installDesktopLifecycle, restoreWindow } = require("./lifecycle.cjs");
+const { app, BrowserWindow, dialog, ipcMain } = require("electron");
+const { installDesktopLifecycle } = require("./lifecycle.cjs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { existsSync, mkdirSync, writeFileSync } = require("node:fs");
+const { once } = require("node:events");
 const dataDir =
   process.env.LINGFLOW_DATA_DIR ||
   path.join(process.env.LOCALAPPDATA || app.getPath("appData"), "LingFlow");
 app.setName("LingFlow");
 app.setPath("userData", path.join(dataDir, "desktop"));
 const locked = app.requestSingleInstanceLock();
-let mainWindow, runtime;
+let mainWindow, runtime, lifecycle;
+function workbenchRequest(event) {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame)
+    throw Error("无效工作台窗口");
+}
 async function captureSmokePage(window, file, errors) {
   try {
     const image = await window.webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
@@ -23,14 +28,11 @@ async function captureSmokePage(window, file, errors) {
 if (!locked) app.quit();
 else {
   app.on("second-instance", () => {
-    restoreWindow(mainWindow);
+    lifecycle?.openWorkbench();
   });
   app
     .whenReady()
     .then(async () => {
-      const { startServer } = await import(
-        pathToFileURL(path.join(__dirname, "../src/server.mjs"))
-      );
       const pickProjectDirectory = async () => {
         const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
           title: "选择项目目录",
@@ -38,55 +40,46 @@ else {
         });
         return canceled ? null : filePaths[0];
       };
-      // Prefer hosting: the window can then offer the native directory picker.
-      // When the sidebar panel already owns the service, attach to it instead of
-      // failing on the port - both entrances must share one workflow loop.
-      try {
-        runtime = await startServer({
-          dataDir,
-          port: process.env.LINGFLOW_SMOKE_DIR ? 0 : undefined,
-          pickProjectDirectory,
-        });
-      } catch (error) {
-        if (error?.code !== "EADDRINUSE") throw error;
+      if (process.env.LINGFLOW_SMOKE_DIR) {
+        const { startServer } = await import(pathToFileURL(path.join(__dirname, "../src/server.mjs")));
+        runtime = await startServer({ dataDir, port: 0, pickProjectDirectory });
+      } else {
         const { ensureService } = await import(
           pathToFileURL(path.join(__dirname, "../src/instance.mjs"))
         );
-        const service = await ensureService({ dataDir });
-        runtime = {
-          port: service.port,
-          uiToken: service.uiToken,
-          attached: true,
-          close: async () => {},
-        };
+        runtime = await ensureService({ dataDir, owner: "desktop" });
       }
-      mainWindow = new BrowserWindow({
-        width: 1360,
-        height: 900,
-        minWidth: 420,
-        minHeight: 340,
-        title: "LingFlow",
-        icon: path.join(__dirname, "tray.ico"),
-        backgroundColor: "#10141d",
-        autoHideMenuBar: true,
-        webPreferences: {
-          preload: path.join(__dirname, "selection-preload.cjs"),
-          nodeIntegration: false,
-          contextIsolation: true,
-          sandbox: true,
-        },
-      });
-      const lifecycle = installDesktopLifecycle(mainWindow, runtime);
-      mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-      mainWindow.webContents.on("will-navigate", (event) =>
-        event.preventDefault(),
-      );
-      mainWindow.webContents.session.setPermissionRequestHandler(
-        (_web, _permission, callback) => callback(false),
-      );
-      await mainWindow.loadURL(
-        `http://127.0.0.1:${runtime.port}/#${runtime.uiToken}`,
-      );
+      ipcMain.handle("lingflow-desktop:directory", event => { workbenchRequest(event); return pickProjectDirectory(); });
+      ipcMain.handle("lingflow-desktop:selection", event => { workbenchRequest(event); return lifecycle.pet.selection; });
+      let ready;
+      function createWorkbench() {
+        mainWindow = new BrowserWindow({
+          width: 1360,
+          height: 900,
+          minWidth: 420,
+          minHeight: 340,
+          title: "LingFlow",
+          icon: path.join(__dirname, "tray.ico"),
+          backgroundColor: "#10141d",
+          autoHideMenuBar: true,
+          webPreferences: {
+            preload: path.join(__dirname, "selection-preload.cjs"),
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+          },
+        });
+        mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+        mainWindow.webContents.on("will-navigate", event => event.preventDefault());
+        mainWindow.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
+        ready = mainWindow.loadURL(`http://127.0.0.1:${runtime.port}/#${runtime.uiToken}`);
+        // A user may close a newly reopened workbench before navigation completes.
+        const opening = mainWindow;
+        ready.catch(error => { if (!opening.isDestroyed()) console.error("LingFlow 工作台加载失败", error.message); });
+        return mainWindow;
+      }
+      lifecycle = installDesktopLifecycle(createWorkbench, runtime);
+      await ready;
       if (process.env.LINGFLOW_SMOKE_DIR) {
         const target = process.env.LINGFLOW_SMOKE_DIR;
         const screenshotErrors = [];
@@ -253,13 +246,18 @@ else {
         );
         page.projectDirectoryRetained = existsSync(fixture);
         if (lifecycle.tray) {
+          page.petInitiallyAbsent = !lifecycle.pet.window;
+          await lifecycle.pet.show();
           const contentsId = mainWindow.webContents.id;
+          const released = once(mainWindow, "closed");
           mainWindow.close();
-          page.trayHidden = !mainWindow.isDestroyed() && !mainWindow.isVisible() && !lifecycle.tray.isDestroyed();
+          await released;
+          page.workbenchReleased = mainWindow.isDestroyed() && lifecycle.pet.window.isVisible() && !lifecycle.tray.isDestroyed();
           const health = await fetch("http://127.0.0.1:" + runtime.port + "/api/ui/hello");
           page.serviceWhileHidden = health.ok && (await health.json()).app === "lingflow";
           lifecycle.tray.emit("click");
-          page.trayRestored = mainWindow.isVisible() && mainWindow.webContents.id === contentsId;
+          await ready;
+          page.trayRestored = mainWindow.isVisible() && mainWindow.webContents.id !== contentsId;
           mainWindow.minimize();
           page.trayMinimized = mainWindow.isMinimized();
           lifecycle.menu.getMenuItemById("open").click();

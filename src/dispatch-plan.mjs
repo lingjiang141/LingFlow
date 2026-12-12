@@ -5,7 +5,7 @@ import { findRecord as find, requireText as text, requireValue as need } from ".
 import { coversPath, overlaps, scopePaths } from "./files.mjs";
 import { parseHiveTicket, splitHiveTickets, substituteTicket } from "./hive-plan.mjs";
 import { invalidPlan, planSchema, unknownFields, violation } from "./plan-schema.mjs";
-import { planningResourceWarnings, recommendDevelopers } from "./plan-scheduling.mjs";
+import { plannedBatchCandidates, planningResourceWarnings, recommendDevelopers } from "./plan-scheduling.mjs";
 import { assertTicketContract, readTicketChecks, readTicketContracts } from "./planning-contract.mjs";
 import { cumulativeCheck, key, list, planSources, readGit, readVerification, verify } from "./quality.mjs";
 import { freezeRiskItems } from "./review-contract.mjs";
@@ -14,6 +14,11 @@ import { relatedTestWarnings } from "./test-scope-hints.mjs";
 
 const checkReadPaths = (verification) => verification?.checks.flatMap(check => [...check.inputs, ...(check.requiredArtifacts ?? [])]) ?? [];
 export const readsFor = (task) => [...task.reads, ...checkReadPaths(task.verification)];
+export function currentSharedInputs(task) {
+  if (!task.sharedInputs?.length) return [];
+  const reads = readsFor(task);
+  return task.sharedInputs.filter(({ file }) => coversPath(reads, file) && !overlaps(task.writes, [file]));
+}
 export const verificationMode = (task) => task.verification ? "frozen" : task.readOnly ? "read-only" : "missing-contract";
 
 export function dispatchReadOnlyTask(state, role, args) {
@@ -225,7 +230,7 @@ export function planIntake(state, role, args) {
 
   const projectPlanned = state.plannedTickets.filter(item => item.projectId === project.id)
     .map(item => ({ ...item, digestShort: item.digest.slice(0, 8) }));
-  return { receipt: "accepted", added, updated, removed, digestChanged, warnings, plannedTickets: projectPlanned };
+  return { receipt: "accepted", validationScope: "structure", added, updated, removed, digestChanged, warnings, plannedTickets: projectPlanned };
 }
 
 export function previewPlan(state, role, args, options) {
@@ -400,7 +405,45 @@ function readPlanTickets(root, ticketDocuments, violations) {
   return { contracts, hiveTickets, ticketChecks };
 }
 
-function freezePlan(state, role, args, mode, { canAssignDeveloper, assignmentWarnings, planningSourcesAuditOnly } = {}) {
+export function preflightTicketDraft(state, project, document) {
+  const violations = [], warnings = [];
+  const { contracts, hiveTickets, ticketChecks } = readPlanTickets(project.root, [["ticket:0", document]], violations);
+  const [hive] = hiveTickets.values();
+  if (hiveTickets.size !== 1) violations.push(violation("markdown", "每个新票面须有且仅有一个票号标题",
+    "# 票 R35-01：标题", "将新票分别保存到独立 Markdown 文件"));
+  if (violations.length) throw invalidPlan(violations);
+  const contract = contracts.get(hive.key);
+  const checkDraft = ticketChecks.get(hive.key);
+  const at = `tickets[${hive.key}]`;
+  if (!contract || contracts.size !== 1) violations.push(violation(at + ".ticketContract", "须提供唯一且匹配的 lingflow-contract",
+    hive.key, "核对两个围栏与标题的票号"));
+  if (!hive.acceptance.length) violations.push(violation(at + ".acceptance", "票面缺少可核对的验收条款",
+    "## 需求与 AC + **AC-1**", "补齐行为、测试数据及预期结果"));
+  if (!hive.risk) violations.push(violation(at + ".risk", "票面缺少风险等级",
+    "## riskAssessment + 等级：medium", "填写经核实的 low、medium 或 high"));
+  if (!checkDraft && !contract?.developerChecks) violations.push(violation(at + ".verification.checks", "缺少 lingflow-checks",
+    "非空 checks 或 developerChecks:true", "填写本票的实际检查，或在确需开发定检查时使用 developerChecks:true"));
+  if (state.tasks.some(task => task.projectId === project.id && task.ticketKey === hive.key) ||
+      (state.plannedTickets ?? []).some(ticket => ticket.projectId === project.id && ticket.key === hive.key))
+    violations.push(violation(at, "该票号已登记或派发", null, "追加工作使用新票号，既有责任沿原票续接"));
+  if (violations.length) throw invalidPlan(violations);
+
+  const writes = scopePaths([...contract.requiredWrites, ...contract.requiredTestWrites, ...hive.writes]);
+  const input = substituteTicket({ writes, verification: { ...checkDraft, testWrites: contract.requiredTestWrites } }, hive, warnings, at);
+  const risk = input.risk;
+  const developerChecksPending = contract.developerChecks === true;
+  try {
+    const verification = readVerification(input.verification,
+      { root: project.root, writes, risk, prefix: at + ".verification", warnings, developerChecksPending });
+    assertTicketContract({ ticketKey: hive.key, writes, verification, developerChecksPending }, contract);
+    freezeRiskItems({ ticketKey: hive.key, risk, riskReason: input.riskReason, riskItems: contract.riskItems }, verification, warnings, at);
+  } catch (error) {
+    throw invalidPlan(error.violations ?? [violation(at, error.message, null, "核对机读围栏与验收正文")], warnings);
+  }
+  return { key: hive.key, warnings: warnings.filter(item => item.message !== "已从票面派生") };
+}
+
+function freezePlan(state, role, args, mode, { developerAvailability, assignmentWarnings, planningSourcesAuditOnly } = {}) {
   const requirement = find(state.requirements, args.requirementId);
   need(role?.kind === "controller" && role.projectId === requirement.projectId, "请在本项目已开启的 DSH 主控会话派单");
   const project = find(state.projects, role.projectId);
@@ -412,17 +455,20 @@ function freezePlan(state, role, args, mode, { canAssignDeveloper, assignmentWar
   unknownFields(args.sources, ["spec","tickets","ticketsDir","attempts"], "sources", warnings);
   need(args.skipAutoPlanIntake === undefined || typeof args.skipAutoPlanIntake === "boolean", "skipAutoPlanIntake 须为布尔值");
   const skipAutoPlanIntake = args.skipAutoPlanIntake === true;
+  const explicitDevelopers = args.developerIds ?? {};
+  let developers;
   if (mode === "materialize") {
-    const developers = state.roles.filter(member => member.projectId === project.id && member.kind === "developer" && !member.archivedAt);
+    developers = state.roles.filter(member => member.projectId === project.id && member.kind === "developer" && !member.archivedAt);
     need(developers.length, "本项目没有可用开发成员");
     const keys = [...new Set([...hiveTickets.keys(), ...contracts.keys()])];
-    const selected = recommendDevelopers(developers, state.tasks, keys, args.developerIds, canAssignDeveloper);
-    const tickets = keys.map((ticket, index) => {
+    const tickets = keys.map(ticket => {
       const contract = contracts.get(ticket), hive = hiveTickets.get(ticket);
       if (!contract) violations.push(violation(`tickets[${ticket}].ticketContract`, "缺少 lingflow-contract", null, "在未冻结的新票补齐机读契约，旧票使用副本转录"));
       if (!ticketChecks.has(ticket) && !contract?.developerChecks) violations.push(violation(`tickets[${ticket}].verification.checks`, "缺少 lingflow-checks，不能推测实际检查或红标记", null,
         "声明真实 checks 和 browserE2E；仅有自然语言检查描述无法直接派发"));
-      return { key: ticket, developerId: selected[index],
+      // Validate explicit owners with the contract. Assign defaults once the graph is resolved.
+      const developerId = Object.hasOwn(explicitDevelopers, ticket) ? explicitDevelopers[ticket] : undefined;
+      return { key: ticket, developerId: developerId ?? developers[0].id,
         ...(contract?.riskItems !== undefined && { riskItems: contract.riskItems }),
         ...(contract && { writes: scopePaths([...contract.requiredWrites, ...contract.requiredTestWrites, ...(hive?.writes ?? [])]) }) };
     });
@@ -526,6 +572,16 @@ function freezePlan(state, role, args, mode, { canAssignDeveloper, assignmentWar
   try { order = dependencyOrder([...byKey.values()]); }
   catch(error) { throw invalidPlan([violation("tickets.after",error.message,[{ticket:"R35-01",stage:"verified"}],"只保留实际依赖，取消互相等待的边")]); }
   warnings.push(...planningResourceWarnings(order, state.tasks.filter(task => task.projectId === project.id), documents));
+  for (const reader of order) {
+    const reads = scopePaths(readsFor(reader)).filter(file => !coversPath(reader.writes, file));
+    for (const writer of order) {
+      if (reader === writer) continue;
+      const paths = reads.filter(file => overlaps([file], writer.writes));
+      if (paths.length) warnings.push({ kind: "shared-read-write", path: `tickets[${reader.ticketKey}].reads`,
+        reader: reader.ticketKey, writer: writer.ticketKey, paths,
+        message: `${writer.ticketKey} 写入 ${reader.ticketKey} 的只读输入。写票先完成 summarize 时，调度器核对交付文件版本并自动准入读票。` });
+    }
+  }
   for (const task of order) for (const dependency of task.dependencies) {
     const peer = state.tasks.find(peer => peer.id === dependency);
     if (!/^[a-f0-9]{40,64}$/.test(peer?.confirmedCommit?.to ?? "") || task.dependencyStages?.[dependency] === "accepted") continue;
@@ -557,10 +613,26 @@ function freezePlan(state, role, args, mode, { canAssignDeveloper, assignmentWar
     frozenBatches.push(batch);
   } catch(error) { collect("batches["+index+"]",error,{key:"batch",tickets:["A","B"],argv:["node","verify.cjs"],inputs:["verify.cjs"],covers:[{ticket:"A",acceptance:["AC-1"]},{ticket:"B",acceptance:["AC-1"]}]},"核对批次成员、实际输入和覆盖；不能批次互等或冲突"); } }
   if(violations.length) throw invalidPlan(violations, warnings);
-  if (mode === "materialize") return { state: "valid", warnings, args, checks: order.map(task => ({
-    ticket: task.ticketKey, checks: task.verification.checks, browserE2E: task.verification.browserE2E,
-    ...(task.developerChecksPending && { developerChecksPending: true }),
-  })) };
+  const companions = plannedBatchCandidates(state, requirement, byKey, sources.spec);
+  if (companions.length) warnings.push({ code: "planned-batch-candidates", path: "tickets", tickets: companions,
+    message: "同一需求和规格还有已登记的票，可将这些票面一同预检，核对范围后同批入队。实际开工由调度器按成员、前置及冲突逐票准入。" });
+  if (mode === "materialize") {
+    const byTicket = new Map(args.tickets.map(input => [input.key, input]));
+    const recommendations = recommendDevelopers(developers, state.tasks, order, explicitDevelopers, developerAvailability);
+    for (const task of order) {
+      const owner = recommendations.get(task.ticketKey);
+      task.developerId = owner;
+      task.assignee = owner;
+      byTicket.get(task.ticketKey).developerId = owner;
+    }
+    for (const suggestion of assignmentWarnings?.(order) ?? []) {
+      byTicket.get(suggestion.ticketKey).developerId = suggestion.suggestedDeveloperId;
+    }
+    return { state: "valid", warnings, args, checks: order.map(task => ({
+      ticket: task.ticketKey, checks: task.verification.checks, browserE2E: task.verification.browserE2E,
+      ...(task.developerChecksPending && { developerChecksPending: true }),
+    })) };
+  }
   if (mode === "preview") {
     if (assignmentWarnings) warnings.push(...assignmentWarnings(order));
     const { entries: previewEntries } = planMissingTickets({
@@ -573,7 +645,7 @@ function freezePlan(state, role, args, mode, { canAssignDeveloper, assignmentWar
       plannedTicketsToRegister,
       ...(plannedTicketsToRegister.length && { plannedTicketsNote: "正式派发时会自动登记为 plannedTickets" }),
       tickets: order.map((task) => ({
-        key: task.ticketKey, developerId: task.developerId, writes: task.writes, reads: task.reads,
+        key: task.ticketKey, developerId: task.developerId, writes: task.writes, reads: task.reads, resources: task.resources,
         ...(task.contextReads.length && { contextReads: task.contextReads }),
         after: normalized.find(input => input.key === task.ticketKey)?.after ?? [],
         verification: task.verification, verificationMode: verificationMode(task),

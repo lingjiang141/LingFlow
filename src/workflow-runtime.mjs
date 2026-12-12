@@ -97,9 +97,11 @@ export async function startWorkflowRuntime(dataDir, execution) {
     const entry = { until: Infinity, value: reader.run("workbenchSummary", projectId) };
     if (summaries.size >= 16) summaries.delete(summaries.keys().next().value);
     summaries.set(projectId, entry);
-    entry.value.then(() => { entry.until = Date.now() + 1500; }, () => {
-      if (summaries.get(projectId) === entry) summaries.delete(projectId);
-    });
+    const expire = () => { if (summaries.get(projectId) === entry) summaries.delete(projectId); };
+    entry.value.then(() => {
+      entry.until = Date.now() + 1500;
+      setTimeout(expire, 1500).unref();
+    }, expire);
     return entry.value;
   }
   async function policy(sessionId, command, args, provider) {
@@ -117,6 +119,14 @@ export async function startWorkflowRuntime(dataDir, execution) {
   }
   async function readEvidence(args, timeoutMs, timeoutResult, onProgress) {
     const partial = (reason) => reader.run("call", ...args, reason);
+    const timeout = async () => {
+      const result = timeoutResult();
+      const fallback = await partial("evidence-timeout");
+      if (args[1] !== "roundAcceptance") return { ...fallback, ...result };
+      const checkedSteps = result.checkedSteps ?? [], skipped = result.skipped ?? [];
+      const checked = new Set([...checkedSteps, ...skipped].map(ticket => ticket.taskId));
+      return { ...fallback, ...result, checkedSteps, skipped, unverified: fallback.unverified.filter(ticket => !checked.has(ticket.taskId)) };
+    };
     if (evidenceBusy) return partial("evidence-busy");
     evidenceBusy = true;
     const worker = evidenceWorker ??= startWorker(dataDir, true, execution);
@@ -129,12 +139,10 @@ export async function startWorkflowRuntime(dataDir, execution) {
           evidenceWorker = undefined;
           evidenceBusy = false;
         });
-        const timeout = timeoutResult();
-        return { ...await partial("evidence-timeout"), ...timeout };
-      }).then(async (result) => result?.classification === "ownership-timeout" ?
-        { ...await partial("evidence-timeout"), ...timeoutResult() } : result).catch(async (error) => {
+        return timeout();
+      }).then((result) => result?.classification === "ownership-timeout" ? timeout() : result).catch(async (error) => {
         if (error.verificationCode !== "ownership-timeout") throw error;
-        return { ...await partial("evidence-timeout"), ...timeoutResult() };
+        return timeout();
       });
     } finally {
       if (!timedOut) evidenceBusy = false;
@@ -199,8 +207,18 @@ export async function startWorkflowRuntime(dataDir, execution) {
         const { timeoutMs } = await policy(sessionId, command, args, provider);
         const input = [sessionId, command, args, operationId, provider];
         let progress = { phase: "queued" };
-        const onProgress = (update) => { progress = { ...progress, ...update }; };
-        const timeout = () => commandTimeoutResult({ command, args, operationId }, Math.round(performance.now() - started), progress);
+        const checkpoints = command === "roundAcceptance" ? new Map() : null;
+        const onProgress = ({ roundTicket, ...update }) => {
+          if (roundTicket && checkpoints) checkpoints.set((roundTicket.step ?? roundTicket.skipped).taskId, roundTicket);
+          progress = { ...progress, ...update };
+        };
+        const timeout = () => {
+          const result = commandTimeoutResult({ command, args, operationId }, Math.round(performance.now() - started), progress);
+          if (!checkpoints) return result;
+          const completed = [...checkpoints.values()];
+          return { ...result, checkedSteps: completed.flatMap(item => item.step ? [item.step] : []),
+            skipped: completed.flatMap(item => item.skipped ? [item.skipped] : []) };
+        };
         const reconcileTimeout = async () => {
           const result = timeout();
           if (command !== "rebindCommittedWork" || !operationId) return result;
@@ -215,7 +233,12 @@ export async function startWorkflowRuntime(dataDir, execution) {
           .catch((error) => { if (error.verificationCode === "ownership-timeout") return reconcileTimeout(); throw error; }));
         if (!readCommands.has(command) && !evidenceCommands.has(command)) summaries.clear();
         const observed = inspectedEntities(command, args, result);
-        if (observed && result?.[inspectionMetadata]) void writer.run("recordInspection", sessionId, observed, observedAt, provider).catch(() => {});
+        if (observed && result?.[inspectionMetadata]) {
+          const recorded = writer.run("recordInspection", sessionId, observed, observedAt, provider);
+          if (observed.ticketSourceReview)
+            return withDeadline(recorded.then(() => result), Math.max(1, timeoutMs - (performance.now() - started)), timeout);
+          void recorded.catch(() => {});
+        }
         return result;
       },
       heartbeat,

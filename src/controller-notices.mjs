@@ -1,11 +1,12 @@
 import { parseCommandArgs } from './command-arguments.mjs';
 import { activeWake, selfDiagnosticNotice } from './wake-state.mjs';
-import { stalledTurnId } from './wake-policy.mjs';
+import { malformedResumeKey, malformedResumePrefix, stalledTurnId } from './wake-policy.mjs';
+import { obsoleteMemberNotice } from "./member-notices.mjs";
 export const inspectionCommands = new Set(['inspect','list','checkStatus','checkEvidence','diagnoseTask','deliveryEvidence']);
 export const inspectionMetadata = Symbol.for('lingflow.inspection.metadata');
 export const silentResumeText = '本轮无你的责任，无需核对收件箱；如无异常请直接结束回合。';
 export const resumeText = '角色已开启或请求续接。读取收件箱内原责任和恢复索引，核对实际工作区、候选与检查回执后续接。';
-const reviewWakeKinds = /^(review|question|answer):/;
+const reviewWakeKinds = /^(review|question|answer|message):/;
 export const admissionNoticeKind = key => /^(preflight-ready|dependency-ready):/.exec(key)?.[1];
 export const controllerPassiveNotice = notice => Boolean(admissionNoticeKind(notice.key)) ||
   notice.key.startsWith("turn-stale:") && notice.diagnostic !== "stalled-turn";
@@ -21,15 +22,17 @@ export function roleHasOpenResponsibility(role, state) {
   return state.tasks.some(task => task.assignee === role.id && (['assigned', 'rework', 'reviewing'].includes(task.state) ||
     !reviewer && task.state === 'waiting_verification' && !task.candidate && task.fingerprintRecovery) &&
     (!reviewer || task.candidate && task.state === 'reviewing')) ||
-    state.notices.some(notice => notice.roleId === role.id && !notice.readAt && !notice.workConfirmedAt &&
+    state.notices.some(notice => notice.roleId === role.id && !notice.readAt && !notice.workConfirmedAt && !notice.expiredAt &&
       (wakeKinds.test(notice.key) || !reviewer && notice.key.startsWith("check-revision-requested:") &&
         currentCheckRevisionNotice(state.tasks.find(task => task.id === notice.taskId), notice)));
 }
 
 export function isSilentNotice(role, notice) {
-  return notice.silent === true || role.kind === 'reviewer' && !notice.key.startsWith('resume:') && !reviewWakeKinds.test(notice.key);
+  return notice.silent === true || role.kind === 'reviewer' && !notice.key.startsWith('resume:') &&
+    !notice.key.startsWith(malformedResumePrefix) && !reviewWakeKinds.test(notice.key);
 }
 export function inspectedEntities(command, raw, result) {
+  if (command === "messages") return result?.[inspectionMetadata] ?? null;
   if (!inspectionCommands.has(command) || !result || ['missing-argument','not-found','invalid-argument-json','invalid-arguments-shape'].includes(result.error)) return null;
   const args = parseCommandArgs(raw), tasks = new Set(), jobs = new Set();
   if (typeof args.taskId === 'string') tasks.add(args.taskId);
@@ -40,20 +43,24 @@ export function inspectedEntities(command, raw, result) {
   }
   if (['checkStatus','checkEvidence'].includes(command) && result.id) jobs.add(result.id);
   if (result.taskId) tasks.add(result.taskId);
-  return { tasks: [...tasks], jobs: [...jobs], ...result[inspectionMetadata] };
+  return { tasks: [...tasks], jobs: [...jobs], ...(command === "diagnoseTask" && { diagnosedTaskId: args.taskId }), ...result[inspectionMetadata] };
 }
 
 export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}) {
   const reads = s.controllerReads?.[role.id];
   const controller = role.kind === 'controller';
   const abandoned = new Set(ignoreFailed ? [] : (s.wakes ?? []).filter(wake => wake.state === "failed" && !wake.consumedAt && wake.roleId === role.id)
-    .flatMap(wake => wake.noticeIds));
+    .flatMap(wake => wake.failedNoticeIds ?? wake.noticeIds));
   for (const wake of s.wakes ?? []) if (wake.roleId === role.id && activeWake(wake))
     for (const id of wake.noticeIds) abandoned.delete(id);
   const notices = unread.filter(notice => !notice.workConfirmedAt).map(notice => {
     if (selfDiagnosticNotice(notice)) return { ...notice, actionable: false, suppress: true, suppressionReason: "wake-diagnostic" };
     const silent = isSilentNotice(role, notice);
     const [kind, ref, phase] = notice.key.split(':');
+    if (notice.key.startsWith(malformedResumePrefix) && notice.key !== malformedResumeKey(role))
+      return { ...notice, actionable: false, critical: false, suppress: true, suppressionReason: "resolved" };
+    if (kind === "git-drift" && notice.suppressed)
+      return { ...notice, actionable: false, critical: false, suppress: true, suppressionReason: "disjoint-commit" };
     if (controller && notice.diagnostic === "stalled-turn") {
       const member = s.roles.find(item => item.id === notice.blockedRoleId);
       const active = member?.enabled && !member.archivedAt && member.bridgePresent !== false &&
@@ -78,6 +85,8 @@ export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}
         suppressionReason };
     }
     const task = s.tasks.find(task => task.id === notice.taskId);
+    const obsolete = obsoleteMemberNotice(notice, task, role);
+    if (obsolete) return { ...notice, actionable: false, critical: false, suppress: true, suppressionReason: obsolete };
     const checkedAt = Math.max(reads?.tasks?.[notice.taskId] ?? 0, ['check','batch'].includes(kind) ? reads?.jobs?.[ref] ?? 0 : 0);
     const controllerChecked = Boolean(controller && reads && reads.sinceInbox === (role.lastInboxAt ?? 0) &&
       (reads.notices ? reads.notices[notice.id] : checkedAt >= notice.at));

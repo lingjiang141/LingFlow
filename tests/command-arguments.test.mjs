@@ -75,7 +75,10 @@ test('member misuse of arguments returns missing-argument; string and object ins
   await apply({ agents: { list: () => [agent] }, on() {}, sessionController: {}, effect(fn) { cleanup.push(fn()); } }, { dataDir: f.dir, toolsModule });
   t.after(() => cleanup.reverse().forEach(fn => fn?.()));
   const tool = definitions.get('lingflow_team');
-  assert.ok(tool.description.includes('inspect: {"command":"inspect","args":'));
+  const inspectExample = 'inspect: {"command":"inspect","args":{"taskId":"<uuid>"}}';
+  assert.ok(tool.description.includes(inspectExample));
+  assert.ok(f.call('Dev', 'guide').examples.includes(inspectExample));
+  assert.equal(f.wf.call('ui', 'guide', {}, undefined, 'codex').examples, commandExamples);
   const missing = await tool.execute({ command: 'inspect', arguments: JSON.stringify({ taskId: f.taskId }) }, { agent });
   assert.equal(missing.error, 'missing-argument'); assert.deepEqual(missing.missing, ['taskId']);
   assert.match(missing.hint, /未知字段 arguments，已忽略/); assert.equal(calls.length, 0);

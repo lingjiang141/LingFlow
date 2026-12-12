@@ -53,3 +53,76 @@ test("legacy state survives migration and repeated host telemetry leaves the bus
   assert.equal(reader.read().projects[0].name, "Updated");
   assert.equal(version.get().revision, before + 1);
 });
+
+test("heartbeat drafts isolate returned records, roll back nested edits and retain unopened history", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.change(s => {
+    s.plans = [{ documents: { spec: { text: "original" } } }];
+    s.roles = [{ id: "member", observation: { activityAt: 10 } }];
+    s.tasks = [{ id: "one", lastHeartbeatAt: 1 }, { id: "two", lastHeartbeatAt: 2 }];
+    s.checkJobs = [{ id: "job", report: { state: "passed" } }];
+  });
+  let jobUpdates = 0;
+  store.onCommit(() => jobUpdates++, "checkJobs");
+  const heartbeat = fn => store.change(fn, { heartbeat: true });
+  const revision = () => store.db.prepare("SELECT revision FROM state_telemetry").get().revision;
+  const first = revision();
+  const spec = store.view().plans[0].documents.spec;
+  const original = Object.getOwnPropertyDescriptor(spec, "text");
+  let historyReads = 0;
+  Object.defineProperty(spec, "text", { configurable: true, enumerable: true, get() { historyReads++; return original.value; } });
+  const saved = heartbeat(s => {
+    s.roles[0].observation.activityAt = 20;
+    return s;
+  });
+  assert.equal(historyReads, 0);
+  Object.defineProperty(spec, "text", original);
+  assert.equal(revision(), first);
+  assert.equal(store.read().roles[0].observation.activityAt, 20);
+  saved.plans[0].documents.spec.text = "changed after commit";
+  assert.equal(store.view().plans[0].documents.spec.text, "original");
+  assert.throws(() => heartbeat(s => {
+    s.plans[0].documents.spec.text = "rolled back";
+    s.roles[0].observation.activityAt++;
+    s.checkJobs[0].report.state = "failed";
+    throw Error("rollback");
+  }), /rollback/);
+  assert.equal(store.view().roles[0].observation.activityAt, 20);
+  assert.equal(store.view().plans[0].documents.spec.text, "original");
+  assert.equal(store.view().checkJobs[0].report.state, "passed");
+  heartbeat(s => {
+    s.tasks.reverse();
+    s.checkJobs[0].report.state = "updated";
+    delete s.plans;
+  });
+  assert.equal(revision(), first + 1);
+  assert.deepEqual(store.read().tasks.map(task => [task.id, task.lastHeartbeatAt]), [["two", 2], ["one", 1]]);
+  assert.equal(store.read().plans, undefined);
+  assert.equal(store.read().checkJobs[0].report.state, "updated");
+  assert.equal(jobUpdates, 1);
+});
+
+test("routing polls read the committed compact projection and recover from an older writer", t => {
+  mkdirSync(".validation", { recursive: true });
+  const file = path.join(mkdtempSync(path.resolve(".validation/bridge-routing-")), "workflow.sqlite");
+  const writer = new Store(file), reader = new Store(file, { readOnly: true });
+  t.after(() => { reader.close(); writer.close(); });
+  const routing = new Workflow(reader, { readOnly: true });
+  writer.change(s => {
+    s.roles = [{ id: "dev", sessionId: "dsh", kind: "developer", enabled: true },
+      { id: "native", provider: "codex", nativeCodex: true, sessionId: "codex", enabled: true }];
+    s.tasks = [{ id: "active", assignee: "dev", state: "assigned", verification: { spec: "large".repeat(50000) } }];
+  });
+  const fallback = reader.view;
+  reader.view = () => assert.fail("routing loaded the full history");
+  assert.deepEqual(reader.bindings().activeTasks, [{ id: "active", assignee: "dev" }]);
+  assert.deepEqual(routing.bridgeBindings().memberBindings, [{ sessionId: "dsh", taskId: "active" }]);
+  assert.deepEqual(routing.codexBindings(), [{ id: "native", sessionId: "codex", enabled: true }]);
+  writer.change(s => { s.tasks[0].releasedScope = { reason: "released" }; }, { heartbeat: true });
+  assert.deepEqual(reader.bindings().activeTasks, []);
+  assert.equal(routing.bridgeBindings().memberBindings[0].taskId, null);
+  reader.view = fallback;
+  writer.db.exec("BEGIN; UPDATE state SET data=json_set(data,'$.roles[0].sessionId','updated'); UPDATE state_telemetry SET revision=revision+1; COMMIT");
+  assert.deepEqual(routing.bridgeBindings().sessions, ["updated"]);
+});

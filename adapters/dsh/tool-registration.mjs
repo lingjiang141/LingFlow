@@ -1,4 +1,4 @@
-export const installedToolsVersion = "lingflow-team-v5";
+export const installedToolsVersion = "lingflow-team-v8";
 const key = Symbol.for("lingflow.tools.installations");
 export function installTools(agent, definitions, effect) {
   const tools = agent.ctx.tools, scopes = tools[key] ??= new Map();

@@ -1,20 +1,73 @@
 import { detectEnvironmentFailure } from "./environment-failure.mjs";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { coversPath, fingerprint, overlaps } from "./files.mjs";
 import { executionFacts } from './evidence-facts.mjs';
+import { currentSharedInputs } from "./dispatch-plan.mjs";
 
 export function redSnapshotSpec(task, check) {
-  if (check.stage !== "red" || !task.baseline ||
-      check.redMode !== "auto-revert" && task.writes.some(file => !coversPath(task.verification.testWrites, file))) return null;
+  if (check.stage !== "red" || !task.baseline) return null;
   const basis = task.redBaseline ?? task.baseline;
-  return { head: basis.sourcesHead ?? basis.head, sources: basis.sources, writes: task.writes };
+  const replay = basis.replay;
+  if (!replay && !basis.isolated && check.redMode !== "auto-revert" && task.writes.some(file => !coversPath(task.verification.testWrites, file))) return null;
+  const sharedInputs = currentSharedInputs(task).map(({ file, sha256 }) => ({ file, sha256 }));
+  const witness = replay?.witnesses?.[check.id];
+  return { head: basis.sourcesHead ?? basis.head, sources: basis.sources, writes: task.writes,
+    ...(sharedInputs.length && { sharedInputs }), ...(replay && { replay: { ...replay, witnesses: witness ? { [check.id]: witness } : {} } }) };
 }
 
-export function redSnapshotValid(job, receipt, spec = job.redSnapshot) {
+export function redSnapshotValid(job, receipt, spec = job.redSnapshot, dependencies) {
   const diagnostics = receipt?.redProofDiagnostics;
+  const recorded = job.redSnapshot?.sharedInputs ?? [];
+  const relevant = ({ file }) => !dependencies || overlaps([file], dependencies);
+  const observed = recorded.filter(relevant);
+  const inputs = (spec?.sharedInputs ?? []).filter(relevant);
+  if (!isDeepStrictEqual(job.redSnapshot?.replay, spec?.replay)) return false;
+  const replay = spec?.replay;
+  const proof = diagnostics?.replay;
+  const witness = replay?.witnesses?.[job.check.id];
+  const comparable = witness && isDeepStrictEqual(witness.check, job.check);
+  const witnessValid = !comparable || /^[a-f0-9]{64}$/.test(diagnostics?.witnessTestProof ?? "") &&
+    (diagnostics.witnessTestProof !== witness.testProof || diagnostics.originalRedJobId === witness.jobId &&
+      diagnostics.failureSignature === witness.signature);
+  const implementationValid = replay ? Boolean(proof?.files && diagnostics?.verdict === "valid" && witnessValid &&
+    proof.patchSha256 === replay.patchSha256 && proof.targetHead === replay.targetHead &&
+    proof.deliveryCommit === replay.deliveryCommit && proof.parent === replay.parent && /^[a-f0-9]{64}$/.test(proof.sources) &&
+    diagnostics.implementationFingerprint === proof.sources && diagnostics.historicalSources === spec.sources &&
+    replay.paths.every(file => Object.hasOwn(proof.files, file) && diagnostics.redObservedImplementation?.[file] === proof.files[file]))
+    : diagnostics?.implementationFingerprint === spec?.sources;
   return !spec || Boolean(job.redSnapshot?.head === spec.head && job.redSnapshot?.sources === spec.sources &&
+    observed.length === inputs.length &&
+    inputs.every(({ file, sha256 }, index) => observed[index].file === file && observed[index].sha256 === sha256) &&
+    recorded.every(({ file, sha256 }) => diagnostics?.redObservedImplementation?.[file] === sha256) &&
     diagnostics?.mode === "auto-revert" && diagnostics.baselineHead === spec.head &&
-    diagnostics.implementationFingerprint === spec.sources && diagnostics.inputsIntact && diagnostics.worktreeCleanAfter);
+    implementationValid && diagnostics.inputsIntact && diagnostics.worktreeCleanAfter);
+}
+
+export function redFailureSignature(output) {
+  const lines = output.replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/).map(line => line.trim());
+  const failures = [];
+  let name = "", failure, siteSeen = false;
+  for (const line of lines) {
+    if (/^FAIL\s+.+ > /.test(line)) {
+      name = line.replace(/^FAIL\s+/, "");
+      failure = undefined;
+    } else if (/^(?:AssertionError\b|Error: expect\()/.test(line)) {
+      failure = [name, line];
+      siteSeen = false;
+      failures.push(failure);
+    } else if (failure && /^(?:actual|expected|operator): /.test(line)) failure.push(line);
+    else if (failure && !siteSeen && /^(?:at |❯ )/.test(line)) {
+      const frame = line.replaceAll("\\", "/");
+      const site = /([^/()\s]+\.[cm]?[jt]sx?:\d+:\d+)\)?$/.exec(frame);
+      if (site && !frame.includes("/node_modules/") && !frame.includes("node:") && (!name || frame.includes(name.split(" > ")[0]))) {
+        failure.push("site " + site[1]);
+        siteSeen = true;
+      }
+    }
+  }
+  if (!failures.length || failures.some(item => !item[0] && item.length === 2)) return;
+  return createHash("sha256").update(JSON.stringify(failures.map(item => JSON.stringify(item)).sort())).digest("hex");
 }
 
 // Red proves behavior on the admitted implementation, not on the later green candidate.
@@ -55,6 +108,7 @@ export function redFailure(check, output) {
 
 export function redReceiptValid(check, receipt, output) {
   return !receipt.environmentFailure && !receipt.launchError && !receipt.signal && !receipt.timedOut &&
+    (!receipt.redProofDiagnostics?.originalRedJobId || receipt.redProofDiagnostics.failureSignature === redFailureSignature(output)) &&
     !detectEnvironmentFailure(receipt, output, receipt.startedAt, check).environmentFailure &&
     receipt.failureOutputSeen === true && !receipt.truncated &&
     Number.isInteger(receipt.exitCode) && receipt.exitCode > 0 && receipt.exitCode === (check.expectedExit ?? receipt.exitCode) && redFailure(check, output);

@@ -5,11 +5,75 @@ import test from "node:test";
 import { fixture, reviewedRisk } from "./helpers/evidence-fixture.mjs";
 import { fileSha256 } from "../src/files.mjs";
 import { scopeBaseline } from "../src/quality.mjs";
+import { Workflow } from "../src/workflow.mjs";
 
 const taskOf = f => f.store.read().tasks.find(task => task.id === f.taskId);
 const argsFor = f => ({ taskId: f.taskId, expectedHead: taskOf(f).baseline.head, reason: "核对票外归属" });
 const confirm = (f, args) => f.call("Lead", "confirmForeignDirty", { ...argsFor(f), ...args });
 const sha = (f, file) => fileSha256(f.root, file);
+
+test("deleting a recorded untracked scratch file allows the next check and audits the discarded baseline", async t => {
+  const file = "tmp-validate.js";
+  const f = await fixture(t, "AssertionError", { externalDirty: { [file]: "scratch file" } });
+  const original = taskOf(f).baseline;
+  const entry = original.other.find(([path]) => path === file);
+  assert.ok(entry);
+  unlinkSync(join(f.root, file));
+  f.put(f.testFile, "require('node:assert/strict').equal(require('../implementation.cjs'), 'new');");
+  const red = await f.run("red");
+  assert.equal(red.state, "passed", red.error);
+  assert.deepEqual(taskOf(f).baseline, { ...original, other: original.other.filter(([path]) => path !== file) });
+  const audit = f.store.db.prepare("SELECT data FROM events WHERE kind='baseline-other-auto-pruned'").get();
+  assert.deepEqual(JSON.parse(audit.data).removed, [entry]);
+  f.put(file, "different content reappears");
+  assert.throws(() => f.call("Dev", "check", { taskId: f.taskId, checkId: "red" }), /发现未归属的改动：tmp-validate.js/);
+});
+
+test("diagnosis shows a directly executable prune and explicit deletion confirmation uses the same proof", async t => {
+  const f = await fixture(t, "AssertionError", { externalDirty: { "prune.js": "scratch", "confirm.js": "scratch", "diagnose.js": "scratch" } });
+  unlinkSync(join(f.root, "prune.js"));
+  const readonly = new Workflow(f.store, { readOnly: true });
+  const diagnosis = readonly.call("Lead", "diagnoseTask", { taskId: f.taskId });
+  assert.deepEqual(diagnosis.outsidePrune.missing, ["prune.js"]);
+  const { command, args } = diagnosis.outsidePrune.remedy;
+  assert.deepEqual(f.call("Lead", command, args).prunedOutside, ["prune.js"]);
+  assert.throws(() => confirm(f, { confirmForeignDirty: { "confirm.js": { taskId: null, deleted: true } } }), /unsafe-missing-path/);
+  unlinkSync(join(f.root, "confirm.js"));
+  const receipt = confirm(f, { confirmForeignDirty: { "confirm.js": { taskId: null, deleted: true } } });
+  assert.deepEqual(receipt.confirmed.map(item => [item.file, item.attributed]), [["confirm.js", "deleted"]]);
+  unlinkSync(join(f.root, "diagnose.js"));
+  assert.deepEqual(f.call("Lead", "diagnoseTask", { taskId: f.taskId }).outsidePrune.missing, ["diagnose.js"]);
+  assert.equal(taskOf(f).baseline.other.length, 0);
+});
+
+test("a paused ticket can resume after a recorded scratch file disappears", async t => {
+  const f = await fixture(t, "AssertionError", { externalDirty: { "resume.js": "scratch" } });
+  f.call("Dev", "yieldForSchedule", { taskId: f.taskId, reason: "暂时交回原票" });
+  unlinkSync(join(f.root, "resume.js"));
+  assert.equal(f.call("Lead", "resumeTask", { taskId: f.taskId, reason: "沿原票恢复" }).state, "stored");
+  assert.equal(taskOf(f).baseline.other.length, 0);
+});
+
+test("missing protected, tracked and claimed paths retain their old fingerprints", async t => {
+  const tracked = "tracked.txt", checked = "checked.txt", claimed = "claimed.txt";
+  const f = await fixture(t, "AssertionError", { initialFiles: { [tracked]: "tracked version" },
+    externalDirty: { [tracked]: "dirty tracked version", [checked]: "frozen input", [claimed]: "other ticket's input" } });
+  f.store.change(s => {
+    const ticket = s.tasks[0];
+    ticket.verification.checks.find(check => check.stage === "full").requiredArtifacts = [checked];
+    s.tasks.push({ ...structuredClone(ticket), id: "next-ticket", state: "queued", writes: [claimed], verification: null, baseline: null });
+  });
+  for (const file of [tracked, checked, claimed]) unlinkSync(join(f.root, file));
+  const baseline = taskOf(f).baseline.other;
+  assert.deepEqual(new Set(baseline.map(([file]) => file)), new Set([tracked, checked, claimed]));
+  assert.throws(() => f.call("Lead", "reviseSchedule", { taskId: f.taskId, pruneOutside: true, reason: "核对缺失路径" }), /发现未归属的改动/);
+  const claims = Object.fromEntries([tracked, checked, claimed].map(file => [file, { taskId: null, deleted: true }]));
+  assert.throws(() => confirm(f, { confirmForeignDirty: claims }), error =>
+    error.rejected?.length === 3 && error.rejected.every(item => item.reason === "unsafe-missing-path"));
+  f.git("add", "--", tracked);
+  assert.throws(() => f.call("Lead", "reviseSchedule", { taskId: f.taskId, pruneOutside: true, reason: "核对已暂存的删除" }), /发现未归属的改动/);
+  assert.deepEqual(taskOf(f).baseline.other, baseline);
+});
 
 test("one confirmed file version serves other tickets, with all unresolved files in a single diagnosis", async t => {
   const f = await fixture(t, "AssertionError", { untrackedFiles: 2 });

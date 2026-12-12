@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
 import test from "node:test";
 import { fixture } from "./helpers/evidence-fixture.mjs";
 import { fileSha256 } from "../src/files.mjs";
@@ -24,6 +27,21 @@ test("finished E2E-style receipt survives the next build while an in-run artifac
   const state = f.store.read(), task = state.tasks[0];
   const recipe = task.verification.checks.find(check => check.id === "full");
   assert.equal(f.wf.validCheck(state, task, recipe).id, receipt.id);
+  const later = state.checkJobs.find(job => job.check.id === "later-build");
+  const staleBuilds = Array.from({ length: 32 }, (_, index) => ({ ...later, id: `old-build-${index}`,
+    receipt: { ...later.receipt, preparation: { ...later.receipt.preparation,
+      artifacts: [{ file: "dist", hash: "different-frozen-digest" }] } } }));
+  const lookup = { ...state, checkJobs: [...staleBuilds, ...state.checkJobs] };
+  let artifactReads = 0;
+  const read = fs.readFileSync;
+  const mock = t.mock.method(fs, "readFileSync", (file, ...args) => {
+    if (file === path.join(f.root, "dist/app.txt")) artifactReads++;
+    return read(file, ...args);
+  });
+  syncBuiltinESMExports();
+  try { assert.equal(f.wf.validCheck(lookup, task, recipe).id, receipt.id); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(artifactReads, 1, "read current output once, independently of receipt history size");
   state.checkJobs.find(job => job.id === receipt.id).receipt.preparation.artifactsVerified = undefined;
   assert.equal(f.wf.validCheck(state, task, recipe), undefined);
   f.put("dist/app.txt", "manual tampering");

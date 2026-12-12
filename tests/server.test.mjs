@@ -237,9 +237,11 @@ test("open-project-tool validates authorization, project id and tool", async (t)
   mkdirSync(".validation", { recursive: true });
   const dataDir = mkdtempSync(path.resolve(".validation", "open-tool-"));
   const opened = [];
+  let picked = 0;
   const app = await startServer({
     dataDir,
     port: 0,
+    pickProjectDirectory() { picked++; return dataDir; },
     openProjectTool(root, tool) {
       if (!["folder", "cmd"].includes(tool)) throw Error("未知项目工具");
       opened.push({ root, tool });
@@ -259,6 +261,9 @@ test("open-project-tool validates authorization, project id and tool", async (t)
     operationId: "p-tool",
     args: { name: "工具测试", root: dataDir },
   })).json();
+  assert.equal((await post("/api/ui/pick-project-directory", "bad")).status, 401);
+  assert.deepEqual(await (await post("/api/ui/pick-project-directory", app.uiToken)).json(), { directory: dataDir });
+  assert.equal(picked, 1);
   assert.equal((await post("/api/ui/open-project-tool", "bad", { projectId: created.id, tool: "folder" })).status, 401);
   assert.equal((await post("/api/ui/open-project-tool", app.uiToken, { projectId: "missing", tool: "folder" })).status, 400);
   assert.equal((await post("/api/ui/open-project-tool", app.uiToken, { projectId: created.id, tool: "powershell" })).status, 400);

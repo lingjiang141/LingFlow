@@ -3,7 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { createRelay } from "./relay.mjs";
-import { parseCommandRequest, commandExamples } from "../../src/command-arguments.mjs";
+import { parseCommandRequest, objectCommandExamples } from "../../src/command-arguments.mjs";
 import { activeDshJobs, createDshTelemetry, pendingQuestionText } from "./telemetry.mjs";
 import { commandTimeout, commandTimeoutResult, executionPolicy } from "../../src/execution-policy.mjs";
 import { installedToolsVersion } from "./tool-registration.mjs";
@@ -12,6 +12,12 @@ import { createControllerWaitPolicy } from "./controller-wait-policy.mjs";
 
 export const name = "lingflow-dsh";
 export const inject = ["tools", "agents", "sessionController", "jobs"];
+const defaultRetryCodes = ["EMPTY_RESPONSE", "RATE_LIMIT", "SERVER", "TIMEOUT", "TRANSPORT"];
+function usesDefaultRetryCodes(policy) {
+  const codes = policy?.retryableCodes;
+  return policy?.mode === "normal" && policy.maxRetries > 0 && Array.isArray(codes) &&
+    codes.length === defaultRetryCodes.length && defaultRetryCodes.every(code => codes.includes(code));
+}
 export async function apply(ctx, config) {
   const { defineTool } = await import(pathToFileURL(config.toolsModule));
   const connection = JSON.parse(
@@ -102,10 +108,10 @@ export async function apply(ctx, config) {
     defineTool({
       name: "lingflow_team",
       description:
-        "LingFlow 快速工作流。guide 获取参数，inbox 读待办，context 读角色，inspect 读原票。主控 approve、planIntake、dispatchPlan、reviseSchedule、unblock、check，逐票 summarize 保存步骤，全部就绪后用 roundAcceptance 给用户一份清单，通过后 closeRound。只读票可 dispatch。开发 registerChecks（新票级选项）、check、report、yieldForSchedule，审查 review。成员需裁决时用 question 在原票向主控提问，阻塞时加 blocking:true，确认入库后无事即结束回合。主控用 message 和 roleId 向本项目成员发消息；回复引用本人收到的消息或可追溯发件人的通知。监管沿监管消息沟通。inbox 收新消息，messages 查询本人频道。后台作业用 checkStatus/checkEvidence，写操作使用稳定 operationId。\n最小参数形状示例（仍须满足原契约）：\n" + commandExamples,
+        "LingFlow 快速工作流。guide 获取参数，inbox 读待办，context 读角色，inspect 读原票。主控 approve、新票及补票先 schema 查 saveTicket 并用 saveTicket 预检保存、planIntake、dispatchPlan、reviseSchedule、unblock、check，逐票 summarize 保存步骤，全部就绪后用 roundAcceptance 给用户一份清单，通过后 closeRound。只读票可 dispatch。开发 registerChecks（新票级选项）、check、report、yieldForSchedule，审查 review。成员需裁决时用 question 在原票向主控提问，阻塞时加 blocking:true，确认入库后无事即结束回合。主控用 message 和 roleId 向本项目成员发消息；回复引用本人收到的消息或可追溯发件人的通知。监管沿监管消息沟通。inbox 收新消息，messages 查询本人频道。后台作业用 checkStatus/checkEvidence，写操作使用稳定 operationId。\n最小参数形状示例（仍须满足原契约）：\n" + objectCommandExamples,
       parameters: {
         command: { type: "string", required: true },
-        args: { type: "json", description: "仅接受命令参数的 JSON 字符串或普通对象；嵌套负载放在 args 字段；其他形态返回 invalid-arguments-shape" },
+        args: { type: "json", description: "将命令参数直接写成 JSON 对象，例如 {\"taskId\":\"<uuid>\"}。无参数时可省略 args。operationId 放在与 command 同一层。" },
         operationId: { type: "string" },
       },
       output,
@@ -146,11 +152,25 @@ export async function apply(ctx, config) {
   ];
   let bindingsRequest;
   let memberTasks = new Map();
-  const bindings = () => bindingsRequest ??= api("bindings", {}).then(({ sessions, controllerSessions = [], memberBindings = [] }) => {
+  const bindings = () => bindingsRequest ??= api("bindings", {}).then(({ sessions, activeSessions, controllerSessions = [], memberBindings = [] }) => {
     memberTasks = new Map(memberBindings.map(member => [member.sessionId, member.taskId]));
     waitPolicy.update(controllerSessions, ctx.agents.list(), memberTasks.keys());
-    return sessions;
+    return activeSessions ?? sessions;
   }).finally(() => { bindingsRequest = undefined; });
+  ctx.on("agent/request-error", async (request, next) => {
+    const policy = request.retryPolicy;
+    const code = request.failure?.code;
+    if (!request.agent || request.signal?.aborted || abort.signal.aborted || !usesDefaultRetryCodes(policy) ||
+        (code !== "MALFORMED_RESPONSE" && !defaultRetryCodes.includes(code))) return next();
+    const fresh = await bindings().catch(() => null);
+    if (!fresh || request.signal?.aborted || abort.signal.aborted ||
+        !(waitPolicy.isController(request.agent) || memberTasks.has(request.agent.id))) return next();
+    // DSH keys the per-step retry budget by policy, including its code list.
+    // Use the same key for every eligible failure and let the host count and back off.
+    request.retryPolicy = { ...policy, retryableCodes: [...policy.retryableCodes, "MALFORMED_RESPONSE"] };
+    try { return await next(); }
+    finally { request.retryPolicy = policy; }
+  }, { prepend: true });
   const watchdog = createToolWatchdog({ ctx, definitions, bindings });
   const install = agent => {
     const installed = watchdog.ensure(agent);

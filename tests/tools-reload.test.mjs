@@ -62,6 +62,30 @@ test('reload repairs all four sleeping bound members, then repairs a restored pr
   watchdog.dispose(); h.dispose();
 });
 
+test('offline retries back off per binding, clear on disable, and recover immediately on a live handle', async () => {
+  const h = host(), calls = [];
+  let now = 0, ids = ['a', 'b'];
+  h.ctx.sessionController.resolveAgent = async id => { calls.push([id, now]); throw Error('offline'); };
+  const watchdog = createToolWatchdog({ ctx: h.ctx, definitions: [{ name: 'lingflow_team' }, { name: 'lingflow_connect' }],
+    bindings: async () => ids, now: () => now });
+  for (now = 0; now < 6000; now += 2000) await watchdog.sweep();
+  assert.deepEqual(calls.filter(([id]) => id === 'a'), [['a', 0], ['a', 2000]]);
+  const sent = watchdog.repairs();
+  ids = ['b'];
+  await watchdog.sweep();
+  assert.deepEqual(watchdog.statuses().map(s => s.sessionId), ['b']);
+  ids.push('a');
+  now += 100;
+  h.live.set('b', h.make('b'));
+  await watchdog.sweep();
+  watchdog.acknowledge(sent);
+  assert.deepEqual(calls.at(-1), ['a', 6100]);
+  assert.equal(watchdog.repairs().find(e => e.sessionId === 'b').ok, true);
+  assert.equal(watchdog.statuses().find(s => s.sessionId === 'b').toolsMissing.length, 0);
+  assert.equal(watchdog.repairs().find(e => e.sessionId === 'a').ok, false);
+  watchdog.dispose(); h.dispose();
+});
+
 test('failed reinstall blocks prompt and ACK and exposes both missing tools and failure history', async () => {
   const h = host(), agent = h.make('broken'); h.live.set(agent.id, agent); agent.fail = true;
   const watchdog = createToolWatchdog({ ctx: h.ctx, definitions: [{ name: 'lingflow_team' }, { name: 'lingflow_connect' }], bindings: async () => [agent.id] });
@@ -145,9 +169,11 @@ test('actual plugin apply includes sleeping bindings and heartbeat/status publis
   writeFileSync(toolsModule, 'export const defineTool = definition => definition;');
   writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ port: 1, bridgeToken: 'fixture' }));
   let lastSessions;
+  const active = [...h.saved.keys()];
+  h.make('disabled');
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const body = JSON.parse(options.body); requests.push({ url, body });
-    if (url.endsWith('/bindings')) return Response.json({ sessions: [...h.saved.keys()] });
+    if (url.endsWith('/bindings')) return Response.json({ sessions: [...h.saved.keys()], activeSessions: active });
     if (url.endsWith('/heartbeat')) { lastSessions = body.sessions; return Response.json({ deliveries: [{ id: 'wake', sessionId: 'sleeping-0', text: 'task' }] }); }
     if (url.endsWith('/policy')) return Response.json({ timeoutMs: 1000 });
     return Response.json({ ok: true });
@@ -155,7 +181,8 @@ test('actual plugin apply includes sleeping bindings and heartbeat/status publis
   t.mock.timers.enable({ apis: ['setInterval'] });
   t.after(() => h.dispose());
   await apply(h.ctx, { dataDir, toolsModule });
-  for (const agent of h.saved.values()) {
+  assert.equal(h.live.has('disabled'), false);
+  for (const agent of h.live.values()) {
     const result = await agent.registry.get('lingflow_team').execute({ command: 'list' }, { agent });
     assert.equal(result.ok, true);
   }
@@ -197,13 +224,29 @@ test('authenticated bindings endpoint includes persisted disabled members and he
   const app = await startServer({ dataDir: f.dir, port: 0 });
   t.after(() => app.close());
   const config = JSON.parse(readFileSync(path.join(f.dir, 'config.json')));
-  const post = (route, body, token) => fetch(`http://127.0.0.1:${app.port}/api/bridge/${route}`, {
-    method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+  const post = (route, body, token, headers) => fetch(`http://127.0.0.1:${app.port}/api/bridge/${route}`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, ...headers }, body: JSON.stringify(body),
   });
   assert.equal((await post('bindings', {}, 'wrong')).status, 401);
   const response = await post('bindings', {}, config.bridgeToken);
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).sessions.sort(), ids.sort());
+  const adapter = () => post('bindings', {}, config.bridgeToken, { 'X-LingFlow-Client': 'dsh-adapter' }).then(r => r.json());
+  assert.deepEqual((await adapter()).sessions, []);
+  const member = (await app.workflow.snapshot()).roles.find(role => role.sessionId === 'Dev');
+  await app.workflow.call('ui', 'enable', { roleId: member.id, enabled: true }, 'enable-sleeping');
+  assert.deepEqual((await adapter()).sessions, ['Dev']);
+  const offline = await post('heartbeat', { sessions: [{ id: 'Dev', state: 'offline', pending: 1, jobs: null,
+    toolsMissing: ['lingflow_team'], toolsReinstall: { id: 'offline', ok: false, at: Date.now() } }] },
+    config.bridgeToken, { 'X-LingFlow-Client': 'dsh-adapter' });
+  assert.equal(offline.status, 200);
+  const held = await adapter();
+  assert.deepEqual(held.sessions, []); // The old adapter reads this list.
+  assert.deepEqual(held.activeSessions, ['Dev']); // The current adapter owns its own timer.
+  await app.workflow.call('ui', 'enable', { roleId: member.id, enabled: false }, 'pause-sleeping');
+  assert.deepEqual((await adapter()).activeSessions, []);
+  await app.workflow.call('ui', 'enable', { roleId: member.id, enabled: true }, 'resume-sleeping');
+  assert.deepEqual((await adapter()).sessions, ['Dev']);
   const heartbeat = await post('heartbeat', { sessions: [{ id: 'Dev', state: 'idle', pending: 0, jobs: 0,
     toolsMissing: ['lingflow_team'], toolsReinstall: { id: 'http-repair', ok: false, at: Date.now() } }] }, config.bridgeToken);
   assert.equal(heartbeat.status, 200);

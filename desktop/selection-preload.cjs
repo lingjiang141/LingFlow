@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer } = require("electron");
 let previous;
 let previousTheme;
 contextBridge.exposeInMainWorld("lingflowDesktop", {
+  pickDirectory: () => ipcRenderer.invoke("lingflow-desktop:directory"),
+  initialSelection: () => ipcRenderer.invoke("lingflow-desktop:selection"),
   showPet: () => ipcRenderer.send("lingflow-pet:show"),
   onSelection: callback => { ipcRenderer.on("lingflow-pet:selection-changed", (_event, selection) => callback(selection)); },
   select: selection => {

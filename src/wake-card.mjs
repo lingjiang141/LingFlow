@@ -247,7 +247,7 @@ function purpose(notice, task, job, kind, ref, phase) {
 function noticeItems(notices, tasks, jobs) {
   const groups = new Map();
   for (const notice of notices) {
-    if (admissionNoticeKind(notice.key)) continue;
+    if (notice.suppress || admissionNoticeKind(notice.key) || notice.key.startsWith("turn-stale:") && !notice.actionable) continue;
     const [kind, ref, phase] = notice.key.split(":");
     const task = !notice.silent && notice.taskId
       ? tasks.find((item) => item.id === notice.taskId)
@@ -271,7 +271,7 @@ function noticeItems(notices, tasks, jobs) {
 }
 
 function withStaleTurnDetails(business, items) {
-  const diagnostics = items.filter(item => item.kind === "turn-stale" && (business.length || item.actionable));
+  const diagnostics = items.filter(item => item.kind === "turn-stale" && item.actionable);
   const shown = business.slice(0, diagnostics.some(item => item.actionable) ? LIMIT - 1 : LIMIT);
   if (shown.length < LIMIT)
     shown.push(...diagnostics.slice(0, LIMIT - shown.length));
@@ -301,8 +301,7 @@ function dshResult({ notice, kind, phase, task, label, detail, next, count }, ro
 }
 
 export function dshWakeSummary(notices, tasks, jobs, roles, messages = []) {
-  const highlights = notices.filter(notice => !notice.silent &&
-    (notice.actionable !== false || notice.key.startsWith("turn-stale:")));
+  const highlights = notices.filter(notice => !notice.silent && notice.actionable !== false);
   const items = noticeItems(highlights, tasks, jobs);
   const actionable = items.filter(item => item.kind !== "turn-stale");
   const business = actionable.filter(item => item.kind !== "resume" && item.kind !== "context");

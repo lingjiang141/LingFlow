@@ -10,8 +10,117 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { readConfig } from "../src/config.mjs";
 import { startServer } from "../src/server.mjs";
+import { createCodexAdapter } from "../adapters/codex/index.mjs";
 
 const bridgePath = fileURLToPath(new URL("../adapters/codex/mcp.mjs", import.meta.url));
+
+async function waitFor(check) {
+  for (let i = 0; i < 220; i++) {
+    const result = await check();
+    if (result) return result;
+    await delay(25);
+  }
+  assert.fail("Timed out waiting for Codex bridge");
+}
+
+test("standby keeps the desktop available without polling paused roles or keeping a helper", async t => {
+  const roles = [0, 1].map(id => ({ id: String(id), sessionId: randomUUID(), enabled: false }));
+  const desktop = { pipe: "fixture" };
+  const calls = { bindings: 0, starts: 0, closes: 0, heartbeats: 0, sent: 0, acked: 0 };
+  let wake, busy = false;
+  const adapter = createCodexAdapter({
+    async codexBindings() { calls.bindings++; return structuredClone(roles); },
+    async heartbeat(sessions) {
+      calls.heartbeats++;
+      return { deliveries: wake && sessions.some(s => s.id === wake.sessionId) ? [wake] : [] };
+    },
+    async claimCodexWake() { return "new"; },
+    async acknowledge() { calls.acked++; wake = null; },
+    async catalog() { return ["project"]; },
+  }, { pollMs: 20, appToolsFactory() {
+    calls.starts++;
+    return {
+      async read(id) { return { thread: { id, kind: "codex", hostId: "local", status: busy ? "active" : "idle" } }; },
+      async send() { calls.sent++; return { turnId: randomUUID() }; },
+      close() { calls.closes++; },
+    };
+  } });
+  t.after(() => adapter.close());
+  const enable = (index, enabled) => adapter.withRoleAction("enable", roles[index].id, async () => {
+    roles[index].enabled = enabled;
+    return { enabled };
+  });
+  const waiting = new AbortController();
+  let resumed = false;
+  const standby = Promise.resolve(adapter.attach(desktop, waiting.signal)).then(() => { resumed = true; });
+  await adapter.attach(desktop); // Older MCP instances still renew without waiting.
+  await delay(125);
+  assert.equal(resumed, false);
+  assert.equal(calls.starts, 0);
+  assert.equal(calls.heartbeats, 0);
+  assert.ok(calls.bindings <= 1);
+  assert.deepEqual(await adapter.command("catalog", { ...desktop, sessionId: roles[0].sessionId }), ["project"]);
+  assert.equal(calls.starts, 1);
+  assert.equal(calls.closes, 1);
+  const now = Date.now;
+  t.mock.method(Date, "now", () => now() + 30000); // Older than the active link's 20 s lease.
+  await enable(0, true);
+  await waitFor(() => resumed && calls.heartbeats >= 2);
+  await standby;
+  await enable(1, true);
+  await enable(0, false);
+  const before = calls.heartbeats;
+  await waitFor(() => calls.heartbeats >= before + 2);
+  assert.equal(calls.starts, 2);
+  assert.equal(calls.closes, 1);
+  wake = { id: "notice", sessionId: roles[1].sessionId, text: "new task" };
+  await waitFor(() => calls.sent === 1);
+  await enable(1, false);
+  await waitFor(() => calls.acked === 1 && calls.closes === 2);
+  const paused = { ...calls };
+  await delay(100);
+  assert.deepEqual(calls, paused);
+  busy = true;
+  await assert.rejects(adapter.withRoleAction("unbindRole", roles[0].id, () => assert.fail("running")), /回合结束/);
+  assert.equal(calls.starts, calls.closes);
+  busy = false;
+  await enable(1, true);
+  await waitFor(() => calls.heartbeats > paused.heartbeats);
+  assert.equal(calls.sent, 1);
+  assert.equal(calls.starts, calls.closes + 1);
+});
+
+test("idle MCP connections release on disconnect and shutdown, including multiple registrations", async t => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "lingflow-codex-standby-"));
+  const app = await startServer({ dataDir, port: 0, codexOptions: {
+    appToolsFactory: () => assert.fail("registration alone must not start App tools"),
+  } });
+  t.after(() => app.close());
+  const configuration = readConfig(dataDir);
+  writeFileSync(configuration.path, JSON.stringify({ ...configuration, port: app.port }));
+  let pending = 0;
+  app.server.on("request", (req, res) => {
+    if (req.url !== "/api/bridge/codex/attach") return;
+    pending++;
+    res.once("close", () => { pending--; });
+  });
+  const start = () => {
+    const child = spawn(process.execPath, [bridgePath, dataDir], {
+      windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
+      env: { ...process.env, CODEX_APP_TOOLS_PIPE_PATH: "fixture-desktop" },
+    });
+    t.after(() => child.kill());
+    return child;
+  };
+  const first = start(), second = start();
+  await waitFor(() => pending === 2);
+  first.stdin.end();
+  await waitFor(() => first.exitCode === 0 && pending === 1);
+  await app.close();
+  await waitFor(() => pending === 0);
+  second.stdin.end();
+  await waitFor(() => second.exitCode === 0);
+});
 
 test("Codex App binds an existing project chat and coordinates DSH and Codex members", async t => {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "lingflow-codex-app-test-"));
@@ -21,18 +130,20 @@ test("Codex App binds an existing project chat and coordinates DSH and Codex mem
   const controllerChat = thread(), developerChat = thread(), foreignChat = thread(dataDir);
   const threads = [controllerChat, developerChat, foreignChat];
   const deliveries = [];
+  let helpers = 0;
   const app = await startServer({
     dataDir, port: 0,
     codexOptions: {
       pollMs: 50,
       appToolsFactory() {
+        helpers++;
         return {
           async read(id) { return { thread: threads.find(item => item.id === id), turns: [] }; },
           async send(id, text) {
             deliveries.push({ id, text });
             return { turnId: randomUUID() };
           },
-          close() {},
+          close() { helpers--; },
         };
       },
     },
@@ -78,15 +189,6 @@ test("Codex App binds an existing project chat and coordinates DSH and Codex mem
   const ui = (command, args, expected) => post("ui/call", app.uiToken, { command, args, operationId: randomUUID() }, expected);
   const dsh = (route, body) => post("bridge/" + route, configuration.bridgeToken, body);
   const snapshot = () => post("ui/snapshot", app.uiToken, {});
-  async function waitFor(check) {
-    for (let i = 0; i < 220; i++) {
-      const result = await check();
-      if (result) return result;
-      await delay(25);
-    }
-    assert.fail("Timed out waiting for member delivery");
-  }
-
   assert.deepEqual((await rpc("tools/list", {})).tools.map(item => item.name), ["lingflow_connect", "lingflow_team"]);
   const project = await ui("createProject", { name: "Mixed team", root });
   const add = (kind, name, provider) => ui("addRole", { projectId: project.id, kind, name, provider });
@@ -149,4 +251,13 @@ test("Codex App binds an existing project chat and coordinates DSH and Codex mem
   await ui("unbindRole", { roleId: developer.id, expectedSessionId: developerChat.id });
   assert.equal((await snapshot()).roles.find(role => role.id === developer.id).sessionId, null);
   assert.equal((await connect(developerChat, developer.id)).confirmed, false);
+  controllerChat.status = "active";
+  await waitFor(async () => (await snapshot()).roles.find(role => role.id === controller.id).state === "running");
+  await ui("enable", { roleId: controller.id, enabled: false });
+  await waitFor(() => helpers === 0);
+  const unbind = expected => ui("unbindRole", { roleId: controller.id, expectedSessionId: controllerChat.id }, expected);
+  assert.match((await unbind(400)).error, /回合结束/);
+  controllerChat.status = "idle";
+  assert.equal((await unbind()).sessionId, null);
+  assert.equal(helpers, 0);
 });

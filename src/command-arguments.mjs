@@ -8,6 +8,7 @@ export const requiredArguments = Object.freeze({
   buildCache: ['projectId'],
   previewPlan: ['requirementId', 'sources', 'tickets'], dispatchPlan: ['requirementId', 'sources', 'tickets'],
   planIntake: ['requirementId', 'sources'],
+  saveTicket: ['requirementId', 'file', 'markdown'],
   createProject: ['name', 'root'], deleteProject: ['projectId'], renameProject: ['projectId', 'name'], addRole: ['projectId', 'kind', 'name'],
   setControllerPolicy: ['projectId'], setAutoPatrol: ['projectId', 'enabled'],
   publishPlan: ['text', 'sources'], message: ['text'], savePromptPreset: ['name', 'identityPrompt'],
@@ -35,7 +36,7 @@ export const requiredArguments = Object.freeze({
 
 const absent = value => value === undefined || value === null || typeof value === 'string' && !value.trim();
 const fieldsFor = command => Object.hasOwn(requiredArguments, command) ? requiredArguments[command] : [];
-const shape = command => ({ command: 'string', args: 'JSON 字符串，含 ' + (fieldsFor(command).join('、') || '本命令参数') });
+const shape = command => ({ command: 'string', args: 'JSON 对象或其 JSON 字符串，含 ' + (fieldsFor(command).join('、') || '本命令参数') });
 const parserFailures = new WeakSet();
 const rejected = result => { parserFailures.add(result); return result; };
 // Failures carry no serialized implementation tags. A private identity set
@@ -62,7 +63,7 @@ export function parseCommandRequest(input, { envelope = true, required = [] } = 
     .map(field => ({ field, message: `未知字段 ${field}，已忽略` })) : [];
   const failure = (error, fields = {}) => ({ error, command, ...fields, acceptedShape: shape(command),
     acceptedArgsFormats: ['JSON string', 'object'],
-    hint: '嵌套负载必须放在 args 字段，内容为 JSON 字符串；也接受 JSON 对象' + (warnings.length ? '。' + warnings.map(item => item.message).join('；') : ''),
+    hint: '嵌套负载放在 args 字段。DSH 直接传 JSON 对象，Codex MCP 传对象的 JSON 字符串' + (warnings.length ? '。' + warnings.map(item => item.message).join('；') : ''),
     ...(warnings.length && { warnings }) });
   if (absent(command)) return failure('missing-argument', { missing: ['command'] });
   const parsed = parseCommandArgs(input?.args);
@@ -96,14 +97,17 @@ export function findRecord(records, id) {
 const samples = { enabled: true, writes: [], sources: { spec: 'spec.md', tickets: 'tickets.md', attempts: 'attempts.md' },
   tickets: [{ key: 'R1-01', developerId: '<uuid>' }], confirmPaths: [], groups: [], root: 'E:/project',
   risk: 'low', kind: 'developer', command: 'previewPlan', verdict: 'pass' };
-export const commandExamples = Object.entries(requiredArguments).map(([command, fields]) => {
+const examples = Object.entries(requiredArguments).map(([command, fields]) => {
   const args = Object.fromEntries(fields.map(field => [field, samples[field] ?? (/(Id$|^id$|^supersededBy$)/.test(field) ? '<uuid>' : '填写' + field)]));
   if (command === 'checkStatus') args.taskId = '<uuid>';
   if (command === 'closeRound') Object.assign(args, { requirementId: '<uuid>', reviewId: '<roundAcceptance.reviewId>' });
   if (command === 'confirmForeignDirty') args.confirmByOwnership = { 'path/to/file': { taskId: '<peerTaskId>' } };
   if (command === 'dispatch') args.readOnly = true;
-  return `${command}: ${JSON.stringify({ command, args: JSON.stringify(args) })}`;
-}).join('\n');
+  return { command, args };
+});
+export const objectCommandExamples = examples.map(call => `${call.command}: ${JSON.stringify(call)}`).join('\n');
+export const commandExamples = examples.map(({ command, args }) =>
+  `${command}: ${JSON.stringify({ command, args: JSON.stringify(args) })}`).join('\n');
 
 export const requireValue = (value, message) => {
   if (!value) throw Error(message);

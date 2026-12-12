@@ -103,6 +103,8 @@ test("foreign commits are recorded once as non-actionable drift without blocking
   const args = { taskId: f.taskId };
   const diagnosis = f.call("Lead", "diagnoseTask", args);
   assert.equal(diagnosis.historyAdvance.to, to);
+  // An unread notice created by an older runtime gains the new disposition when the same advance is rechecked.
+  f.store.change(state => { delete state.notices.find(notice => notice.key.startsWith("git-drift:")).suppressed; });
   const drift = f.wf.call("Dev", "describeDrift", args);
   assert.deepEqual(drift.committedBetween, ["unrelated.cjs"]);
   assert.deepEqual(drift.conflicts, []);
@@ -112,6 +114,7 @@ test("foreign commits are recorded once as non-actionable drift without blocking
   const notes = f.call("Lead", "inbox").notices.filter(notice => notice.key.startsWith("git-drift:"));
   assert.equal(notes.length, 1);
   assert.equal(notes[0].actionable, false);
+  assert.equal(notes[0].suppressed, true);
   assert.deepEqual(notes[0].drift, { from, to, committedBetween: ["unrelated.cjs"], conflicts: [], commits: [to], origin: "unattributed" });
   assert.equal(f.store.db.prepare("SELECT count(*) AS count FROM events WHERE kind='git.drift'").get().count, 1);
   const times = f.call("Lead", "inspect", args);

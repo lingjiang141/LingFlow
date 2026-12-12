@@ -153,16 +153,37 @@ test("ensureService starts exactly one service and reuses it", async (t) => {
     }
     await new Promise((resolve) => setTimeout(resolve, 600));
   });
-  owned = await ensureService({ dataDir, timeoutMs: 25000 });
+  const [first, concurrent] = await Promise.all([
+    ensureService({ dataDir, timeoutMs: 25000 }),
+    ensureService({ dataDir, timeoutMs: 25000, owner: "desktop" }),
+  ]);
+  owned = first.mode === "owned" ? first : concurrent;
+  const attached = owned === first ? concurrent : first;
+  assert.equal(attached.mode, "external");
+  assert.equal(concurrent.pid, owned.pid);
+  assert.equal(concurrent.owner, owned.owner);
   assert.equal(owned.mode, "owned");
   assert.ok(Number.isInteger(owned.pid));
   const probe = await probeInstance(port, { token: owned.uiToken });
   assert.equal(probe.running, true);
   assert.equal(probe.authorized, true);
-  const second = await ensureService({ dataDir, timeoutMs: 5000 });
+  const second = await ensureService({ dataDir, timeoutMs: 5000, owner: owned.owner });
   assert.equal(second.mode, "owned");
   assert.equal(second.pid, owned.pid);
   assert.equal(second.port, port);
+  await attached.stopIfOwned();
+  const otherOwner = owned.owner === "desktop" ? "panel" : "desktop";
+  await assert.rejects(restartService({ dataDir, owner: otherOwner }), /不能重启/);
+  assert.equal((await probeInstance(port, { token: owned.uiToken })).pid, owned.pid);
+  const replacement = await restartService({ dataDir, timeoutMs: 25000, owner: owned.owner });
+  const stale = owned;
+  owned = replacement;
+  assert.equal(owned.owner, stale.owner);
+  await assert.rejects(stale.stop(), /无法停止/);
+  assert.equal((await probeInstance(port, { token: owned.uiToken })).pid, owned.pid);
+  await stale.stopIfOwned();
+  assert.equal((await probeInstance(port)).running, false);
+  owned = null;
 });
 
 test("restartService refuses a service it did not start", async (t) => {

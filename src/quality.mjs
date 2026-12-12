@@ -7,7 +7,8 @@ import { planningDiff, readSpecVersion, specImpact, planningDecisionOptions } fr
 import { checkShape, invalidPlan, planSchema, unknownFields, violation } from "./plan-schema.mjs";
 import { alignBrowserArgv, assertCheckOwnership, freezeBrowserChecks, INDEPENDENT_LIMIT_MS, normalizeBrowserArgv } from "./verification-policy.mjs";
 import { splitHiveTickets, ticketSourcePaths } from "./hive-plan.mjs";
-import { coversPath, fingerprint, fingerprintEntries, fingerprintEol, implementationFingerprint, implementationTreeFingerprint, normalizeEol, overlaps, ownershipFingerprints, scopePaths } from "./files.mjs";
+import { sameTicketTerms } from "./planning-contract.mjs";
+import { coversPath, fingerprint, fingerprintEntries, fingerprintEol, implementationFingerprint, implementationTreeFingerprint, normalizeEol, overlaps, ownershipFingerprints, scopePaths, sharedInputBytes } from "./files.mjs";
 import { commandProgress, gitCommandTimeout } from "./execution-policy.mjs";
 import { ownershipPolicy } from "./ownership-policy.mjs";
 import { preparationContract } from "./check-preparation.mjs";
@@ -171,7 +172,7 @@ export function readVerification(input, { root, writes, risk, warnings = [], pre
   if (!testWrites.length || testWrites.some((file)=>!coversPath(writes,file)))
     add(".testWrites","必须声明写入范围内的行为测试文件",["test/example.test.cjs"],"把必改测试加入 writes 与 testWrites；只读回归文件放入 inputs");
   const entries = attempt(".checks", [checkShape],"提交冻结检查数组",()=>list(input.checks ?? (developerChecksPending ? [] : undefined),"检查方案",20),[]);
-  const checks = [];
+  const checks = [], ownershipChecks = [];
   for (const [index, check] of entries.entries()) {
     const at = ".checks[" + index + "]";
     const before = issues.length;
@@ -184,7 +185,8 @@ export function readVerification(input, { root, writes, risk, warnings = [], pre
     const argv = attempt(at+".argv",checkShape.argv,"使用参数数组，不用 shell 字符串",()=>commandArgs(normalizeBrowserArgv(check?.argv)),[]);
     const covers = attempt(at+".covers",stage==="regression"?[]:checkShape.covers,"引用现有 AC；regression 不计 AC 覆盖",()=>[...new Set(list(check?.covers ?? (stage==="regression"?[]:undefined),"检查覆盖"))],[]);
     if ((stage==="regression" ? covers.length : !covers.length || covers.some((ac)=>!acIds.has(ac))))
-      add(at+".covers","检查必须关联已有验收条款；regression 的 covers 必须为空",stage==="regression"?[]:[...acIds],"补上真实覆盖的 AC，或将纯回归标成 regression");
+      add(at+".covers","检查必须关联已有验收条款；regression 的 covers 必须为空",stage==="regression"?[]:[...acIds],"补上真实覆盖的 AC，或将纯回归标成 regression",
+        stage === "regression" ? { path: prefix + at + ".covers", value: [] } : undefined);
     const inputs = attempt(at+".inputs",checkShape.inputs,"填写所有实际输入的项目相对路径",()=>scopePaths(check?.inputs),[]);
     if (!inputs.length) add(at+".inputs","检查必须声明实际输入",checkShape.inputs,"填写检查实际读取的路径");
     const controller = ["independent","controller"].includes(stage);
@@ -212,9 +214,11 @@ export function readVerification(input, { root, writes, risk, warnings = [], pre
       timeoutMs,preStepBudgetMs:preparation.preSteps.reduce((sum,step)=>sum+step.timeoutMs,0),
       remedy:'按构建实测下限为新票预留至少三倍前置预算，并给每一步填写合理 timeoutMs；本提示不修改冻结检查。'});
     if (controller && preparation.preSteps?.length) add(at+".preSteps", "主控短探针不能执行构建前置", [], "将构建交开发检查");
-    if (issues.length===before) checks.push({ id, stage, argv, covers, inputs, timeoutMs, expectedExit, expectedOutput,
+    const candidate = { id, stage, argv, covers, inputs, timeoutMs, expectedExit, expectedOutput,
       ...(check.redMode && { redMode: check.redMode }),
-      ...(resources.length && { resources }), ...(failureOutput&&{failureOutput}), ...(preparation.requiredArtifacts?.length && preparation) });
+      ...(resources.length && { resources }), ...(failureOutput&&{failureOutput}), ...(preparation.requiredArtifacts?.length && preparation) };
+    if (stages.includes(stage) && argv.length && inputs.length) ownershipChecks.push({ candidate, at });
+    if (issues.length === before) checks.push(candidate);
   }
   alignBrowserArgv(checks, input.browserE2E, warnings, prefix, entries);
   for(const issue of probeSeparationIssues(checks))add('.checks.'+issue.checkId+'.'+issue.field,issue.message,
@@ -256,7 +260,7 @@ export function readVerification(input, { root, writes, risk, warnings = [], pre
   if (!developerChecksPending && uncovered.length) add(".checks","完整检查未覆盖验收条款："+uncovered.join("、"),{stage:"full",covers:uncovered},"添加真实验证这些 AC 的 full 检查，保持原 AC");
   if (risk!=="high"&&!checks.some((c)=>c.stage==="independent")) add(".checks","免审实施票必须指定主控独立验收检查",{...checkShape,stage:"independent",timeoutMs:15000},"增加真实、低负载的独立探针");
   if (risk==="high"&&checks.some((c)=>c.stage==="independent")) add(".checks","高风险实施票走独立审查",{stage:"controller"},"如确需主控短探针，改用 controller");
-  for (const check of checks) attempt(".checks."+check.id,check.stage==="regression"?{stage:"regression",covers:[]}:{...checkShape,timeoutMs:INDEPENDENT_LIMIT_MS},
+  for (const { candidate: check, at } of ownershipChecks) attempt(check.id ? ".checks."+check.id : at,check.stage==="regression"?{stage:"regression",covers:[]}:{...checkShape,timeoutMs:INDEPENDENT_LIMIT_MS},
     "主控仅用短探针；浏览器回归用 regression，证据检查绑定具名用例",()=>assertCheckOwnership(root,check));
   for (const [index, entry] of (Array.isArray(input.browserE2E) ? input.browserE2E : []).entries())
     unknownFields(entry, ["file","title","reason","covers"], prefix+".browserE2E["+index+"]", warnings);
@@ -304,20 +308,49 @@ export function threeDimensions(input, checks, field = "") {
   );
 }
 
+let roundGitHistory;
+export function withRoundGitHistory(work) {
+  const previous = roundGitHistory;
+  roundGitHistory = { entries: new Map(), bytes: 0 };
+  try { return work(); } finally { roundGitHistory = previous; }
+}
+
+function immutableGitRead(args, input) {
+  const command = args[0] === "--literal-pathspecs" ? args[1] : args[0];
+  const objectId = value => /^[a-f0-9]{40,64}$/.test(value);
+  const beforePaths = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+  if (command === "ls-tree") return objectId(beforePaths.at(-1));
+  if (command === "diff" || command === "merge-base") return beforePaths.slice(-2).every(objectId);
+  if (command === "log") {
+    const range = beforePaths.at(-1)?.split("..");
+    return range?.length === 2 && range.every(objectId);
+  }
+  if (command === "cat-file") return args[1] === "blob" ? objectId(args[2]) :
+    args[1] === "--batch" && typeof input === "string" && input.trimEnd().split("\n").every(objectId);
+  return false;
+}
+
 export function readGit(root, args, encoding = "utf8", input) {
-  try { return execFileSync(
-    "git",
-    ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args],
-    {
+  const cache = roundGitHistory;
+  const key = cache && immutableGitRead(args, input) ? JSON.stringify([root, args, encoding, input]) : null;
+  if (key && cache.entries.has(key)) return cache.entries.get(key);
+  commandProgress({ phaseDetail: "git-" + (args[0] === "--literal-pathspecs" ? args[1] : args[0]) });
+  try {
+    const result = execFileSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], {
       cwd: root,
       encoding,
       windowsHide: true,
       maxBuffer: 16 * 1024 * 1024,
       timeout: gitCommandTimeout(),
-      input,
+      input: encoding === "buffer" && typeof input === "string" ? Buffer.from(input) : input,
       stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-    },
-  ); } catch (error) {
+    });
+    if (key && cache.entries.size < 256 && cache.bytes + Buffer.byteLength(result) <= 8 * 1024 * 1024) {
+      cache.entries.set(key, result);
+      cache.bytes += Buffer.byteLength(result);
+    }
+    return result;
+  } catch (error) {
     if (error.code === "ETIMEDOUT") error.verificationCode = "ownership-timeout";
     throw error;
   }
@@ -361,8 +394,35 @@ function committedImplementationReader(root, writes, head, eol, sourceFiles = {}
   };
 }
 
+function readGitBlobs(root, ids, blobs = new Map()) {
+  if (!ids.length) return blobs;
+  if (ids.length > 96) {
+    for (let index = 0; index < ids.length; index += 96) readGitBlobs(root, ids.slice(index, index + 96), blobs);
+    return blobs;
+  }
+  let buffer;
+  try { buffer = readGit(root, ["cat-file", "--batch"], "buffer", ids.join("\n") + "\n"); }
+  catch (error) {
+    if (error.code !== "ENOBUFS" || ids.length === 1) throw error;
+    const half = Math.floor(ids.length / 2);
+    readGitBlobs(root, ids.slice(0, half), blobs);
+    return readGitBlobs(root, ids.slice(half), blobs);
+  }
+  let start = 0;
+  for (const id of ids) {
+    const lineEnd = buffer.indexOf(10, start);
+    const [actual, type, bytes] = buffer.subarray(start, lineEnd).toString("ascii").split(" ");
+    const size = Number(bytes), end = lineEnd + 1 + size;
+    if (lineEnd < 0 || actual !== id || type !== "blob" || !Number.isSafeInteger(size) || size < 0 || buffer[end] !== 10)
+      throw Error("无法读取完整的 Git 文件对象：" + id);
+    blobs.set(id, buffer.subarray(lineEnd + 1, end));
+    start = end + 1;
+  }
+  return blobs;
+}
+
 // Omit head to read the actual index, including files absent from the worktree.
-function gitTreeReader(root, writes, head) {
+function gitTreeReader(root, writes, head, { batch = false, allowUnsupported = false } = {}) {
   const entries = new Map();
   const paths = scopePaths(writes);
   const tree = paths.length ? readGit(root, ["--literal-pathspecs", ...(head
@@ -383,13 +443,21 @@ function gitTreeReader(root, writes, head) {
     const metadata = row.slice(0, tab);
     entries.set(file, (head ? /^100(?:644|755) blob ([a-f0-9]+)$/ : /^100(?:644|755) ([a-f0-9]+) 0$/).exec(metadata)?.[1] ?? false);
   }
+  let blobs;
   return file => {
     const entry = entries.get(file);
     if (entry instanceof Set) return [...entry];
     if (entry === undefined) return null;
-    if (entry === false) throw Error("Git 范围内存在非普通文件或未解决冲突：" + file);
+    if (entry === false) {
+      if (allowUnsupported) return undefined;
+      throw Error("Git 范围内存在非普通文件或未解决冲突：" + file);
+    }
     if (Buffer.isBuffer(entry)) return entry;
-    const bytes = readGit(root, ["cat-file", "blob", entry], "buffer");
+    if (batch && !blobs) {
+      const ids = [...new Set([...entries.values()].filter(value => typeof value === "string"))];
+      blobs = readGitBlobs(root, ids);
+    }
+    const bytes = batch ? blobs.get(entry) : readGit(root, ["cat-file", "blob", entry], "buffer");
     entries.set(file, bytes);
     return bytes;
   };
@@ -406,7 +474,13 @@ export function implementationScopeMatches(task, snapshot) {
     Object.keys(snapshot.sourceFiles).every(file => coversPath(paths, file));
 }
 
-export function projectImplementationBaseline(root, task, nextWrites, previous) {
+export function replayPatch(root, from, to, paths) {
+  if (!paths.length) return Buffer.alloc(0);
+  return readGit(root, ["--literal-pathspecs", "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv",
+    "--no-color", "--diff-algorithm=myers", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/", from, to, "--", ...paths], "buffer");
+}
+
+export function projectImplementationBaseline(root, task, nextWrites, previous, confirmedAdditions = []) {
   const head = previous.sourcesHead ?? previous.head;
   if (!/^[a-f0-9]{40,64}$/.test(head)) return null;
   const writeSets = previous.writes ? [previous.writes] : [task.writes, task.baseline.admissionWrites,
@@ -420,8 +494,21 @@ export function projectImplementationBaseline(root, task, nextWrites, previous) 
       const newPaths = nextWrites.filter(file => !coversPath(writes, file));
       const admitted = [task.baseline, ...(task.scheduleHistory ?? []).map(entry => entry.previous?.baseline)]
         .filter(base => base && (base.sourcesHead ?? base.head) === head && base.sources === previous.sources);
-      if (admitted.some(base => overlaps(newPaths, [...(base.other ?? []).map(([file]) => file), ...(base.excludedPeerDirty ?? [])]))) continue;
-      return { head, writes: [...nextWrites], ...implementationTreeFingerprint({ ...task, writes: nextWrites }, eol, readEntry) };
+      if (admitted.some(base => overlaps(newPaths, [...(base.other ?? []).map(([file]) => file)
+        .filter(file => !confirmedAdditions.includes(file)), ...(base.excludedPeerDirty ?? [])]))) continue;
+      const target = { ...task, writes: nextWrites };
+      const result = { head, writes: [...nextWrites], ...implementationTreeFingerprint(target, eol, readEntry),
+        ...(previous.isolated && { isolated: true }) };
+      if (previous.replay) {
+        const replay = previous.replay;
+        if (implementationSnapshotAtCommit(root, target, replay.parent)?.sources !== result.sources) return null;
+        const delta = nextWrites.length ? readGit(root, ["--literal-pathspecs", "diff", "--no-renames", "--name-only", "-z",
+          replay.parent, replay.deliveryCommit, "--", ...nextWrites]) : "";
+        const paths = scopePaths(delta.split("\0").filter(file => file && !coversPath(task.verification.testWrites, file)));
+        result.replay = { ...replay, paths, patchSha256: createHash("sha256")
+          .update(replayPatch(root, replay.parent, replay.deliveryCommit, paths)).digest("hex") };
+      }
+      return result;
     }
   } catch (error) {
     if (error.verificationCode === "ownership-timeout") throw error;
@@ -583,7 +670,7 @@ export function snapshotFingerprint(files) {
 export function candidateTreeFingerprint(root, task, head, expectedFiles = task.deliveredManifest?.files) {
   const paths = candidatePaths(task);
   const fileDigests = Object.create(null);
-  const readEntry = gitTreeReader(root, paths, head);
+  const readEntry = gitTreeReader(root, paths, head, { batch: true });
   fingerprintEntries(paths, [], undefined, { eol: fingerprintEol, rawPaths: task.verification.testWrites, fileDigests },
     file => candidateGitBytes(root, file, readEntry(file), expectedFiles,
       coversPath(task.verification.testWrites, file)));
@@ -617,10 +704,10 @@ function deliveredSnapshot(task) {
   return snapshot;
 }
 
-function firstDeliveryCommit(root, task, from, to) {
+export function firstDeliveryCommit(root, task, from, to, expectedFiles = task.deliveredManifest?.files) {
   const history = readGit(root, ["--literal-pathspecs", "log", "--first-parent", "--full-history", "--reverse", "--format=%H",
     `${from}..${to}`, "--", ...candidatePaths(task)]).trim().split(/\s+/).filter(Boolean);
-  return [from, ...history].find(commit => candidateTreeFingerprint(root, task, commit) === task.candidate);
+  return [from, ...history].find(commit => candidateTreeFingerprint(root, task, commit, expectedFiles) === task.candidate);
 }
 
 // The delivery manifest can predate the commit that first contains its working-tree files.
@@ -632,19 +719,17 @@ export function deliveredReadWindow(root, task, git, drift) {
       candidateFingerprint(root, task) !== task.candidate || candidateTreeFingerprint(root, task, git.head) !== task.candidate) return;
   try {
     readGit(root, ["merge-base", "--is-ancestor", snapshot.head, git.head]);
-    const from = task.confirmedCommit?.to === task.baseline.head ? task.baseline.head : snapshot.head;
-    const anchor = firstDeliveryCommit(root, task, from, git.head);
-    if (!anchor || anchor === git.head) return;
-    readGit(root, ["merge-base", "--is-ancestor", task.baseline.head, anchor]);
-    const committedBetween = readGit(root, ["diff", "--name-only", "--no-renames", "-z", anchor, git.head, "--"]).split("\0").filter(Boolean);
-    const protectedPaths = [...task.writes, ...task.reads, ...task.verification.testWrites,
+    const deliveryCommit = task.confirmedCommit?.reportId === snapshot.reportId && task.confirmedCommit.deliveryCommit ||
+      firstDeliveryCommit(root, task, snapshot.head, git.head);
+    if (!deliveryCommit) return;
+    // A peer can land before, alongside, or after the first commit of these writes.
+    // Use the frozen comparison base for read drift and the delivery commit for candidate identity.
+    const protectedPaths = [...task.reads,
       ...task.verification.checks.flatMap(check => [...check.inputs, ...(check.requiredArtifacts ?? [])])];
-    const conflicts = committedBetween.filter(file => !livePlanningFile(task, file) && overlaps([file], protectedPaths));
-    if (!conflicts.length || conflicts.some(file => coversPath(task.writes, file) || !coversPath(task.reads, file))) return;
-    // An external input committed alongside the candidate cannot disappear at the anchor.
-    if (drift.committedBetween.some(file => !coversPath(task.writes, file) && overlaps([file], protectedPaths) &&
-        !livePlanningFile(task, file) && !conflicts.includes(file))) return;
-    return { ...drift, from: anchor, deliveryCommit: anchor, frozenBase: task.baseline.head, committedBetween, conflicts,
+    const conflicts = drift.committedBetween.filter(file =>
+      !coversPath(candidatePaths(task), file) && !livePlanningFile(task, file) && overlaps([file], protectedPaths));
+    if (!conflicts.length || conflicts.some(file => !coversPath(task.reads, file))) return;
+    return { ...drift, deliveryCommit, frozenBase: task.baseline.head, conflicts,
       inheritedConflicts: [], blockingCondition: null, candidateEquivalent: true, contentDrift: false };
   } catch (error) {
     if (error.status === 1 || error.status === 128) return;
@@ -670,9 +755,11 @@ function historicalDelivery(root, task, snapshot, git, current) {
 function equivalentCommitPaths(root, task, git, conflicts) {
   const paths = candidatePaths(task);
   const rawPaths = task.verification.testWrites;
+  if (conflicts.some(file => !coversPath(paths, file) || git.dirty.some(dirty => dirty.toLowerCase() === file.toLowerCase()))) return false;
+  const readEntry = gitTreeReader(root, conflicts, git.head, { batch: true, allowUnsupported: true });
   return conflicts.every(file => {
-    if (!coversPath(paths, file) || git.dirty.some(dirty => dirty.toLowerCase() === file.toLowerCase())) return false;
-    const blob = committedSource(root, git.head, file, { allowUnsupported: true });
+    const blob = readEntry(file);
+    if (Array.isArray(blob)) return false;
     const bytes = candidateGitBytes(root, file, blob, task.deliveredManifest?.files, coversPath(rawPaths, file));
     if (bytes === undefined) return false;
     if (!bytes) return !lstatSync(path.join(root, file), { throwIfNoEntry: false });
@@ -748,6 +835,18 @@ export function protectsAdmittedWrites(task, { allowPromotedReads = false } = {}
   return redMatches || historyWidened;
 }
 
+function committedSharedInput(root, task, git, file) {
+  const receipt = task.sharedInputs?.find(input => input.file === file);
+  if (!receipt || coversPath(task.writes, file) || git.dirty.includes(file)) return false;
+  const blob = committedSource(root, git.head, file, { allowUnsupported: true });
+  try {
+    const bytes = sharedInputBytes(root, receipt);
+    if (!blob || !bytes) return blob === bytes;
+    return blob.equals(bytes) || task.baseline.fingerprintEol === "normalize" &&
+      !blob.includes(0) && !bytes.includes(0) && normalizeEol(blob).equals(normalizeEol(bytes));
+  } catch { return false; }
+}
+
 export function baselineDrift(root, task, git = gitState(root), protectedPaths = [], { compareCandidate = false } = {}) {
   const base = task.baseline;
   if (!base) return null;
@@ -767,7 +866,7 @@ export function baselineDrift(root, task, git = gitState(root), protectedPaths =
       .split("\0").filter(Boolean);
   }
   const conflicts = committedBetween.filter((file) => !livePlanningFile(task, file) &&
-    overlaps([file], snapshot ? candidatePaths(task) : protectedPaths));
+    overlaps([file], snapshot ? candidatePaths(task) : protectedPaths) && !committedSharedInput(root, task, git, file));
   const staged = (git.shortStatus ?? []).filter(({ status, file }) => ![" ", "?"].includes(status[0]) &&
     !livePlanningFile(task, file) && overlaps([file], protectedPaths)).map(({ file }) => file);
   const gitBlocker = git.branch !== base.branch || git.branch === "HEAD" ? "Git 分支已改变或处于游离 HEAD" :
@@ -811,9 +910,13 @@ export function committedSource(root, commit, file, { allowUnsupported = false }
 export function committedReadDelivery(root, git, base, file, peers) {
   const candidates = [];
   for (const peer of peers) {
-    if (!["ready", "trial", "accepted"].includes(peer.state) || !peer.candidate ||
-        peer.baseline?.branch !== git.branch || !coversPath(peer.writes, file)) continue;
-    const report = peer.reports?.findLast(item => item.candidate === peer.candidate && item.revision === peer.revision);
+    if (peer.baseline?.branch !== git.branch || !coversPath(peer.writes, file) || peer.releasedScope || peer.scopeReleased) continue;
+    const current = ["ready", "trial", "accepted"].includes(peer.state) && peer.candidate;
+    const returned = !peer.candidate && ["paused", "queued", "rework"].includes(peer.state) &&
+      peer.deliveryVerification?.reportId === peer.deliveredManifest?.reportId;
+    if (!current && !returned) continue;
+    const report = peer.reports?.findLast(item => current ? item.candidate === peer.candidate && item.revision === peer.revision :
+      item.id === peer.deliveredManifest?.reportId);
     const head = report?.manifest?.head;
     const sha256 = report?.manifest?.files?.find(item => item.file === file)?.sha256;
     if (report?.id && /^[a-f0-9]{40,64}$/.test(head ?? "") && /^[a-f0-9]{64}$/.test(sha256 ?? ""))
@@ -842,7 +945,18 @@ export function committedReadDelivery(root, git, base, file, peers) {
     if (proven) return;
     proven = candidate;
   }
-  return proven;
+  if (!proven) return;
+  const peer = peers.find(item => item.id === proven.taskId);
+  if (!peer.candidate) {
+    const snapshot = peer.deliveredManifest;
+    const report = peer.reports.find(item => item.id === proven.reportId);
+    if (peer.candidateScope !== 2 || !snapshot?.files || snapshot.revision !== report.revision || snapshot.head !== proven.head ||
+        snapshotFingerprint(snapshot.files) !== report.candidate ||
+        !firstDeliveryCommit(root, { ...peer, candidate: report.candidate }, proven.head, git.head)) return;
+  }
+  const commit = readGit(root, ["--literal-pathspecs", "log", "--first-parent", "--full-history",
+    "-1", "--format=%H", `${base}..${git.head}`, "--", file]).trim();
+  if (/^[a-f0-9]{40,64}$/.test(commit)) return { ...proven, commit };
 }
 
 // Retire clean outside fingerprints proven by Git, including inputs explicitly
@@ -885,7 +999,8 @@ export function committedOutsideBaseline(root, task, drift, git, protectedPaths 
   return candidates.filter(([file]) => {
     if (!committed.has(file) && !git.tracked.has(file.toLowerCase())) return false;
     const entry = tree.get(file);
-    if (!entry) return committed.has(file) && !lstatSync(path.join(root, file), { throwIfNoEntry: false });
+    if (!entry) return committed.has(file) && !overlaps([file], git.outsideWriteClaims ?? []) &&
+      !lstatSync(path.join(root, file), { throwIfNoEntry: false });
     const blob = /^100(?:644|755) blob ([a-f0-9]+)$/.exec(entry)?.[1];
     if (!blob || !git.tracked.has(file.toLowerCase())) return false;
     let matches = false;
@@ -898,6 +1013,30 @@ export function committedOutsideBaseline(root, task, drift, git, protectedPaths 
       if (!matches) matches = normalized.equals(normalizeEol(readGit(root, ["cat-file", "blob", blob], "buffer")));
     } });
     return matches;
+  });
+}
+
+export function missingOutsideBaseline(root, task, git, additionalProtected = []) {
+  const baseline = task.baseline;
+  if (!baseline?.other?.length || !git.outsideWriteClaims || git.branch === "HEAD" || git.branch !== baseline.branch) return [];
+  const dirty = new Set(git.dirty.map(file => file.toLowerCase()));
+  const protectedPaths = [...git.protectedPaths, ...protectedOwnershipPaths(task), ...git.outsideWriteClaims, ...additionalProtected,
+    ...(task.verification?.checks.flatMap(check => check.requiredArtifacts ?? []) ?? [])];
+  return baseline.other.filter(([file]) => {
+    const lower = file.toLowerCase();
+    if (git.tracked.has(lower) || dirty.has(lower) || overlaps([file], protectedPaths)) return false;
+    // lstat detects dangling links, and a non-directory parent is not evidence of absence.
+    try {
+      if (scopePaths([file])[0] !== file) return false;
+      let absolute = root;
+      for (const segment of file.split("/")) {
+        absolute = path.join(absolute, segment);
+        const entry = lstatSync(absolute, { throwIfNoEntry: false });
+        if (!entry) return true;
+        if (!entry.isDirectory()) return false;
+      }
+    } catch { /* Unreadable paths stay subject to the ownership gate. */ }
+    return false;
   });
 }
 
@@ -937,6 +1076,9 @@ export function recordedBaselineChanges(root, task, plan, git, drift) {
       } catch { /* Invalid old UTF-8 cannot establish provenance. */ }
     }
     const admissionDigest = task.baseline.recordedDirtySources?.[source.file];
+    if (name === "tickets" && clean && frozen && priorPreserved && (!admissionDigest || admissionDigest === source.digest) &&
+        task.ticketSourceReview?.by === "lingflow" && controlDocument(task, source.file) &&
+        sameTicketTerms(previous, planningText(current), task.ticketKey)) continue;
     const proven = clean && (!task.baseline.recordedDirtySources || admissionDigest === source.digest) &&
       priorPreserved && controlDocument(task, source.file) && Boolean(unchangedProof ||
         isRecordAppend(note, name) && fingerprint(root, [source.file], [], undefined, { eol: "raw" }) === toDigest);
@@ -1016,8 +1158,8 @@ export function assertFingerprintMode(task) {
     violations: [{ path: "baseline.fingerprintEol", message, expected: fingerprintEol, actual: old, remedy: nextAction }] });
 }
 
-export function assertScope(root, task, foreignWrites, git = gitState(root, task), protectedPaths = []) {
-  assertFrozenTicket(root, task, git);
+export function assertScope(root, task, foreignWrites, git = gitState(root, task), protectedPaths = [], plan) {
+  assertFrozenTicket(root, task, git, plan);
   assertFingerprintMode(task);
   const drift = baselineDrift(root, task, git, [...task.writes, ...(task.reads ?? []),
     ...(task.verification?.checks.flatMap(check => [...check.inputs, ...(check.requiredArtifacts ?? [])]) ?? []), ...protectedPaths],
@@ -1026,15 +1168,17 @@ export function assertScope(root, task, foreignWrites, git = gitState(root, task
     Error(`Git 基线与冻结范围不一致：${drift.blockingCondition}`),
     { verificationCode: "contract-invalid", drift },
   );
-  assertOutsideScope(root, task, foreignWrites, git, committedOutsideBaseline(root, task, drift, git, protectedPaths));
+  assertOutsideScope(root, task, foreignWrites, git, committedOutsideBaseline(root, task, drift, git, protectedPaths), protectedPaths);
   return Object.assign(git, { drift });
 }
 
-export function assertOutsideScope(root, task, foreignWrites, git, pruned = []) {
+export function assertOutsideScope(root, task, foreignWrites, git, pruned = [], protectedPaths = []) {
+  commandProgress({ phaseDetail: "outside-file-digests" });
   const base = task.baseline;
   const origin = `票 ${task.ticketKey ?? task.id}`;
   const old = new Map(base.other);
   for (const [file] of pruned) old.delete(file);
+  for (const [file] of missingOutsideBaseline(root, task, git, protectedPaths)) old.delete(file);
   const untracked = new Set(git.shortStatus.filter((row) => row.status === "??").map((row) => row.file));
   const inheritedHiveOutputs = new Set(base.inheritedHiveOutputs ?? []);
   const relevant = new Set([...git.dirty, ...old.keys()]);
@@ -1108,16 +1252,24 @@ export function ticketSourceObservation(root, task, git, observedDigest) {
   const reviewed = task.ticketSourceReview;
   const expected = reviewed?.file === source.file && reviewed?.frozenDigest === source.digest ? reviewed.digest : source.digest;
   return { source, digest: observedDigest !== undefined ? observedDigest : bytes ? sourceFileFingerprint(source.file, bytes) : null,
-    expected, staged: Boolean(staged) };
+    expected, staged: Boolean(staged), bytes };
 }
 
 export const ticketSourceReviewStates = ["queued", "paused", "assigned", "rework", "waiting_verification",
   "waiting_review", "reviewing", "waiting_batch", "changes_requested", "ready", "trial"];
 
-export function assertFrozenTicket(root, task, git) {
+export function assertFrozenTicket(root, task, git, plan) {
   const live = ticketSourceObservation(root, task, git);
   if (!live || !live.staged && live.digest === live.expected) return;
   const { source, digest, staged } = live;
+  if (git && digest && !staged && ticketSourceReviewStates.includes(task.state) && controlDocument(task, source.file)) {
+    const frozen = Object.values(plan?.documents ?? {}).find(doc => doc.file === source.file && doc.digest === source.digest);
+    if (frozenSourceBytes(source, frozen?.text) && sameTicketTerms(frozen, planningText(live.bytes), task.ticketKey)) {
+      task.ticketSourceReview = { file: source.file, frozenDigest: source.digest, previousDigest: live.expected, digest,
+        by: "lingflow", reason: "票面写集、验收编号和执行契约均与派发时一致", at: Date.now() };
+      return;
+    }
+  }
   const inspect = { command: "inspectPlan", args: { planId: task.planId, document: source.file, taskId: task.id } };
   const refresh = digest && !staged ? { command: "reviseSchedule", args: { taskId: task.id,
     reason: "已核对当前票面，仅对账文档字节，按冻结验收和检查继续", refreshSourceDigest: true, expectedSourceDigest: digest, writes: task.writes },

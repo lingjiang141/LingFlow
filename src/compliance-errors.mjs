@@ -68,6 +68,7 @@ export function commandSignature(command, task) {
       byTask: { '<peerTaskId>': true },
     },
     requiresAny: ['confirmForeignDirty', 'confirmByOwnership', 'byTask'],
+    missingPath: '同一个 confirmForeignDirty 路径也可填 {taskId:null,deleted:true}。程序核对旧基线、缺失状态、Git 跟踪、冻结范围及在途写入责任。',
     receipt: '逐文件返回 confirmed 和 rejected。至少一项成功时保存确认结果；全部拒绝时返回 contract-invalid。',
   });
   if (command === 'inspect') Object.assign(signature, { default: 'summary', maxBytes: 190000,
@@ -75,6 +76,7 @@ export function commandSignature(command, task) {
   if (command === 'diagnoseTask') signature.optional = { supersedeConflict: '主控确认无法顺序执行时填写冲突原票 ID' };
   if (command === 'describeDrift') signature.optional = { partitionPeerTaskId: '主控只读核对已验收票的暂存 hunk，填写已停写的另一张票 ID' };
   if (command === 'checkStatus') Object.assign(signature, { default: 'compact', detail: ['compact','full'], paging: { offset: 0, limit: '1–200' },
+    fullOnly: '带 taskId 和 fullOnly:true 仅核对当前票所有 full 回执是否有效',
     receiptFields: ['exitCode','failureOutputSeen','testCountSeen','environmentFailure','elapsedMs'] });
   if (command === "unblock") Object.assign(signature, { role: "controller",
     outcomes: ["applied", "confirmation-required", "blocked"], fields: ["chosen", "result", "remainingBlockers", "nextAction"] });
@@ -82,15 +84,18 @@ export function commandSignature(command, task) {
     evidence: "当前候选的实际用户试用结论", records: ["acceptedBy", "candidate", "at"] });
   if (command === "rebindCommittedWork") Object.assign(signature, { role: "controller", gitWrites: false,
     optional: {
+      expectedDeliveryReportId: "诊断给出的当前交付报告 ID，核实后一步交回原票并重绑",
       confirmReadDrift: "按 diagnoseTask 确认已提交的别票交付版本，形如 {相对路径: 原始字节 SHA-256}",
       confirmOwnedDirty: "写集内未提交文件的路径与 SHA-256",
       confirmReadPromotion: "从准入读集扩入写集的路径数组",
       confirmRecordedBaseline: "已入库冻结规划记录的路径与 SHA-256",
     },
-    preconditions: ["已暂停或待重准入且无候选", "同分支快进", "按诊断精确确认变更", "无冲突写入或未完成检查"],
+    preconditions: ["已暂停或待重准入且无候选，或可核实别票只读变更的未验收独立交付", "同分支快进", "按诊断精确确认变更", "无冲突写入或未完成检查"],
   });
   if (command === "roundAcceptance") Object.assign(signature, { roles: ["ui", "controller"], readOnly: true,
-    outcomes: ["in_progress", "ready", "blocked", "accepted", "empty"], fields: ["pending", "skipped", "steps", "drifted", "reviewId"],
+    outcomes: ["in_progress", "ready", "blocked", "accepted", "empty", "unavailable"],
+    fields: ["pending", "skipped", "steps", "drifted", "reviewId", "checkedSteps", "unverified"],
+    timeout: ["phaseDetail", "activeTicket", "checkedTickets", "totalTickets", "scannedFiles"],
     skipped: ["taskId", "ticketKey", "cause", "detail", "reason", "nextAction"] });
   if (command === "closeRound") Object.assign(signature, { roles: ["ui", "controller"],
     scope: "requirementId（兼容 planId 定位其所属需求），含本轮历次派发与补票",
@@ -99,7 +104,8 @@ export function commandSignature(command, task) {
     outcomes: ["accepted", "blocked"], gitWrites: false });
   if (command === "question") signature.optional = { blocking: "布尔值，默认 false，作用域由提问者的角色决定" };
   if (command === "answer") signature.optional = { resume: "布尔值，默认 true，安全时恢复暂停中的原开发责任" };
-  if (command === "message") signature.optional = { roleId: "主控直达的同项目角色", replyTo: "本人收到且可核实发件人的消息或通知 ID" };
+  if (command === "message") signature.optional = { roleId: "主控直达的同项目角色", replyTo: "本人收到且可核实发件人的消息或通知 ID",
+    taskId: "限定在成员当前的原票责任和调度版本内投递", supersedesMessageId: "用本条消息取代本人发给同一成员的旧消息" };
   if (command === "dropPendingInput") Object.assign(signature, { role: "controller",
     fields: { expectedQueueFingerprint: "复制 redeliver.dropAction 中已核对误投的队列指纹" },
     receipt: "先回 pending，宿主对账后从 list.roles[].lastInputDrop 查取消结果及输入 ID" });

@@ -8,7 +8,7 @@ permissions:
 jobs:
   validate:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,7 +17,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
-      - run: npm test
+      - run: node --test --test-concurrency=4 "tests/*.test.mjs"
       - run: npm run test:desktop
       - name: Export source
         run: node scripts/export-project.mjs "$env:RUNNER_TEMP/LingFlow-source"

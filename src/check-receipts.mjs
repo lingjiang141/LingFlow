@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { artifactsIntact } from "./check-preparation.mjs";
+import { commandProgress } from "./execution-policy.mjs";
 import { findRecord as find } from "./command-arguments.mjs";
 import { coversPath, fingerprint, fingerprintEol, overlaps, scopePaths } from "./files.mjs";
 import { checkWithoutBudgets } from "./preparation-budget.mjs";
@@ -41,7 +41,10 @@ export function currentReceiptInputs(root, task, check, fileBytes) {
   const inputs = new Map();
   return job => {
     const version = job.inputScopeVersion ?? 1;
-    if (!inputs.has(version)) inputs.set(version, checkInput(root, task, check, version, fileBytes));
+    if (!inputs.has(version)) {
+      commandProgress({ phaseDetail: "check-input-fingerprint", checkId: check.id });
+      inputs.set(version, checkInput(root, task, check, version, fileBytes));
+    }
     return inputs.get(version);
   };
 }
@@ -113,13 +116,13 @@ export function checkContentMatches(job, input) {
 
 // Rebind the interpretation of an intact receipt, never its recorded input, log or result.
 export function retainWidenedCheck(state, before, after, check, job, git, added) {
-  if (!validCheck(state, before, check, job.id)) return false;
   const root = find(state.projects, before.projectId).root;
   const version = job.inputScopeVersion ?? 1;
   const paths = checkPaths(before, check, version);
   const newPaths = added.filter(file => !coversPath(paths, file));
   const cleanAtCheck = () => !newPaths.length || observedCleanFiles(root, job.worktreeObservation, git, newPaths);
   if (check.stage !== "red") {
+    if (!validCheck(state, before, check, job.id)) return false;
     const input = checkInput(root, after, check, version);
     if (checkContentMatches(job, input)) return true;
     if (!Array.isArray(job.files) || !cleanAtCheck()) return false;
@@ -134,21 +137,22 @@ export function retainWidenedCheck(state, before, after, check, job, git, added)
     return true;
   }
   const previous = before.redBaseline ?? before.baseline, next = after.redBaseline ?? after.baseline;
-  if ((previous.sourcesHead ?? previous.head) !== (next.sourcesHead ?? next.head)) return false;
-  if (job.redSnapshot?.head !== (next.sourcesHead ?? next.head) && !cleanAtCheck()) return false;
-  const original = job.scopeEquivalence?.red;
-  // Undeclared new inputs cannot be excluded from the old failure by inspecting the command.
-  const guards = scopePaths([...(original?.guards ?? []), ...(hasScopedTest(before, check) ? [] :
-    added.filter(file => !coversPath(before.writes, file) && !coversPath(check.inputs, file)))]);
-  const guardDigest = fingerprint(root, guards, [], undefined, { eol: "raw" });
-  if (guards.length) {
-    const head = job.redSnapshot?.head ?? job.worktreeObservation?.head;
-    const recorded = implementationSnapshotAtCommit(root, { writes: guards, verification: { testWrites: [] } }, head ?? "");
-    if (!recorded || recorded.sources !== guardDigest) return false;
+  if (next.replay || previous.replay) return false;
+  const head = next.sourcesHead ?? next.head;
+  if ((previous.sourcesHead ?? previous.head) !== head) return false;
+  const introduced = added.filter(file => !coversPath(before.writes, file));
+  // An isolated red ran on the complete commit tree. For a worktree red,
+  // prove the additions were clean at execution and matched the historical red tree.
+  if (introduced.length && job.redSnapshot?.head !== head) {
+    if (!observedCleanFiles(root, job.worktreeObservation, git, introduced)) return false;
+    const historical = implementationSnapshotAtCommit(root, { writes: introduced, verification: { testWrites: [] } }, head);
+    if (!historical || historical.sources !== fingerprint(root, introduced)) return false;
   }
-  job.scopeEquivalence = { red: { writes: original?.writes ?? [...before.writes],
-    snapshot: original ? original.snapshot : redSnapshotSpec(before, check),
-    head: next.sourcesHead ?? next.head, sources: next.sources, guards, guardDigest } };
+  const prior = job.scopeEquivalence?.red;
+  const proof = redEvidence(root, after, check, next.sources, 2);
+  if (job.redTestProof && job.redTestProof !== proof.redTestProof || !validCheck(state, before, check, job.id)) return false;
+  job.scopeEquivalence = { red: { head, sources: next.sources,
+    snapshot: prior ? prior.snapshot : redSnapshotSpec(before, check), proof: proof.redProof, testProof: proof.redTestProof } };
   return true;
 }
 
@@ -165,24 +169,37 @@ function matchesWidenedInputs(root, task, job, fileBytes) {
 function matchesRedReceipt(root, task, check, job) {
   const scope = job.scopeEquivalence?.red;
   const basis = task.redBaseline ?? task.baseline;
-  if (scope && (scope.head !== (basis.sourcesHead ?? basis.head) || scope.sources !== basis.sources ||
-      fingerprint(root, scope.guards, [], undefined, { eol: "raw" }) !== scope.guardDigest)) return false;
-  const original = scope ? { ...task, writes: scope.writes } : task;
+  if (scope && (scope.head !== (basis.sourcesHead ?? basis.head) || scope.sources !== basis.sources)) return false;
+  if (!scope && job.redImplementationBaseline && job.redImplementationBaseline !== basis.sources) return false;
   const existingDelivery = ["ready", "trial", "accepted", "waiting_review", "reviewing", "waiting_verification", "waiting_batch"].includes(task.state);
-  if (!(existingDelivery && !job.redSnapshot) && !redSnapshotValid(job, job.receipt, scope ? scope.snapshot : redSnapshotSpec(task, check))) return false;
+  // Validate every original pin against the recorded observation. Only execution inputs have
+  // to match the current pins when an independently verified read moves on.
+  if (!(existingDelivery && !job.redSnapshot && !basis.replay && !basis.isolated) && !redSnapshotValid(job, job.receipt,
+    scope && !basis.replay ? scope.snapshot : redSnapshotSpec(task, check), scope ? undefined : [...check.inputs, ...(check.requiredArtifacts ?? [])])) return false;
+  if (scope?.proof) {
+    const current = redEvidence(root, task, check, basis.sources, 2);
+    return scope.proof === current.redProof && scope.testProof === current.redTestProof;
+  }
+  // Previously persisted grants used live file guards. Keep verifying their original proof.
+  if (scope && fingerprint(root, scope.guards, [], undefined, { eol: "raw" }) !== scope.guardDigest) return false;
+  const original = scope ? { ...task, writes: scope.writes } : task;
   return job.redProofVersion === 2
     ? job.redProof === redEvidence(root, original, check, job.redImplementationBaseline, 2).redProof &&
       job.redTestProof === fingerprint(root, task.verification.testWrites, [], undefined, { eol: "raw" })
     : job.redProof === redProof(root, original, check);
 }
 
-export function invalidateCheckReceipts(state, task, checkIds, reason) {
-  if (!checkIds.length) return;
+export function invalidateCheckReceipts(state, task, checkIds, reason, invalidatedBy) {
+  const invalidated = [];
+  if (!checkIds.length) return invalidated;
   for (const job of state.checkJobs) {
     if (job.taskId !== task.id || job.state !== "passed" || job.invalidated || !checkIds.includes(job.check.id)) continue;
     job.invalidated = true;
     if (reason) job.invalidationReason = reason;
+    if (invalidatedBy) job.invalidatedBy = invalidatedBy;
+    invalidated.push({ checkId: job.check.id, jobId: job.id, reason, ...(invalidatedBy && { invalidatedBy }) });
   }
+  return invalidated;
 }
 
 export function invalidatedReceiptReason(task, check, job, input, root) {
@@ -198,15 +215,27 @@ export function invalidatedReceiptReason(task, check, job, input, root) {
 
 function checkArtifactsAvailable(state, root, job) {
   const preparation = job.receipt?.preparation;
-  if (artifactsIntact(root, preparation)) return true;
-  if (preparation?.artifactsVerified !== true) return false;
-  // A later verified build can account for changed shared products. Keep
-  // rejecting changes with no recorded producer, including manual edits.
-  return preparation.artifacts.every(artifact => artifactsIntact(root, { artifacts: [artifact] }) ||
-    state.checkJobs.some(later => later.id !== job.id && later.root === job.root && later.finishedAt > job.finishedAt &&
-      later.state === "passed" && later.receipt?.preparation?.artifactsVerified === true &&
-      later.check.preSteps?.some(step => coversPath(step.outputs, artifact.file)) &&
-      later.receipt.preparation.artifacts.some(output => output.file === artifact.file && artifactsIntact(root, { artifacts: [output] }))));
+  const artifacts = preparation?.artifacts ?? [];
+  if (!artifacts.length) return true;
+  commandProgress({ phaseDetail: "check-artifacts", checkId: job.check.id, scannedArtifacts: 0, totalArtifacts: artifacts.length });
+  try {
+    for (const [index, { file, hash }] of artifacts.entries()) {
+      // Observe the current output once. Later receipts describe the same live path.
+      let artifactFiles = 0;
+      commandProgress({ artifact: file, artifactFiles });
+      const actual = fingerprint(root, [file], [], undefined, { eol: "raw", onFileBytes: () => {
+        if (++artifactFiles % 128 === 0) commandProgress({ artifactFiles });
+      } });
+      commandProgress({ scannedArtifacts: index + 1, artifactFiles });
+      if (actual === hash) continue;
+      if (preparation.artifactsVerified !== true || !state.checkJobs.some(later =>
+        later.id !== job.id && later.root === job.root && later.finishedAt > job.finishedAt && later.state === "passed" &&
+        later.receipt?.preparation?.artifactsVerified === true &&
+        later.check.preSteps?.some(step => coversPath(step.outputs, file)) &&
+        later.receipt.preparation.artifacts.some(output => output.file === file && output.hash === actual))) return false;
+    }
+    return true;
+  } catch { return false; }
 }
 
 export function validCheck(state, task, check, jobId, fileBytes) {
@@ -220,14 +249,12 @@ export function validCheck(state, task, check, jobId, fileBytes) {
       task.budgetReceiptIds?.includes(job.id) && sameCheckRecipe(checkWithoutBudgets(job.check), checkWithoutBudgets(check))) &&
     job.fingerprintEol === fingerprintEol && !job.invalidated &&
     job.state === "passed" && !job.receipt?.environmentFailure &&
-    (red || checkArtifactsAvailable(state, root, job)) &&
     (red ? matchesRedReceipt(root, task, check, job) : checkContentMatches(job, inputFor(job)) && matchesWidenedInputs(root, task, job, fileBytes)) &&
-    (!red || intactOutput(job) && redReceiptValid(check, job.receipt, readFileSync(job.output, "utf8"))) &&
-    intactOutput(job));
+    intactOutput(job) && (red ? redReceiptValid(check, job.receipt, readFileSync(job.output, "utf8")) : checkArtifactsAvailable(state, root, job)));
 }
 
 export function upstreamRed(state, task, check, jobId) {
-  if (check.stage !== "red" || !task.baseline || task.redBaselinePending ||
+  if (check.stage !== "red" || !task.baseline || task.redBaselinePending || task.redBaseline?.replay ||
       !(task.redInheritedWrites ?? task.baseline.admissionOwnedDirty ?? task.ownedDirty ?? []).some(file =>
         coversPath(task.writes, file) && !coversPath(task.verification.testWrites, file))) return;
   const pair = task.verification.checks.find(green => green.stage === "green" && check.id === green.id + "-red" &&
@@ -309,14 +336,14 @@ export function assessDeliveredReads(state, task, root, anchor, readDrift) {
   return { retainedChecks, rerunChecks, equivalents };
 }
 
-export function historicalCheck(state, task, check) {
+export function historicalCheck(state, task, check, { readProvenance = false } = {}) {
   const proof = task.deliveryVerification?.checks.find(item => item.checkId === check.id);
   if (!proof) return;
   const job = state.checkJobs.find(item => item.id === proof.jobId);
   if (job && (job.taskId === task.id && sameCheckRecipe(job.check, check) ||
       check.stage === "red" && proof.upstreamTaskId === job.taskId && job.receipt?.failureOutputSeen === true) &&
       job.fingerprintEol === fingerprintEol &&
-      job.state === "passed" && !job.invalidated && !job.receipt?.environmentFailure &&
+      job.state === "passed" && (readProvenance || !job.invalidated) && !job.receipt?.environmentFailure &&
       job.receipt?.outputHash === proof.outputHash && intactOutput(job)) return job;
 }
 
@@ -334,7 +361,7 @@ export function recordDeliveryVerification(state, task, batchJob) {
   }
 }
 
-export function assertRoundDeliveryProof(state, task) {
+export function assertRoundDeliveryProof(state, task, options) {
   const report = task.reports.findLast(item => item.revision === task.revision && item.candidate === task.candidate);
   verify(report && report.id === task.deliveryVerification?.reportId, "evidence-missing", "缺少绑定本次修订和候选的冻结交付报告");
   verify(task.verification?.checks?.length, "evidence-missing", "缺少冻结检查契约");
@@ -344,7 +371,8 @@ export function assertRoundDeliveryProof(state, task) {
   "evidence-missing", "交付报告引用的检查与冻结回执不匹配");
   // Compare with the checks frozen at delivery, since subsequent tickets may have changed the inputs.
   for (const check of task.verification.checks) {
-    const job = historicalCheck(state, task, check);
+    commandProgress({ phaseDetail: "check-frozen-receipt", checkId: check.id });
+    const job = historicalCheck(state, task, check, options);
     verify(job?.projectId === task.projectId && (leadCheck(check) ||
       report.checks?.some(reference => reference.checkId === check.id && reference.jobId === job.id)),
     "evidence-missing", "冻结交付检查缺失、失败或已失效：" + check.id);
@@ -357,6 +385,7 @@ export function assertDeliveryProof(state, task, final = false, historicalCommit
   const checks = [];
   for (const check of task.verification.checks) {
     if (leadCheck(check) && !final) continue;
+    commandProgress({ phaseDetail: "check-receipt", checkId: check.id });
     const job = historicalCommit ? historicalCheck(state, task, check) : leadCheck(check) ? validCheck(state, task, check) :
       report?.checks?.map(proof => proof?.jobId && deliveryCheck(state, task, check, proof.jobId)).find(Boolean);
     verify(job, "evidence-missing", "交付证据缺失、失效或已变化：" + check.id);

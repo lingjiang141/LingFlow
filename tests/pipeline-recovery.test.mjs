@@ -66,21 +66,43 @@ test("tools use stable sorted names and survive repeated installation on same re
 
 test("five routine events share a fixed 25 second window",()=>{
   const role={};markContextSeen(role);
-  const notices=Array.from({length:5},(_,i)=>({key:"check:"+i,at:1000+i*4000}));
+  const notices=Array.from({length:5},(_,i)=>({key:"report:"+i,actionable:true,at:1000+i*4000}));
   assert.equal(wakeDelay(notices,role,25000),1000);
   assert.equal(wakeDelay(notices,role,26000),0);
 });
 
-test("five status receipts stay in inbox and merge with one actionable report after the window",async t=>{
-  const f=await fixture(t); const now=Date.now(),lead=f.roles.find(role=>role.kind==="controller");
-  f.store.change(s=>{ for(let i=0;i<5;i++) { f.wf.notice(s,lead.id,"check:case-"+i,"check done",f.taskId); s.notices.at(-1).at=now+i*1000; } });
-  const sessions=f.roles.map(role=>({id:role.name,state:"idle",pending:0,jobs:0}));
-  assert.equal(f.wf.heartbeat(sessions,now+20000).deliveries.filter(w=>w.roleId===lead.id).length,0);
-  assert.equal(f.wf.heartbeat(sessions,now+26000).deliveries.filter(w=>w.roleId===lead.id).length,0);
-  f.store.change(s=>{ f.wf.notice(s,lead.id,'report:ready','report ready',f.taskId);s.notices.at(-1).at=now+6000; });
-  const deliveries=f.wf.heartbeat(sessions,now+26000).deliveries.filter(w=>w.roleId===lead.id);
-  assert.equal(deliveries.length,1);assert.equal(deliveries[0].noticeIds.length,6);
-  assert.match(deliveries[0].text,/开发报告已入库/);assert.doesNotMatch(deliveries[0].text,/check done/);
+test("five status receipts stay in inbox and merge with one actionable report after the window", async t => {
+  const f = await fixture(t);
+  const now = Date.now(), lead = f.roles.find(role => role.kind === "controller");
+  const sessions = f.roles.map(role => ({ id: role.name, state: "idle", pending: 0, jobs: 0 }));
+  const deliveriesAt = at => f.wf.heartbeat(sessions, at).deliveries.filter(w => w.roleId === lead.id);
+  const receipts = f.store.change(s => Array.from({ length: 5 }, (_, i) => {
+    const notice = f.wf.notice(s, lead.id, "check:case-" + i, "check done");
+    notice.at = now + i * 1000;
+    return notice.id;
+  }));
+  assert.equal(deliveriesAt(now + 20000).length, 0);
+  assert.equal(deliveriesAt(now + 26000).length, 0);
+  assert.deepEqual(f.store.read().notices.filter(n => n.roleId === lead.id && !n.readAt).map(n => n.id), receipts);
+
+  // Passive check receipts cannot start or shorten the report's 25-second window.
+  const reportAt = now + 27000;
+  const report = f.store.change(s => {
+    const notice = f.wf.notice(s, lead.id, "report:ready", "report ready", f.taskId);
+    notice.at = reportAt;
+    return notice.id;
+  });
+  assert.equal(deliveriesAt(reportAt + 24999).length, 0);
+  const deliveries = deliveriesAt(reportAt + 25000);
+  assert.equal(deliveries.length, 1);
+  const [wake] = deliveries;
+  assert.deepEqual(wake.noticeIds, [...receipts, report]);
+  assert.match(wake.text, /开发报告已入库/);
+  assert.doesNotMatch(wake.text, /check done/);
+  assert.equal(f.wf.acknowledge(wake.id, "Lead", "dsh", { generation: wake.generation }).state, "stored");
+  const inbox = f.call("Lead", "inbox");
+  assert.deepEqual(new Set(inbox.notices.map(n => n.id)), new Set([...receipts, report]));
+  assert.equal(deliveriesAt(reportAt + 26000).length, 0);
 });
 
 test("same-name roles merge only when identity matches and no history references the duplicate",()=>{

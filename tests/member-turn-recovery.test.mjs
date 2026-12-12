@@ -64,6 +64,8 @@ test("a parked member with no unread work wakes its controller and a resolved al
   assert.equal(selectWakeNotices(s, s.roles.find(r => r.name === "Lead"), alerts()).businessActionableCount, 0);
   assert.equal(alerts()[0].nextAction.args.taskId, f.taskId);
   assert.equal(f.call("Lead", alerts()[0].nextAction.command, alerts()[0].nextAction.args).ownerState, "stalled-turn");
+  assert.ok(!beat(stalled).some(w => w.sessionId === "Lead"), "the prescribed diagnosis already handled this turn alert");
+  assert.equal(alerts().length, 1);
   beat({ turn: { ...turn, endedAt: now }, activityAt: now });
   assert.equal(f.wf.validWake(first.id, "Lead", first.generation).valid, false);
   assert.equal(f.call("Lead", "inbox").notices.find(n => n.id === alerts()[0].id).actionable, false);

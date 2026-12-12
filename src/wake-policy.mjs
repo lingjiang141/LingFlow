@@ -9,9 +9,19 @@ export function turnStallMs(execution) {
   return Number.isSafeInteger(ms) && ms > 0 ? ms : 120000;
 }
 
+export const terminalTurn = turn => ["ended", "cancelled", "failed", "transient"].includes(turn?.outcome);
+
+export const malformedResumePrefix = "patrol-resume:malformed:";
+export function malformedResumeKey(role) {
+  const turn = role.observation?.turn;
+  if ((role.provider ?? "dsh") === "dsh" && turn?.outcome === "transient" && turn.code === "MALFORMED_RESPONSE" &&
+      turn.id && turn.endedAt > 0 && turn.endedAt >= (role.enabledAt ?? 0))
+    return `${malformedResumePrefix}${role.sessionId}:${turn.id}`;
+}
+
 export function turnInProgress(observation) {
   const turn = observation?.turn;
-  return observation?.compacting === true || Boolean(turn?.startedAt && !(turn.endedAt >= turn.startedAt));
+  return observation?.compacting === true || Boolean(turn?.startedAt && !terminalTurn(turn) && !(turn.endedAt >= turn.startedAt));
 }
 
 // A silent turn can accept recovery input. It still owns its ticket and is
@@ -47,6 +57,8 @@ export function wakeDelay(unread, role, now, execution = {}) {
   if (!Number.isInteger(ms) || ms < 0 || ms > 30000) throw Error("wakeCoalesceMs 须为 0 到 30000 毫秒");
   // Startup and explicit responsibility changes are latency-sensitive. Routine
   // progress/results share a fixed window anchored to the first unread event.
-  if (unread.some(notice => !notice.silent && (!role.seenContextRevision || /^(dispatch|review|resume|context|answer|patrol-resume|message|question|turn-stale|check-revision-requested):/.test(notice.key)))) return 0;
-  return Math.max(0, Math.min(...unread.map(notice => notice.at)) + ms - now);
+  const eligible = unread.filter(notice => !notice.suppress && (notice.actionable !== false || notice.silent));
+  if (eligible.some(notice => !notice.silent && (!role.seenContextRevision || notice.diagnostic === "stalled-turn" ||
+      /^(dispatch|review|resume|context|answer|patrol-resume|message|question|check-revision-requested):/.test(notice.key)))) return 0;
+  return Math.max(0, Math.min(...eligible.map(notice => notice.at)) + ms - now);
 }

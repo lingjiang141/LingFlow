@@ -23,18 +23,20 @@ async function planningFixture(t) {
   mkdirSync(path.join(f.root, "issues"));
   const sources = { spec: "spec.md", ticketsDir: "issues", attempts: "attempts.md" };
   const task = taskId => f.store.read().tasks.find(item => item.id === taskId);
-  const paper = (ticket, { after = "无", browser = false, recipe = true, developerChecks = false, risk = "高", riskItems } = {}) => {
-    const file = browser ? "e2e/browser.spec.ts" : "e2e/verify.cjs";
+  const paper = (ticket, { after = "无", browser = false, recipe = true, developerChecks = false, risk = "高", riskItems,
+    file = browser ? "e2e/browser.spec.ts" : "e2e/verify.cjs", implementation = "changed.cjs",
+    resources = ["fixture-port"], checkResources, jobResources } = {}) => {
     const useCase = { file, title: ticket + " 完整用例", reason: "真实浏览器行为", covers: ["AC-1"] };
     const argv = browser ? browserCheckArgv(useCase) : ["node", file];
     const checks = ["red", "green", "full"].map(stage => ({ id: stage, stage, argv, inputs: [file], covers: ["AC-1"],
-      ...(stage === "red" && { expectedOutput: "AssertionError" }) }));
-    const contract = { ticket, requiredWrites: ["changed.cjs"], requiredTestWrites: [file], requiredAcceptance: ["AC-1"],
+      ...(jobResources && { resources: jobResources }), ...(stage === "red" && { expectedOutput: "AssertionError" }) }));
+    const contract = { ticket, requiredWrites: [implementation], requiredTestWrites: [file], requiredAcceptance: ["AC-1"],
       ...(riskItems && { riskItems }),
+      ...(checkResources && { checkResources }),
       ...(developerChecks && { developerChecks }) };
     f.put("issues/" + ticket + ".md", [
       "# 票 " + ticket + "：新要求", "## 需求与 AC", "", "**AC-1** 可观察行为", "",
-      "## 依赖与归属", "- 前置：" + after, "- 共享资源：`fixture-port`", "## riskAssessment", "**等级：" + risk + "**",
+      "## 依赖与归属", "- 前置：" + after, "- 共享资源：" + resources.map(r => "`" + r + "`").join("、"), "## riskAssessment", "**等级：" + risk + "**",
       "风险理由：共享资源变更，需核对候选及回归",
       fence("lingflow-contract", contract), ...(recipe ? [fence("lingflow-checks", { checks, browserE2E: browser ? [useCase] : [] })] : []),
     ].join("\n"));
@@ -231,6 +233,112 @@ test("preview flags shared ports and suspect ordering without changing explicit 
   assert.deepEqual(b.dependencies, [a.id]);
   assert.deepEqual(a.resources, []);
   assert.deepEqual(b.resources, []);
+});
+
+test("materialized plans give independent work to idle developers before a waiting successor", async t => {
+  const f = await planningFixture(t);
+  f.call("Dev", "yieldForSchedule", { taskId: f.taskId, reason: "release unrelated fixture work" });
+  f.call("Lead", "releaseSchedule", { taskId: f.taskId, reason: "finished unrelated investigation" });
+  for (const [key, after] of [["R70-01", "无"], ["R70-02", "R70-01"], ["R70-03", "无"]]) {
+    f.paper(key, { after, file: "e2e/" + key + ".cjs", implementation: key + ".cjs", resources: [] });
+  }
+  const generate = developerIds => f.call("Lead", "schema", { command: "dispatchPlan",
+    requirementId: f.requirementId, ...f.sources, developerIds });
+  const generated = generate();
+  assert.equal(generated.state, "valid", JSON.stringify(generated.violations));
+  const [first, , third] = generated.args.tickets;
+  assert.notEqual(first.developerId, third.developerId);
+  const pinned = generate({ [third.key]: first.developerId });
+  assert.equal(pinned.args.tickets[2].developerId, first.developerId);
+  assert.notEqual(pinned.args.tickets[0].developerId, first.developerId);
+  const bothPinned = generate({ [first.key]: first.developerId, [third.key]: first.developerId });
+  assert.equal(bothPinned.args.tickets[0].developerId, bothPinned.args.tickets[2].developerId);
+  const result = f.call("Lead", "dispatchPlan", generated.args);
+  assert.deepEqual(result.tasks.map(item => [item.key, item.state]), [
+    ["R70-01", "assigned"], ["R70-02", "queued"], ["R70-03", "assigned"],
+  ]);
+  assert.deepEqual(f.task(result.tasks[1].taskId).dependencies, [result.tasks[0].taskId]);
+});
+
+test("preflight finds ticket-wide locks and check-scoped resources serialize only the jobs", async t => {
+  const f = await planningFixture(t);
+  const originalDev = f.task(f.taskId).developerId;
+  f.call("Dev", "yieldForSchedule", { taskId: f.taskId, reason: "release unrelated fixture work" });
+  f.call("Lead", "releaseSchedule", { taskId: f.taskId, reason: "finished unrelated investigation" });
+  const shared = ["port:4174", "sqlite:e2e-temp-db"];
+  const keys = ["R71-01", "R71-02"];
+  const writePapers = options => keys.map((key, i) => ({
+    ...f.paper(key, { file: "e2e/" + key + ".cjs", implementation: key + ".cjs", ...options }),
+    developerId: i === 0 ? originalDev : f.member.id,
+  }));
+  f.put("attempts.md", "R71-01/02 的浏览器检查共用 4174 端口。");
+  const oldPlan = f.plan(writePapers({ resources: shared }));
+  const old = f.call("Lead", "previewPlan", oldPlan);
+  assert.equal(old.state, "valid", JSON.stringify(old.violations));
+  assert.deepEqual(old.warnings.find(w => w.code === "ticket-resource-contention")?.sharedResources, shared);
+  assert.deepEqual(old.tickets[0].resources, shared);
+  const plan = f.plan(writePapers({ resources: [], jobResources: shared }));
+  const preview = f.call("Lead", "previewPlan", plan);
+  assert.equal(preview.state, "valid", JSON.stringify(preview.violations));
+  assert.ok(!preview.warnings.some(w => ["shared-resource-missing", "ticket-resource-contention"].includes(w.code)));
+  const result = f.call("Lead", "dispatchPlan", plan);
+  assert.deepEqual(result.tasks.map(item => item.state), ["assigned", "assigned"]);
+  for (const key of keys) f.put("e2e/" + key + ".cjs",
+    "setTimeout(() => require('node:assert/strict').equal('old', 'new'), 200);");
+  const jobs = await Promise.all(result.tasks.map(({ taskId }, i) => f.run("red", true, i === 0 ? "Dev" : "Other", taskId)));
+  assert.ok(jobs.every(job => job.state === "passed"), JSON.stringify(jobs.map(job => [job.state, job.error])));
+  jobs.sort((a, b) => a.startedAt - b.startedAt);
+  assert.ok(jobs[1].startedAt >= jobs[0].finishedAt);
+});
+
+test("siblings behind the same verified predecessor get distinct reachable owners even while one is busy", async t => {
+  const f = await planningFixture(t);
+  for (const [key, after] of [["R74-01", "无"], ["R74-02", "R74-01"], ["R74-03", "R74-02"], ["R74-04", "R74-01"]]) {
+    f.paper(key, { after, file: "e2e/" + key + ".cjs", implementation: key + ".cjs", resources: [] });
+  }
+  const plan = f.call("Lead", "schema", { command: "dispatchPlan", requirementId: f.requirementId, ...f.sources });
+  assert.equal(plan.state, "valid", JSON.stringify(plan.violations));
+  const [root, left, , right] = plan.args.tickets;
+  assert.equal(root.developerId, f.member.id);
+  assert.notEqual(left.developerId, right.developerId);
+});
+
+test("a delegated check uses preapproved job resources without reserving them for the whole ticket", async t => {
+  const f = await planningFixture(t);
+  const shared = ["port:4174", "sqlite:e2e-temp-db"];
+  f.paper("R72-01", { recipe: false, developerChecks: true, resources: [], checkResources: shared });
+  const generated = f.call("Lead", "schema", { command: "dispatchPlan", requirementId: f.requirementId, ...f.sources });
+  assert.equal(generated.state, "valid", JSON.stringify(generated.violations));
+  const { tasks: [{ taskId }] } = f.call("Lead", "dispatchPlan", generated.args);
+  assert.deepEqual(f.task(taskId).resources, []);
+  const checks = resources => ["red", "green", "full"].map(stage => ({ id: stage, stage, resources,
+    argv: ["node", "e2e/verify.cjs"], inputs: ["e2e/verify.cjs"], covers: ["AC-1"],
+    ...(stage === "red" && { expectedOutput: "AssertionError" }) }));
+  assert.throws(() => f.call("Other", "registerChecks", { taskId, checks: checks(["port:9999"]) }), /已批准的共享资源/);
+  assert.throws(() => f.call("Other", "registerChecks", { taskId, checks: checks([]), resources: shared }), /须绑定.*checks\[\].resources/);
+  f.call("Other", "registerChecks", { taskId, checks: checks(shared), resources: shared });
+  assert.deepEqual(f.task(taskId).resources, []);
+  assert.deepEqual(f.task(taskId).verification.checks[0].resources, shared);
+});
+
+test("a selected supplement surfaces other registered tickets to preflight together without dispatching them", async t => {
+  const f = await planningFixture(t);
+  const first = f.paper("R73-01");
+  f.paper("R73-02");
+  f.paper("R73-03", { after: "R73-01" });
+  f.paper("R73-04", { after: "MISSING-01" });
+  f.call("Lead", "planIntake", { requirementId: f.requirementId, sources: f.sources });
+  const sources = { spec: f.sources.spec, attempts: f.sources.attempts, tickets: ["issues/R73-01.md"] };
+  const selection = { requirementId: f.requirementId, sources, tickets: [first] };
+  const generated = f.call("Lead", "schema", { command: "dispatchPlan", requirementId: f.requirementId, ...sources });
+  const preview = f.call("Lead", "previewPlan", selection);
+  const actual = f.call("Lead", "dispatchPlan", selection);
+  for (const response of [generated, preview, actual]) {
+    const hint = response.warnings.find(w => w.code === "planned-batch-candidates");
+    assert.deepEqual(hint?.tickets.map(t => t.key), ["R73-02", "R73-03"]);
+  }
+  assert.deepEqual(actual.tasks.map(t => t.key), ["R73-01"]);
+  assert.deepEqual(actual.stillPlanned, ["R73-02", "R73-03", "R73-04"]);
 });
 
 test("delegated checks freeze once before red, require the original scope and produce real red and green", async t => {

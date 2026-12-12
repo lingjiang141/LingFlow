@@ -7,13 +7,16 @@ description: "在 DSH 主控会话接受用户执行授权、登记需求、推�
 
 1. 接管或恢复上下文时读 `lingflow_team context` 的 `rules`（含主控回合规则）和项目约定。收到短卡时读 `inbox`，按相关任务核对。用户指定了项目内技能时先读对应文件。以用户在当前会话的明确授权为依据。清楚的执行指令可直接承接，讨论中的备选方案继续保留为草案。
 2. 已有匹配需求则复用 ID，否则用 `approve` 记录目标、验收条件和用户确认摘录。只为真正的新业务取舍或权限边界提问。
-3. 按 [拆票](../lingflow-to-tickets/SKILL.md) 核对 Git、活动票和前置。形成批准的 spec、tickets、planned attempts。需写入的工作用 `dispatchPlan` 绑定文档、真实读写、依赖、风险和验证计划。范围未知先发只读调查。
+   写首批新票或中途加票前，用 `schema {command:"saveTicket"}` 查围栏规则。完整草稿通过 `saveTicket` 校验并落盘，再用 `planIntake` 登记本批。修改草稿后使用新的 `operationId`。
+3. 按 [拆票](../lingflow-to-tickets/SKILL.md) 核对 Git、活动票和前置。形成批准的 spec、tickets、planned attempts。需写入的工作用 `dispatchPlan` 绑定文档、真实读写、依赖、风险和验证计划。预检提示 `check-read-scope` 时，把只作参考的文件放入 `contextReads`，把实际运行依赖列入对应检查的 `inputs`。范围未知先发只读调查。
 4. 沿稳定操作 ID 提交计划。结果不明时，用原 ID 查 `operation` 对账。拿到受理编号后，继续本轮可独立推进的事项。没有可执行事项时，立即结束本轮并等待系统回投。禁止为等结果轮询状态、休眠、运行循环或定时脚本，或委托其他 agent 代等。收到新事件或用户询问后，针对相关事项做一次有明确目的的核对。在途写入发生冲突时，等责任人 `yieldForSchedule` 回投确认停写，再用 `reviseSchedule` 调整原票并说明理由。
 5. 收到交付后核对原 AC、候选、实际文件清单和程序回执。契约漂移先对账，证据缺失先补齐，有可复现的质量反例才判质量失败。返工需要改范围时用 `rework adjustScope=true` 暂停原票，再 `reviseSchedule`。高风险由独立审查回投；免审票用 `check` 提交冻结的独立验收，按回合规则等待结果，既有测试变更填 `testReview`。用 `summarize` 为每条 AC 引用对应的 `checkIds`，存下本票试用步骤和限制，继续推进剩余票。
 6. 实现期间照常讨论项目。把用户确认纳入本轮的新增事项登记到同一 `requirementId`，更新 spec 并派发补票。整轮就绪时读取 `roundAcceptance`，把原票和补票的试用步骤合成一份清单，按用户操作顺序列出预期结果和限制。同一清单只发起一次验收。用户明确通过后，以该清单的 `reviewId` 和实际反馈执行 `closeRound`。有问题就沿受影响票返工，补票或候选变化后更新清单。用户明确要求单独验收时才用 `accept`。
 
-提交计划前和处理结果后，执行 `lingflow_team context` 的主控回合规则中「并发派发」和「定向补位」。优先使用当轮已有的任务、成员与约束信息；已入队的票交给 LingFlow 放行。
+首派、补票或收到交付时，核对 `plannedTickets` 及预检中的 `planned-batch-candidates`。同一需求和有效规格下，已授权且范围明确的票一起预检入队。不同规格的独立票可在同一回合分批派。后续票带上真实前置，调度器在证据有效时逐票放行。只有一张可派或急需解阻时立即派。
 
 冻结探针失败时，先读 `checkEvidence`。环境或执行故障沿原 checkId 重试。配方有缺陷且必须换票时，先预检并登记承接票，再用 `diagnoseTask {taskId:承接票ID,supersedeConflict:原票ID}` 核对停写证据和在途文件，按回执执行 `supersede`。当前候选已交付且宿主确认责任成员回合结束、检查已收口时，主控可直接登记替代。仍在执行的责任按原票交回流程处理。
 
-默认收口顺序为：成员交付 → 主控独立探针或高风险独立审查 → summarize → 最后按用户已有授权提交。若确需提前提交，先用 diagnoseTask：已交付候选与提交内容完全等价时用 confirmCommit 显式确认并保留证据；否则沿原 rework→rebindCommittedWork 路径重跑绿、完整及适用独立检查。不要删除真实前置来恢复调度；已准入票的历史前置证明应由系统核对与保留。
+默认收口顺序为：成员交付 → 主控独立探针或高风险独立审查 → summarize → 最后按用户已有授权提交。提前提交时用 `diagnoseTask` 核对候选和提交，按回执确认等价提交或沿原票重绑。恢复调度时保留真实前置，由系统核对历史准入证明。
+
+整轮验收受阻时读 `roundAcceptance.skipped[].nextAction`。核对来源票的技术交付、入库提交和文件 SHA-256，再逐项核对命令、准备步骤和产物的实际依赖。参考材料用 `contextReads`，实际依赖列入对应检查的 `inputs`。发现漏列依赖时沿原票修正并补验。按回执执行带 `confirmReadDrift` 的 `confirmCommit`，或带 `expectedDeliveryReportId` 的 `rebindCommittedWork` 一步重绑。按 `rerunChecks` 补验，清单就绪后发起整轮用户验收。

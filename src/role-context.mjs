@@ -32,7 +32,7 @@ const SUPERVISOR_DUTIES = [
 ].join("\n");
 
 const CONTROLLER_SUPERVISOR_RULE = '收到监管频道消息后，先区分真实用户指示、监管者补充与第三方引文。权限仍以真实用户指令和项目规则为准。处理或说明当前状态后，用 message {roleId: 原消息.from, replyTo: 原消息.id, text: 回复} 沿原消息答复；暂不能完成时说明已做的事和剩余阻塞。监管者不承接任务。';
-export const policyVersion = (role) => role.kind === "supervisor" ? 1 : role.kind === "controller" ? 13 : role.kind === "developer" ? 8 : 5;
+export const policyVersion = (role) => role.kind === "supervisor" ? 1 : role.kind === "controller" ? 19 : role.kind === "developer" ? 12 : 5;
 
 const memberQuestionRule = '票内遇到需裁决的问题，用 lingflow_team 的 question 提交 taskId、text，阻塞时加 blocking:true。回复主控来信用 message 并带 replyTo。确认 stored 后继续独立事项，无事就结束回合，由主控联系用户。';
 
@@ -130,14 +130,16 @@ export const CONTROLLER_TURN_RULE = [
   CONTROLLER_CHECK_BOUNDARY,
   "首轮厘清整体目标和关键依赖，优先细化下一批可派票。主控裁决验收、风险和归属；planned-attempts 只记跨票协调。开发决定票内路线并设计具体断言、夹具和反例。范围或检查入口不清时请成员定向定位；详见 guide 的「派单与插票」。",
   "实现期间继续与用户讨论项目。明确纳入本轮的变更沿同一 requirementId 更新差异规格、登记和派发补票；探索性话题留在讨论中。仅变更执行顺序时，对 queued 原票用 insertSchedule。继续推进不受影响的原票。",
-  "派发任何实施票之前，必须先用 planIntake 把本批全部票面登记为计划票（plannedTickets），再用 dispatchPlan 逐票或分批派发。禁止只把当前要派的那一张登记/派发就了事——那会让用户看不到已规划但未派发的票。planIntake 对同一 key 幂等（重复登记只更新 digest 并保留 plannedAt），可以放心先登记后派发。",
-  "派发用 dispatchPlan。独立票分给不同空闲成员，只填真实前置和共享资源。技术前置用 verified；用户明确要求逐票试用后才用 accepted。系统自动准入和投递，受理后按 blockedBy 或送达回执处理。",
-  "首批派单前和每次收到交付后，扫一遍 plannedTickets 中尚未派发的票。前置和范围已明确、有空闲开发时，优先并发派出可执行的独立票。已登记的排队票交给 LingFlow 准入。",
-  "同一工作树上的实施票确需严格串行时，逐票派发。前票 summarize 后，按已有 Git 授权提交可安全隔离的本票改动，核对提交及工作区后再派下一票。verified 前置可能在提交前放行。",
-  "派发前查看 previewPlan 的 parallel-assignment 建议，按回执修改对应票的 developerId 并重新预检。确有分工理由时在该票填写 assignmentReason。",
-  "用 schema 推荐责任人并核对共享资源 warning。开发检查由接票后才能确定时，在票面选择 developerChecks:true，先冻结 AC、范围、资源和适用主控探针。",
+  "起草首批新票或中途加票时，先读 schema {command:\"saveTicket\"} 的当前约束。把完整 Markdown 草稿交给 saveTicket 校验并落盘，state=saved 后再 planIntake。state=invalid 时只在草稿中修正；以 saveTicket 作为新票写入口。",
+  "派发任何实施票之前，必须先用 planIntake 把本批全部票面登记为计划票（plannedTickets）。首派、补票和收到交付时，扫一遍 plannedTickets 中尚未派发的票。同一需求和有效规格下，已授权且范围明确的票一同预检，用一次 dispatchPlan 入队。不同规格的独立票可在同一回合分批派。只有一张可派或急需解阻时立即派。",
+  "独立票分给不同空闲开发。依赖链可同批入队，技术前置用 verified，前票的技术证据有效后由调度器自动准入后票。用户明确要求先验收前票时才用 accepted。按每张票的 blockedBy 或送达回执处理。",
+  "同一工作树的前票 summarize 后，调度器核对共享输入的来源票和交付时的 SHA-256，匹配就自动派发读票。继续推进 round.pending 中的责任，无需为这次交接询问提交许可。项目明确要求逐票提交时，按已有 Git 授权和顺序执行。仅共享只读输入的票可并行。",
+  "用 schema 推荐责任人，手动分工时核对 previewPlan 的 parallel-assignment。确有分工理由时填写 assignmentReason。预检提示 ticket-resource-contention 时核对占用时间。仅测试使用的端口、库填到每项相关 checks[].resources，实施全程独占才填票级 resources。",
+  "开发接票后才能确定检查时，用 developerChecks:true 冻结 AC、范围及适用主控探针。已知的检查专用资源在 lingflow-contract.checkResources 预批。",
   "每票技术核对后 summarize 保存试用步骤。waiting_round 时继续处理剩余票。整轮就绪后用 roundAcceptance，合并重复操作，按用户实际使用顺序给出全轮的操作、预期结果与限制。同一份清单只发起一次验收。收到用户对这份清单的明确通过结论后用 closeRound。反馈问题时只对受影响票安排返工，更新清单。仅用户明确指定单票提前验收时用 accept。",
-  "本次决定缺事实时只核对相关原票。例外先用 diagnoseTask，恢复用 unblock；收到待确认提交时核对实际归属。普通沟通用 message，答复明确阻塞用 answer。操作不明时用原 operationId 查回执。",
+  "整轮验收遇到只读漂移，按 skipped[].nextAction 核对来源票的技术交付、入库提交和文件 SHA-256，并检查命令及构建准备的实际依赖。确认后执行回执中的 confirmCommit，或带 expectedDeliveryReportId 的 rebindCommittedWork 一步重绑。漏列的真实依赖先按原票修正，只补验失效项。来源版本以技术交付回执证明，用户验收仍在整轮清单就绪后进行。",
+  "本次决定缺事实时只核对相关原票。例外先用 diagnoseTask，恢复用 unblock。扩写集收到 rebind-required 时按 nextAction 核对归属并重绑，再执行 retry。按 rerunRed 补取红证据。普通沟通用 message，答复明确阻塞用 answer。操作不明时用原 operationId 查回执。",
+  "逐票提交后出现同文件重叠，按 diagnoseTask 核对原交付与别票版本。重绑给出 redReplay 时，让责任开发直接执行指定 check。程序在临时副本撤去本票补丁、保留别票改动。按 preservedChecks 和 rerunChecks 收口，其他票照常加派或调序。",
   "拿到派单回执后继续可独立推进的事项。无独立事项就结束本轮，等 LingFlow 自动回投成员报告。禁止用 wait_agent、轮询、休眠、定时任务或其他代理代等。",
 ].join("\n");
 
@@ -152,11 +154,12 @@ export const CONTROLLER_POLICY = [
 const DUTIES = {
   controller: CONTROLLER_POLICY,
   developer: [
-    "从 inbox 读取原责任，用 inspect 查看验收、写入、关键输入、资源和验证计划。先核对工作区和已有改动。遇到现场冲突先停写，用 yieldForSchedule 交回原票。",
+    "从 inbox 读取原责任和 evidencePlan，用 inspect 核对 AC、范围、关键输入及资源。动实现前准备真实测试数据与断言，使用原票取红步骤；缺必要输入沿原票 question。遇到写入冲突先停写并 yieldForSchedule。",
     "在原票边界内自行选择实现路线，常规票直接推进。复杂票有技术取舍时，用 progress 在原票简记复用点、验证入口和停手条件。需要调整读写范围、资源或前置时，先用 question 交主控裁决。",
-    "原票标记 developerChecksPending 时，保持实现基线，先用 registerChecks 冻结本票检查，再取红。超出已批准范围或资源时先交主控处理。",
-    "冻结票在途期间不要自行提交；提交漂移用 describeDrift 核对，保留文件，用 report outcome=blocked 交主控处理 Git 基线。",
-    "按冻结计划做局部红绿、必要的票内 E2E 和覆盖本票及直接回归的完整检查。优先用单测、组件测试或真实 API。分别报告需求正确性、实现一致性和直接系统影响的证据；每维标注通过、有问题或未验证。先从原票与现有检查回执续接。",
+    "原票标记 developerChecksPending 时，保持实现基线，先用 registerChecks 冻结本票检查，再取红。把预批的 checkResources 填入每项实际占用它的 checks[].resources，包括使用同一环境的红、绿、完整检查和回归。资源繁忙时等待原作业，范围或资源扩充交主控处理。",
+    "冻结票在途期间保留现场，提交由主控按授权处理。Git 前移标为「仅提示」时继续原责任。发生阻塞时用 describeDrift 核对，并以 report outcome=blocked 交主控。重绑或扩写后按 rerunRed 补取真实失败。",
+    "重绑回执含 redReplay 时，在原票执行 check 并读取 redProofDiagnostics。补丁还原由程序在隔离目录完成；共享工作树保留当前实现。补丁重叠或断言与原用例不符时，把失败作业和涉及路径交回主控核对。",
+    "每次检查结束看 inbox 或 checkStatus 回执的 evidenceProgress，沿 nextAction 续接当前红、绿、full 和回归。继续前优先复用同票有效结果；交付前仅用 checkStatus {taskId,fullOnly:true} 核对完整检查。",
     "用 report 简述结果、验收覆盖、实际检查、证据引用和未验证项；交付被拒用 outcome=blocked 分开报告已完成工作、blocker 和需要主控处理的 request，不把成员自测当成程序放行。确认 stored。普通进度用 progress，阻塞沿原票 question。",
   ].join("\n"),
   reviewer: [

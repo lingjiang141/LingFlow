@@ -1,4 +1,4 @@
-const { app, Menu, Tray } = require("electron");
+const { app, BrowserWindow, Menu, Tray } = require("electron");
 const path = require("node:path");
 const { createDesktopPet } = require("./pet-window.cjs");
 
@@ -9,39 +9,42 @@ function restoreWindow(window) {
   window.focus();
 }
 
-function installDesktopLifecycle(window, runtime, { petOptions } = {}) {
+function installDesktopLifecycle(createWorkbench, runtime, { petOptions } = {}) {
+  let window;
   let tray;
   let menu;
   let quitting = false;
   let stopped = false;
-  const pet = createDesktopPet(window, runtime, petOptions);
+  let stopService = false;
+  function openWorkbench() {
+    if (quitting) return;
+    if (!window || window.isDestroyed()) window = createWorkbench();
+    restoreWindow(window);
+    return window;
+  }
+  function quitIfIdle() {
+    if (!tray && !quitting && !pet.timerRunning && !BrowserWindow.getAllWindows().length) app.quit();
+  }
+  const pet = createDesktopPet(runtime, {
+    ...petOptions, getWorkbench: () => window?.isDestroyed() ? null : window,
+    openWorkbench, onTimerFinished: quitIfIdle,
+  });
 
   if (process.platform === "win32") {
     tray = new Tray(path.join(__dirname, "tray.ico"));
-    const openWindow = () => {
-      if (!quitting) restoreWindow(window);
-    };
     tray.setToolTip("LingFlow");
     menu = Menu.buildFromTemplate([
-      { id: "open", label: "打开 LingFlow", click: openWindow },
+      { id: "open", label: "打开 LingFlow", click: openWorkbench },
       { id: "pet", label: "显示 / 隐藏桌宠", click: () => pet.toggle() },
       { type: "separator" },
-      { id: "quit", label: "退出 LingFlow", click: () => app.quit() },
+      { id: "background", label: "仅保留后台桥接", click: () => app.quit() },
+      { id: "quit", label: "退出 LingFlow", click: () => { stopService = true; app.quit(); } },
     ]);
     tray.setContextMenu(menu);
-    tray.on("click", openWindow);
-    tray.on("double-click", openWindow);
+    tray.on("click", openWorkbench);
+    tray.on("double-click", openWorkbench);
   }
-  window.on("close", (event) => {
-    if (quitting) return;
-    event.preventDefault();
-    window.hide();
-    pet.show();
-  });
-
-  app.on("window-all-closed", () => {
-    if (!tray && !quitting) app.quit();
-  });
+  app.on("window-all-closed", quitIfIdle);
   app.on("before-quit", (event) => {
     if (stopped) return;
     event.preventDefault();
@@ -49,7 +52,7 @@ function installDesktopLifecycle(window, runtime, { petOptions } = {}) {
     quitting = true;
     pet.dispose();
     Promise.resolve()
-      .then(() => runtime.close())
+      .then(() => stopService && runtime.stopIfOwned ? runtime.stopIfOwned() : runtime.close())
       .catch((error) => console.error("LingFlow 关闭本地服务失败：", error.message))
       .finally(() => {
         stopped = true;
@@ -58,7 +61,8 @@ function installDesktopLifecycle(window, runtime, { petOptions } = {}) {
   });
   app.once("will-quit", () => tray?.destroy());
 
-  return { tray, menu, pet };
+  openWorkbench();
+  return { tray, menu, pet, openWorkbench };
 }
 
 module.exports = { installDesktopLifecycle, restoreWindow };

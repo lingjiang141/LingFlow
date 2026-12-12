@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
+import workers from "node:worker_threads";
 import { fixture, reviewedDimensions } from "./helpers/evidence-fixture.mjs";
 import { fileSha256 } from "../src/files.mjs";
+import { startWorkflowRuntime } from "../src/workflow-runtime.mjs";
 
 const evidence = "用户已实测本轮完整流程";
 const reason = "后继票修改了同一个实现文件";
@@ -63,6 +66,49 @@ test("closeRound uses normal acceptance for an unchanged delivery", async t => {
   assert.deepEqual(task(f).acceptance, { evidence, acceptedBy: "ui", candidate: before.candidate, at: receipt.at, reviewId });
   assert.deepEqual(task(f).baseline, before.baseline);
   assert.equal(receipt.accepted[0].candidateAtClose, before.candidate);
+});
+
+test("round acceptance returns checked steps and identifies the unverified ticket on a worker deadline", async t => {
+  const f = await trial(t);
+  const second = secondTrial(f);
+  const { requirementId } = task(f);
+  assert.equal(review(f).steps.length, 2);
+  f.close();
+
+  const workflowModule = new URL("../src/workflow.mjs", import.meta.url);
+  const source = `import { workerData } from 'node:worker_threads';
+    import { Workflow } from ${JSON.stringify(workflowModule.href)};
+    if (workerData.readOnly) {
+      const hash = Workflow.prototype.hash;
+      Workflow.prototype.hash = function(state, task) {
+        if (task.id === ${JSON.stringify(second)}) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 7000);
+        return hash.call(this, state, task);
+      };
+    }`;
+  const Worker = workers.Worker;
+  const mock = t.mock.method(workers, "Worker", function (entry, options) {
+    return new Worker(entry, { ...options, execArgv: ["--import", "data:text/javascript;base64," + Buffer.from(source).toString("base64")] });
+  });
+  syncBuiltinESMExports();
+  let runtime;
+  try {
+    runtime = await startWorkflowRuntime(f.dir, { timeouts: { evidenceMs: 4000 } });
+    const result = await runtime.workflow.call("ui", "roundAcceptance", { requirementId });
+    assert.equal(result.state, "unavailable");
+    assert.equal(result.error, "timeout");
+    assert.equal(result.phaseDetail, "candidate-fingerprint");
+    assert.equal(result.activeTicket.taskId, second);
+    assert.equal(result.checkedTickets, 1);
+    assert.equal(result.totalTickets, 2);
+    assert.deepEqual(result.checkedSteps.map(ticket => ticket.taskId), [f.taskId]);
+    assert.deepEqual(result.unverified.map(ticket => ticket.taskId), [second]);
+    assert.equal(result.reviewId, undefined);
+    assert.equal(result.afterUserAcceptance, undefined);
+  } finally {
+    await runtime?.close();
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("a retained trial survives an ownership-only scope pause and old resume records", async t => {

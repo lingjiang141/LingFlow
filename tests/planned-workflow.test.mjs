@@ -396,7 +396,10 @@ test("T2/T5: the issue file freezes AC, writes and checks; the unchanged plan re
   assert.equal(original.diff.status, "unchanged");
   assert.equal((await f.call("Lead", "diagnoseTask", { taskId })).sourceNotes, undefined);
   const reportArgs = { taskId, summary: "交付", dimensions };
-  for (const [before, after] of [["原验收", "改验收"], ["feature.txt", "other.txt"], ["verify.cjs", "other.cjs"]]) {
+  writeFileSync(file, frozen.replace("原验收", "验收说明调整"));
+  assert.notEqual((await f.call("Lead", "diagnoseTask", { taskId })).classification, "contract-invalid");
+  const reviewed = await f.call("Lead", "inspectPlan", { planId: result.planId, document: issue });
+  for (const [before, after] of [["AC1", "AC2"], ["feature.txt", "other.txt"], ["verify.cjs", "other.cjs"]]) {
     writeFileSync(file, frozen.replace(before, after));
     await assert.rejects(f.call("DevA", "report", reportArgs), /冻结票面已变化.*reviseSchedule .*taskId.*reason.*writes/);
     const diagnostic = await f.call("Lead", "diagnoseTask", { taskId });
@@ -406,7 +409,7 @@ test("T2/T5: the issue file freezes AC, writes and checks; the unchanged plan re
     assert.deepEqual(diagnostic.nextAction.args.writes, [...f.ticket.writes].sort());
     assert.equal(diagnostic.nextAction.args.taskId, taskId);
     assert.equal(diagnostic.nextAction.args.expectedSourceDigest, diagnostic.violations[0].liveDigest);
-    assert.equal(diagnostic.violations[0].expectedDigest, original.digest);
+    assert.equal(diagnostic.violations[0].expectedDigest, reviewed.currentDigest);
     assert.equal(diagnostic.violations[0].remedy.replacement.then.command, "dispatchPlan");
   }
   writeFileSync(file, frozen);
@@ -1235,6 +1238,12 @@ test("early commit of owned files can resume only by explicit rebind and fresh c
     await delay(100);
   }
   assert.equal(resumed.state, "rework", JSON.stringify({ state: resumed.state, waitReason: resumed.waitReason }));
+  assert.equal(rebound.rebind.invalidatedBy, "scope-overlap");
+  assert.equal(rebound.rebind.redBaselineHead, original.head);
+  writeFileSync(path.join(f.root, "feature.txt"), "old");
+  const newRed = await run("red");
+  assert.notEqual(newRed.id, red.id);
+  writeFileSync(path.join(f.root, "feature.txt"), "new");
   const newGreen = await run("green");
   const newFull = await run("full");
   assert.equal(newGreen.id, green.id);
@@ -1242,13 +1251,13 @@ test("early commit of owned files can resume only by explicit rebind and fresh c
   const report = await f.call("DevA", "report", { taskId, summary: "新基线已验证", dimensions });
   assert.equal(report.independentRequired, true);
   const stored = (await f.inspect(taskId)).reports.at(-1);
-  assert.deepEqual(stored.checks.map(({ jobId }) => jobId), [red.id, newGreen.id, newFull.id]);
+  assert.deepEqual(stored.checks.map(({ jobId }) => jobId), [newRed.id, newGreen.id, newFull.id]);
   assert.deepEqual(stored.manifest.files.map(({ file }) => file), ["behavior.txt", "feature.txt"]);
   assert.deepEqual(stored.manifest.testChanges, []);
   assert.deepEqual(await f.call("Lead", "checkEvidence", { jobId: full.id }), { ...full, log: readFileSync(full.output, "utf8") });
   const evidence = await f.call("Lead", "deliveryEvidence", { taskId, candidate: report.candidate, file: "feature.txt" });
   assert.match(evidence.change.content, /^\+new/m);
-  assert.equal(evidence.checks.find((check) => check.id === "red").evidenceHead, original.head);
+  assert.equal(evidence.checks.find((check) => check.id === "red").evidenceHead, head);
   assert.equal(evidence.checks.find((check) => check.id === "full").evidenceHead, original.head);
   assert.equal(evidence.sourceNotes[0].kind, "source-appended");
   assert.equal(stored.manifest.scopeNotes.find((note) => note.file === "spec.md").kind, "source-appended");
@@ -1256,7 +1265,22 @@ test("early commit of owned files can resume only by explicit rebind and fresh c
   await f.waitJob((await f.call("Lead", "check", { taskId, checkId: "independent" })).jobId);
   await f.call("Lead", "summarize", summary(taskId, report.candidate));
   await f.call("ui", "accept", { taskId, evidence: "用户已确认" });
-  await assert.rejects(f.call("Lead", "rebindCommittedWork", args), /暂停/);
+  const accepted = await f.inspect(taskId);
+  assert.equal(accepted.state, "accepted");
+  assert.equal(accepted.acceptance.candidate, report.candidate);
+  assert.ok(stored.id);
+  assert.equal(accepted.reports.at(-1).id, stored.id);
+  // Even the latest delivery report cannot authorize a rebind after acceptance.
+  for (const request of [args, { ...args, expectedDeliveryReportId: stored.id }]) {
+    await assert.rejects(f.call("Lead", "rebindCommittedWork", request), {
+      verificationCode: "contract-invalid",
+      message: /accepted/,
+      nextAction: { command: "diagnoseTask", args: { taskId } },
+    });
+  }
+  const after = await f.inspect(taskId);
+  for (const field of ["state", "revision", "baseline", "candidate", "acceptance", "scheduleHistory", "reports", "checkJobs"])
+    assert.deepEqual(after[field], accepted[field], field);
 });
 
 test("appending a planning note without a HEAD change preserves the ordinary check path", async (t) => {

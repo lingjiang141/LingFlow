@@ -1,5 +1,6 @@
 import { sessionIssue } from "./recovery.mjs";
 import { activeWake, consumeWake } from './wake-state.mjs';
+import { malformedResumeKey, malformedResumePrefix, terminalTurn } from "./wake-policy.mjs";
 const FRESH_MS = 15000;
 const IDLE_GRACE_MS = 90000;
 const RUNNING_GRACE_MS = 10 * 60 * 1000;
@@ -21,7 +22,7 @@ export function recordObservation(role, session, now) {
   const old = role.observation;
   const time = (value) =>
     Number.isSafeInteger(value) && value > 0 && value <= now + 5000 ? value : 0;
-  const turn =
+  let turn =
     input.turn && typeof input.turn.id === "string"
       ? {
           id: input.turn.id.slice(0, 100),
@@ -38,6 +39,18 @@ export function recordObservation(role, session, now) {
               : "",
         }
       : null;
+  // Existing DSH bridges report the parser's terminal error as a failed turn.
+  if ((role.provider ?? "dsh") === "dsh" && turn?.outcome === "failed" && input.turn.code === "MALFORMED_RESPONSE")
+    turn.outcome = "transient";
+  // A delayed sample for this turn cannot undo a host-confirmed end. A new
+  // turn has its own identity and must supply its own completion evidence.
+  const previous = old?.turn;
+  if (turn && previous && (turn.startedAt && turn.startedAt < previous.startedAt ||
+      turn.id === previous.id && previous.endedAt > 0 && previous.endedAt >= previous.startedAt && !turn.endedAt)) {
+    turn = previous;
+  }
+  if (turn?.startedAt && terminalTurn(turn) && turn.endedAt < turn.startedAt)
+    turn.endedAt = previous?.id === turn.id && previous.endedAt >= turn.startedAt ? previous.endedAt : Math.max(turn.startedAt, now);
   role.observation = {
     state: session.state,
     since:
@@ -162,17 +175,22 @@ export function inspectRole({ s, role, project, lead, now, live, notify }) {
     return set("idle", "DSH 空闲，当前无待续责任");
   }
   const retryable = turn?.outcome === "transient";
+  const malformedKey = malformedResumeKey(role);
+  if (malformedKey && role.kind !== "controller" && !task)
+    return set("idle", "DSH 空闲，当前无待续责任");
   if (role.kind === "controller" && !retryable && !work.tasks.some(task => task.ownerState === "silent" || task.deliveryIssue || task.state === "blocked"))
     return set("idle-duty", "主控无异常，待办仅保留在 inbox，不自动续接");
+  const priorNotice = malformedKey && s.notices.findLast(notice => notice.roleId === role.id && notice.key === malformedKey);
   const grace = retryable
     ? COOLDOWNS[Math.min(episode.attempts, COOLDOWNS.length - 1)]
     : IDLE_GRACE_MS;
   const started = Math.max(
     seen.since,
+    episode.startedAt,
     retryable ? turn.endedAt : seen.activityAt,
     episode.lastRetryAt ?? 0,
   );
-  if (now - started < grace) {
+  if (!priorNotice && now - started < grace) {
     return set(
       episode.attempts ? "recovering" : retryable ? "cooldown" : "idle-duty",
       episode.attempts
@@ -182,15 +200,16 @@ export function inspectRole({ s, role, project, lead, now, live, notify }) {
           : "DSH 已空闲，巡检正在确认开放责任",
     );
   }
-  if (episode.attempts >= COOLDOWNS.length)
+  if (!priorNotice && episode.attempts >= COOLDOWNS.length)
     return alert("retry-limit", "已达到自动续接上限，需核对原会话");
   if (!live || now - seen.at > 6000) return;
-  const wake = s.wakes.find(
-    (item) => item.roleId === role.id && activeWake(item),
-  );
+  const wake = s.wakes.find(item => item.roleId === role.id && activeWake(item));
   if (!wake && s.wakes.some(item => item.roleId === role.id && item.state === "failed" && !item.consumedAt &&
-      s.notices.some(notice => item.noticeIds.includes(notice.id) && !notice.readAt && notice.taskId === (task?.id ?? null))))
+      s.notices.some(notice => item.noticeIds.includes(notice.id) && !notice.readAt && !notice.expiredAt && notice.taskId === (task?.id ?? null) &&
+        (!notice.key.startsWith(malformedResumePrefix) || notice.key === malformedKey))))
     return set("delivery-failed", "原唤醒达到自动重投上限，等待原会话读取 inbox 或明确续接");
+  if (priorNotice?.readAt) return set("delivered", "原会话已读取本次工具参数中断的续接提示");
+  if (priorNotice) return set("recovering", "已安排本次工具参数中断的原会话续接");
   if (wake?.state === "pending") {
     if (role.deliveryIssue)
       alert("delivery", "DSH 投递结果不明，需要在原会话对账");
@@ -202,6 +221,7 @@ export function inspectRole({ s, role, project, lead, now, live, notify }) {
       (turn.endedAt <= (wake.admittedAt ?? wake.at) && turn.startedAt < wake.at)
     )
       return alert("delivery", "上一条唤醒已送达，尚无回合结束证据");
+    if (!retryable) return set("delivered", "已有唤醒等待收件回执");
     consumeWake(wake,now,'patrol-continuation');
   }
   episode.attempts++;
@@ -211,8 +231,8 @@ export function inspectRole({ s, role, project, lead, now, live, notify }) {
     : "DSH 已空闲，但原责任尚未收口";
   notify(
     role.id,
-    `patrol-resume:${episode.startedAt}:${scope}:${episode.attempts}`,
-    detail,
+    malformedKey ?? `patrol-resume:${episode.startedAt}:${scope}:${episode.attempts}`,
+    malformedKey ? "MALFORMED_RESPONSE。写操作用 operation 的 id 传原 operationId 查回执，核对进度后逐个重新生成未完成的调用。" : detail,
     task?.id ?? null,
   );
   set(

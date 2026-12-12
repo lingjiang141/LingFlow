@@ -33,7 +33,7 @@ test("running permission-only expansion preserves the original failure on a mult
   const before = readTask(f, taskId);
   const updated = revise(f, taskId, { writes: [...before.writes, added] });
   assert.equal(updated.state, "applied");
-  assert.equal(updated.redBaselineRealigned, true);
+  assert.ok(!updated.redBaselineRealigned);
   assert.deepEqual(updated.rerunRed, []);
   assert.deepEqual(updated.retainedChecks, [{ checkId: "red", jobId: red.id }]);
   assert.equal(updated.invalidatedChecks, undefined);

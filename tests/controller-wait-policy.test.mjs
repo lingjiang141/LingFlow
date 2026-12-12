@@ -19,8 +19,9 @@ test("bridge distinguishes enabled DSH work members, controllers and human-facin
     { kind: "supervisor", sessionId: "supervisor", enabled: true },
     { kind: "developer", sessionId: "paused", enabled: false },
   ];
-  const wf = new Workflow({ view: () => ({ roles, tasks: [] }) }, { readOnly: true });
+  const wf = new Workflow({ bindings: () => ({ roles, activeTasks: [] }) }, { readOnly: true });
   assert.deepEqual(wf.bridgeBindings(), { sessions: ["lead", "disabled", "dev", "review", "supervisor", "paused"],
+    activeSessions: ["lead", "dev", "review", "supervisor"],
     controllerSessions: ["lead"], memberBindings: [{ sessionId: "dev", taskId: null }, { sessionId: "review", taskId: null }] });
 });
 

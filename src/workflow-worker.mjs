@@ -23,7 +23,6 @@ if (!readOnly) {
 
 parentPort.on("message", ({ id, method, args, trackProgress, timeoutMs }) => {
   try {
-    let result;
     if (method === "close") {
       stopChecks?.();
       clearInterval(patrolTimer);
@@ -31,12 +30,15 @@ parentPort.on("message", ({ id, method, args, trackProgress, timeoutMs }) => {
       parentPort.postMessage({ id });
       parentPort.close();
       return;
-    } else {
-      if (trackProgress) parentPort.postMessage({ id, progress: { phase: "command" } });
-      result = withCommandProgress(trackProgress ? (progress) => parentPort.postMessage({ id, progress }) : undefined,
-        () => workflow[method](...args), timeoutMs);
     }
-    parentPort.postMessage({ id, result, inspection: result?.[inspectionMetadata] });
+    const respond = () => {
+      if (trackProgress) parentPort.postMessage({ id, progress: { phase: "command" } });
+      const result = withCommandProgress(trackProgress ? (progress) => parentPort.postMessage({ id, progress }) : undefined,
+        () => workflow[method](...args), timeoutMs);
+      parentPort.postMessage({ id, result, inspection: result?.[inspectionMetadata] });
+    };
+    if (readOnly) store.withSnapshot(respond);
+    else respond();
   } catch (error) {
     parentPort.postMessage({ id, error: error.message, verificationCode: error.verificationCode, violations: error.violations,
       nextAction: error.nextAction, unownedWrites: error.unownedWrites, blockers: error.blockers, rejected: error.rejected });

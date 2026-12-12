@@ -1,4 +1,5 @@
-import { isHistoricalTicket, roundProgress, specBoard, specChoices, ticketColumns } from "./spec-board.js";
+import { isHistoricalTicket, specBoard, specChoices, ticketColumns } from "./spec-board.js";
+import { readyRounds, renderRows, sameBoardTasks } from "./workbench-render.js";
 import { excerpt, handoffLines, handoffRecord } from "./handoff-card.js";
 import { formatQualitySummary, noticeQualitySummary, qualityDimensions, qualityStateLabel } from "./quality-summary.js";
 import { roleDeliveryPresentation } from "./role-delivery.js";
@@ -34,6 +35,12 @@ const node = (tag, text, className) => {
   if (className) e.className = className;
   return e;
 };
+function setText(element, text) {
+  if (element.textContent !== String(text)) element.textContent = text;
+}
+function setHidden(element, hidden) {
+  if (element.hidden !== hidden) element.hidden = hidden;
+}
 // 成员卡外观模块：模块缺失时自动退化为纯默认卡片，主界面不受影响。
 // 这里用顶层 await 等它就绪，否则首屏第一轮渲染会漏掉卡片装饰（要等下一次 2.5s 轮询才补上）。
 const cardAppearance = await import("./card-appearance.js").catch(() => null);
@@ -78,8 +85,9 @@ let showHistory = false;
 let taskPage = 1;
 let openRoleMenu = null;
 document.addEventListener("click", (e) => {
-  if (openRoleMenu && !e.target.closest(".role-more-wrap")) {
+  if (!e.target.closest(".role-more-btn") && document.querySelector(".role.is-menu-open")) {
     openRoleMenu = null;
+    document.querySelectorAll(".role.is-menu-open").forEach((c) => c.classList.remove("is-menu-open"));
     document.querySelectorAll(".role-menu").forEach((m) => { m.hidden = true; });
   }
 });
@@ -196,7 +204,8 @@ function newProject() {
     browse.disabled = true;
     $("form-error").textContent = "";
     try {
-      const { directory } = await api("pick-project-directory");
+      const directory = window.lingflowDesktop?.pickDirectory
+        ? await window.lingflowDesktop.pickDirectory() : (await api("pick-project-directory")).directory;
       if (directory && input.isConnected) input.value = directory;
     } catch (error) {
       if (input.isConnected) $("form-error").textContent = error.message;
@@ -706,7 +715,7 @@ $("check-settings").onclick = () => {
     const task = state.tasks.find((item) => item.id === (job.taskId ?? job.taskIds?.[0]));
     const summary = `${task?.ticketKey ?? task?.title ?? "累计检查"} · ${job.check.id} · ${job.state}`;
     $("fields").append(node("p", summary));
-    if (task) $("fields").append(button("查看原票与检查记录", () => detail(task)));
+    if (task) $("fields").append(button("查看原票与检查记录", () => detail(task.id)));
   }
   if (!$("modal").open) $("modal").showModal();
 };
@@ -777,7 +786,11 @@ async function showRoundAcceptance(requirementId) {
   }
   $("fields").prepend(checklist);
 }
-async function detail(summary) {
+async function detail(taskId) {
+  // Reused cards may outlive a snapshot. Always open the latest ticket and
+  // its matching receipts, including when connected to a legacy service.
+  const summary = state.tasks.find(t => t.id === taskId);
+  if (!summary) return;
   $("modal-title").textContent = summary.title;
   const loading = node("p", "正在读取原票与检查记录…", "muted");
   $("fields").replaceChildren(loading);
@@ -1155,6 +1168,25 @@ function attachRoleReorder(card, role, currentProjectId) {
   });
 }
 
+function roleCardInputs(r, totalCount) {
+  const delivery = roleDeliveryPresentation(r);
+  return [r.projectId, totalCount > 1, r.provider, r.name, r.kind, r.customLabel, r.isPrimary, r.sessionId,
+    r.enabled, r.nativeCodex, r.resumeStatus, r.codexDeliveryIssue, delivery.issue, delivery.rearm,
+    delivery.rearm && r.connected, roleActions.get(r.id)];
+}
+
+function updateRoleStatus(card, r) {
+  const connState = !r.sessionId ? "unbound" : !r.connected ? "offline" : r.state === "running" ? "running" : "idle";
+  const connText = !r.sessionId ? "待绑定" : !r.connected ? "离线" : r.state === "running" ? "运行中" : "空闲";
+  const dot = card.querySelector(".role-dot");
+  if (dot.dataset.status !== connState) dot.dataset.status = connState;
+  setText(dot, connText);
+  const roleKind = r.customLabel ? `${r.customLabel}(${roleLabels[r.kind] ?? legacyRoleLabels[r.kind]})` : (roleLabels[r.kind] ?? legacyRoleLabels[r.kind]);
+  const metaParts = [roleKind, r.isPrimary ? "通知负责人" : "",
+    r.sessionId ? `待输入 ${r.pending ?? 0}` : "等待会话绑定"].filter(Boolean);
+  setText(card.querySelector(".role-meta"), metaParts.join(" · "));
+}
+
 function roleCard(r, totalCount, currentProjectId) {
   const isCodex = r.provider === "codex";
   const card = node("article", undefined, "role");
@@ -1179,18 +1211,9 @@ function roleCard(r, totalCount, currentProjectId) {
   }, "role-name");
   name.title = "点击改名";
   name.setAttribute("aria-label", `修改成员名称：${r.name}`);
-  const connState = !r.sessionId ? "unbound" : !r.connected ? "offline" : r.state === "running" ? "running" : "idle";
-  const connText = !r.sessionId ? "待绑定" : !r.connected ? "离线" : r.state === "running" ? "运行中" : "空闲";
-  const dot = node("span", connText, "role-dot");
-  dot.dataset.status = connState;
   identity.append(icon, name);
-  head.append(identity, dot);
-  card.append(head);
-
-  const roleKind = r.customLabel ? `${r.customLabel}(${roleLabels[r.kind] ?? legacyRoleLabels[r.kind]})` : (roleLabels[r.kind] ?? legacyRoleLabels[r.kind]);
-  const metaParts = [roleKind, r.isPrimary ? "通知负责人" : "",
-    r.sessionId ? `待输入 ${r.pending ?? 0}` : "等待会话绑定"].filter(Boolean);
-  card.append(node("p", metaParts.join(" · "), "role-meta"));
+  head.append(identity, node("span", undefined, "role-dot"));
+  card.append(head, node("p", undefined, "role-meta"));
 
   const delivery = roleDeliveryPresentation(r);
   const activity = roleActions.get(r.id);
@@ -1286,61 +1309,75 @@ function roleCard(r, totalCount, currentProjectId) {
   return card;
 }
 
+const taskList = node("div", undefined, "task-list");
+$("board").append(taskList);
+let lastBoard, footerKey;
+
 function render() {
   const project = state.projects.find((p) => p.id === projectId);
-  $("empty").hidden = !!project;
-  $("workspace").hidden = !project;
-  $("delete-project").hidden = !project;
-  $("project-tools").hidden = !project;
-  $("controller-settings").hidden = !project;
-  $("check-settings").hidden = !project;
-  $("project-title").textContent = project?.name ?? "让协作有始有终。";
-  $("project-path").textContent = project?.root ?? "连接真实会话，从一次明确的需求开始。";
+  setHidden($("empty"), !!project);
+  for (const id of ["workspace", "delete-project", "project-tools", "controller-settings", "check-settings"])
+    setHidden($(id), !project);
+  setText($("project-title"), project?.name ?? "让协作有始有终。");
+  setText($("project-path"), project?.root ?? "连接真实会话，从一次明确的需求开始。");
   $("project-path").classList.toggle("is-path", !!project);
-  $("project-count").hidden = !state.projects.length;
-  $("project-count").textContent = state.projects.length;
-  if (!draggingProjectId) {
-    $("projects").replaceChildren(...orderedProjects(state.projects).map(projectItem));
+  setHidden($("project-count"), !state.projects.length);
+  setText($("project-count"), state.projects.length);
+  if (!draggingProjectId)
+    renderRows($("projects"), orderedProjects(state.projects), p => p.id, p => [p.name, p.root, p.id === projectId], projectItem);
+  if (!project) {
+    if (lastBoard) {
+      for (const parent of [taskList, $("spec-metrics"), $("roles"), $("requests"), $("notices")])
+        renderRows(parent, []);
+      $("board").querySelector(".board-footer")?.remove();
+      lastBoard = footerKey = undefined;
+    }
+    return;
   }
-  if (!project) return;
-  $("patrol-settings").textContent = project.autoPatrol === false ? "自动巡检 · 已暂停" : "自动巡检 · 已开启";
+  setText($("patrol-settings"), project.autoPatrol === false ? "自动巡检 · 已暂停" : "自动巡检 · 已开启");
   const activeRoles = orderedRoles(
     state.roles.filter((r) => r.projectId === projectId && !r.archivedAt),
     loadRoleOrder(projectId),
   );
-  $("roles-count").textContent = `(${activeRoles.length})`;
+  setText($("roles-count"), `(${activeRoles.length})`);
   if (!draggingRoleId) {
-    $("roles").replaceChildren(...activeRoles.map((r) => roleCard(r, activeRoles.length, projectId)));
+    renderRows($("roles"), activeRoles, r => r.id,
+      r => roleCardInputs(r, activeRoles.length), r => roleCard(r, activeRoles.length, projectId), updateRoleStatus);
   }
-  $("no-roles").hidden = $("roles").childElementCount > 0;
-  $("requests").replaceChildren(
-    ...state.requests
-      .filter(
-        (r) =>
-          !r.confirmed && !r.cancelledAt &&
-          state.roles.some(
-            (a) =>
-              a.id === r.roleId && a.projectId === projectId && !a.archivedAt,
-          ),
-      )
-      .map((r) => {
-        const row = node(
-          "div",
-          `绑定申请 · ${r.provider === "codex" ? "Codex" : "DSH"} · ${state.roles.find((a) => a.id === r.roleId).name} · ${r.sessionId}`,
-          "binding",
-        );
-        row.append(
-          button("确认绑定", async () => {
-            await call("confirmBinding", { requestId: r.id });
-            await refresh();
-          }),
-        );
-        return row;
-      }),
-  );
+  setHidden($("no-roles"), $("roles").childElementCount > 0);
+  const names = new Map(activeRoles.map(r => [r.id, r.name]));
+  const pending = state.requests.filter(r => !r.confirmed && !r.cancelledAt && names.has(r.roleId));
+  renderRows($("requests"), pending, r => r.id, r => [r.provider, names.get(r.roleId), r.sessionId], r => {
+    const row = node("div", `绑定申请 · ${r.provider === "codex" ? "Codex" : "DSH"} · ${names.get(r.roleId)} · ${r.sessionId}`, "binding");
+    row.append(button("确认绑定", async () => {
+      await call("confirmBinding", { requestId: r.id });
+      await refresh();
+    }));
+    return row;
+  });
+  renderBoard();
+  renderNotices();
+}
+
+$("spec-scope").onchange = () => {
+  specSelection.set(projectId, $("spec-scope").value);
+  taskPage = 1;
+  render();
+};
+for (const btn of $("risk-filters").querySelectorAll(".filter-pill"))
+  btn.onclick = () => { riskFilter = btn.dataset.risk; taskPage = 1; render(); };
+
+function renderBoard() {
+  const selection = specSelection.get(projectId);
   const projectPlanned = (state.plannedTickets ?? []).filter((item) => item.projectId === projectId);
-  const boardScope = specBoard(state.tasks, projectId, specSelection.get(projectId), projectPlanned);
-  const { current, selected, tasks: visibleTasks, plannedTickets: visiblePlanned = [] } = boardScope;
+  const version = JSON.stringify([projectId, selection, riskFilter, showHistory, projectPlanned]);
+  if (lastBoard?.version === version && lastBoard.page === taskPage && sameBoardTasks(lastBoard.tasks, state.tasks)) {
+    // Do not retain an extra copy of all tickets during role-only updates.
+    lastBoard.tasks = state.tasks;
+    return;
+  }
+  const boardScope = specBoard(state.tasks, projectId, selection, projectPlanned);
+  const { selected, tasks: visibleTasks, plannedTickets: visiblePlanned = [] } = boardScope;
   window.lingflowDesktop?.select({ projectId, specKey: specSelection.get(projectId) ?? "current" });
   const picker = $("spec-scope");
   const scopes = specChoices(boardScope);
@@ -1353,12 +1390,7 @@ function render() {
     }));
     picker.dataset.options = optionsKey;
   }
-  picker.value = boardScope.selectionKey;
-  picker.onchange = () => {
-    specSelection.set(projectId, picker.value);
-    taskPage = 1;
-    render();
-  };
+  if (picker.value !== boardScope.selectionKey) picker.value = boardScope.selectionKey;
   const currentTasks = visibleTasks.filter(task => !isHistoricalTicket(task));
   const historicalTasks = visibleTasks.filter(task => isHistoricalTicket(task));
   const count = (field, value) => currentTasks.filter((task) => task[field] === value).length;
@@ -1375,12 +1407,52 @@ function render() {
 
   for (const btn of $("risk-filters").querySelectorAll(".filter-pill")) {
     btn.classList.toggle("is-active", btn.dataset.risk === riskFilter);
-    btn.onclick = () => { riskFilter = btn.dataset.risk; taskPage = 1; render(); };
   }
 
   const versionText = selected?.kind === "cycle"
     ? `冻结 ${selected.versions.length} 版`
     : selected ? `冻结 ${selected.digest.slice(0, 6)}` : "未登记";
+  const rounds = readyRounds(currentTasks, state.tasks, projectPlanned);
+  renderRows($("spec-metrics"), [
+    { id: "progress", inputs: [projectId, versionText, closedCount, totalCurrent, acceptedCount, visiblePlanned.length, rounds],
+      build: () => progressMetric(versionText, closedCount, totalCurrent, acceptedCount, percent, visiblePlanned.length, rounds) },
+    { id: "risk", inputs: [lowCount, medCount, highCount], build: () => riskMetric(lowCount, medCount, highCount) },
+    { id: "active", inputs: activeReviewCount, build: () => activeMetric(activeReviewCount) },
+    { id: "history", inputs: [historicalTasks.length, showHistory], build: () => historyMetric(historicalTasks.length) },
+  ], metric => metric.id, metric => metric.inputs, metric => metric.build());
+
+  const delivered = columns[2]?.tasks ?? [];
+  const orderedTasks = [
+    ...[...(columns[0]?.tasks ?? [])].reverse(),
+    ...[...(columns[1]?.tasks ?? [])].reverse(),
+    ...delivered.filter(t => !isHistoricalTicket(t)).reverse(),
+    ...(showHistory ? delivered.filter(isHistoricalTicket).reverse() : []),
+  ].filter((t) => riskFilter === "all" || t.risk === riskFilter);
+  const filteredPlanned = visiblePlanned.filter((p) => riskFilter === "all" || p.risk === riskFilter);
+  const boardItems = [
+    ...orderedTasks.map((item) => ({ kind: "task", item })),
+    ...filteredPlanned.map((item) => ({ kind: "planned", item })),
+  ];
+  const pageSize = 10;
+  const totalPages = Math.max(1, Math.ceil(boardItems.length / pageSize));
+  taskPage = Math.min(Math.max(1, taskPage), totalPages);
+  const displayedItems = boardItems.slice((taskPage - 1) * pageSize, taskPage * pageSize);
+
+  renderRows(taskList, displayedItems.length ? displayedItems : [{ kind: "empty" }],
+    ({ kind, item }) => kind === "planned" ? JSON.stringify([kind, item.requirementId, item.key, item.id]) :
+      kind === "task" ? "task:" + item.id : "empty",
+    ({ kind, item }) => kind === "task" ? [item.risk, item.ticketKey, item.title, taskStatus(item),
+      isHistoricalTicket(item), item.waitReason, item.progress] : item, ticketCard);
+  const nextFooter = boardItems.length > pageSize ? `${boardItems.length}:${taskPage}` : "";
+  if (footerKey !== nextFooter) {
+    $("board").querySelector(".board-footer")?.remove();
+    if (nextFooter) $("board").append(boardFooter(boardItems.length, totalPages));
+    footerKey = nextFooter;
+  }
+  lastBoard = { version, page: taskPage, tasks: state.tasks };
+}
+
+function progressMetric(versionText, closedCount, totalCurrent, acceptedCount, percent, plannedCount, rounds) {
   const m1 = node("div", undefined, "metric-card");
   m1.append(node("div", `收口进度（${versionText}）`, "metric-label"));
   const m1Row = node("div", undefined, "metric-row");
@@ -1393,18 +1465,15 @@ function render() {
   m1Fill.style.width = `${totalCurrent ? (closedCount / totalCurrent) * 100 : 0}%`;
   m1Bar.append(m1Fill);
   m1.append(m1Row, m1Bar);
-  if (visiblePlanned.length) {
-    m1.append(node("div", `已规划待派发 ${visiblePlanned.length} 张（不计入收口分母）`, "metric-sub metric-planned-note"));
+  if (plannedCount) {
+    m1.append(node("div", `已规划待派发 ${plannedCount} 张（不计入收口分母）`, "metric-sub metric-planned-note"));
   }
-  const roundNames = new Map(currentTasks.filter(task => task.state === "trial" && task.requirementId)
-    .map(task => [task.requirementId, task.ticketKey ?? task.title]));
-  const readyRounds = [...roundNames].filter(([id]) => roundProgress(state.tasks, projectPlanned, id).state === "ready");
-  if (readyRounds.length) {
+  if (rounds.length) {
     const picker = node("select");
-    if (readyRounds.length > 1) {
+    if (rounds.length > 1) {
       picker.setAttribute("aria-label", "选择验收轮次");
       const previous = $("spec-metrics").querySelector("select")?.value;
-      for (const [id, label] of readyRounds) {
+      for (const [id, label] of rounds) {
         const option = node("option", `含 ${label} 的需求`);
         option.value = id;
         if (id === previous) option.selected = true;
@@ -1412,9 +1481,13 @@ function render() {
       }
       m1.append(picker);
     }
-    m1.append(button("整轮验收", () => showRoundAcceptance(picker.value || readyRounds[0][0])));
+    m1.append(button("整轮验收", () => showRoundAcceptance(picker.value || rounds[0][0])));
   }
 
+  return m1;
+}
+
+function riskMetric(lowCount, medCount, highCount) {
   const m2 = node("div", undefined, "metric-card");
   m2.append(node("div", "风险分布", "metric-label"));
   const m2Row = node("div", undefined, "metric-risk-nums");
@@ -1435,6 +1508,10 @@ function render() {
   }
   m2.append(m2Row, m2Bar);
 
+  return m2;
+}
+
+function activeMetric(activeReviewCount) {
   const m3 = node("div", undefined, "metric-card");
   m3.append(node("div", "进行中 / 审查处理", "metric-label"));
   const m3Row = node("div", undefined, "metric-inline");
@@ -1444,11 +1521,15 @@ function render() {
   );
   m3.append(m3Row);
 
+  return m3;
+}
+
+function historyMetric(historicalCount) {
   const m4 = node("div", undefined, "metric-card metric-card-toggle" + (showHistory ? " is-active" : ""));
   m4.append(node("div", "历史归档票据", "metric-label"));
   const m4Row = node("div", undefined, "metric-inline metric-inline-tight");
   m4Row.append(
-    node("span", String(historicalTasks.length), "metric-value"),
+    node("span", String(historicalCount), "metric-value"),
     node("span", showHistory ? "张正式Tickets 点击收起" : "张正式Tickets 点击展开全部", "metric-sub"),
   );
   m4.append(m4Row);
@@ -1457,184 +1538,179 @@ function render() {
   m4.onclick = () => { showHistory = !showHistory; render(); };
   m4.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showHistory = !showHistory; render(); } };
 
-  $("spec-metrics").replaceChildren(m1, m2, m3, m4);
+  return m4;
+}
 
-  const delivered = columns[2]?.tasks ?? [];
-  const orderedTasks = [
-    ...[...(columns[0]?.tasks ?? [])].reverse(),
-    ...[...(columns[1]?.tasks ?? [])].reverse(),
-    ...delivered.filter(t => !isHistoricalTicket(t)).reverse(),
-    ...(showHistory ? delivered.filter(isHistoricalTicket).reverse() : []),
-  ].filter((t) => riskFilter === "all" || t.risk === riskFilter);
-  const filteredPlanned = visiblePlanned.filter((p) => riskFilter === "all" || p.risk === riskFilter);
-  const boardItems = [
-    ...orderedTasks.map((item) => ({ kind: "task", item })),
-    ...filteredPlanned.map((item) => ({ kind: "planned", item })),
-  ];
-  const pageSize = 10;
-  const totalPages = Math.max(1, Math.ceil(boardItems.length / pageSize));
-  taskPage = Math.min(Math.max(1, taskPage), totalPages);
-  const displayedItems = boardItems.slice((taskPage - 1) * pageSize, taskPage * pageSize);
-
-  const list = node("div", undefined, "task-list");
-  if (!displayedItems.length) list.append(node("p", "当前筛选下暂无票据", "muted empty-board"));
-  for (const entry of displayedItems) {
-    if (entry.kind === "planned") {
-      const p = entry.item;
-      const card = node("article", undefined, "task is-planned");
-      card.dataset.risk = p.risk ?? "none";
-      const depsText = p.dependsOn?.length ? `前置：${p.dependsOn.join("、")}` : "";
-      const badgeText = p.requirementClosed ? "该需求已收口 · 未派发" : "已规划 · 待派发";
-      card.title = [p.key, p.title, badgeText, depsText].filter(Boolean).join(" · ");
-
-      const left = node("div", undefined, "task-main");
-      if (p.key) left.append(node("span", p.key, "task-key"));
-      left.append(node("span", p.title ?? p.key, "task-title"));
-      if (depsText) left.append(node("span", depsText, "task-deps"));
-
-      const right = node("div", undefined, "task-meta");
-      right.append(node("span", badgeText, "planned-badge" + (p.requirementClosed ? " is-closed-req" : "")));
-      const riskBadge = node("span", riskLabels[p.risk] ?? "未标记", "risk-badge");
-      riskBadge.dataset.risk = p.risk ?? "none";
-      right.append(riskBadge);
-
-      card.append(left, right);
-      list.append(card);
-      continue;
-    }
-    const t = entry.item;
-    const card = node("article", undefined, "task");
-    card.dataset.risk = t.risk ?? "none";
-    if (isHistoricalTicket(t)) card.classList.add("is-historical");
-    card.tabIndex = 0;
-    card.setAttribute("role", "button");
-    card.title = [t.ticketKey, t.title, taskStatus(t), t.waitReason, t.progress].filter(Boolean).join(" · ");
-    card.onclick = () => detail(t);
-    card.onkeydown = (e) => { if (e.key === "Enter") detail(t); };
+function ticketCard(entry, previous) {
+  if (entry.kind === "empty") return node("p", "当前筛选下暂无票据", "muted empty-board");
+  if (entry.kind === "planned") {
+    const p = entry.item;
+    const card = node("article", undefined, "task is-planned");
+    card.dataset.risk = p.risk ?? "none";
+    const depsText = p.dependsOn?.length ? `前置：${p.dependsOn.join("、")}` : "";
+    const badgeText = p.requirementClosed ? "该需求已收口 · 未派发" : "已规划 · 待派发";
+    card.title = [p.key, p.title, badgeText, depsText].filter(Boolean).join(" · ");
 
     const left = node("div", undefined, "task-main");
-    if (t.ticketKey) left.append(node("span", t.ticketKey, "task-key"));
-    left.append(node("span", t.title, "task-title"));
+    if (p.key) left.append(node("span", p.key, "task-key"));
+    left.append(node("span", p.title ?? p.key, "task-title"));
+    if (depsText) left.append(node("span", depsText, "task-deps"));
 
     const right = node("div", undefined, "task-meta");
-    right.append(node("span", taskStatus(t), "task-state-text"));
-    const riskBadge = node("span", riskLabels[t.risk] ?? "未标记", "risk-badge");
-    riskBadge.dataset.risk = t.risk ?? "none";
+    right.append(node("span", badgeText, "planned-badge" + (p.requirementClosed ? " is-closed-req" : "")));
+    const riskBadge = node("span", riskLabels[p.risk] ?? "未标记", "risk-badge");
+    riskBadge.dataset.risk = p.risk ?? "none";
     right.append(riskBadge);
 
     card.append(left, right);
-    list.append(card);
+    return card;
   }
-  const boardChildren = [list];
-  if (boardItems.length > pageSize) {
-    const footer = node("div", undefined, "board-footer");
-    footer.append(node("span", `共 ${boardItems.length} 张 · 第 ${taskPage} / ${totalPages} 页`));
-    const pager = node("div", undefined, "board-pager");
-    const prev = button("上一页", () => { taskPage--; render(); }, "board-page-btn");
-    prev.disabled = taskPage <= 1;
-    pager.append(prev);
-    const pages = totalPages <= 7
-      ? Array.from({ length: totalPages }, (_, i) => i + 1)
-      : [...new Set([1, taskPage - 1, taskPage, taskPage + 1, totalPages].filter(p => p >= 1 && p <= totalPages))].sort((a, b) => a - b);
-    let lastPage = 0;
-    for (const p of pages) {
-      if (lastPage && p - lastPage > 1) pager.append(node("span", "…", "board-page-ellipsis"));
-      const numBtn = button(String(p), () => { taskPage = p; render(); }, "board-page-btn" + (p === taskPage ? " is-active" : ""));
-      pager.append(numBtn);
-      lastPage = p;
-    }
-    const next = button("下一页", () => { taskPage++; render(); }, "board-page-btn");
-    next.disabled = taskPage >= totalPages;
-    pager.append(next);
-    footer.append(pager);
-    boardChildren.push(footer);
+  const t = entry.item;
+  const card = previous ?? node("article", undefined, "task");
+  if (!previous) {
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    const taskId = t.id;
+    card.onclick = () => detail(taskId);
+    card.onkeydown = (e) => { if (e.key === "Enter") detail(taskId); };
+    const left = node("div", undefined, "task-main");
+    left.append(node("span", t.title, "task-title"));
+    const right = node("div", undefined, "task-meta");
+    right.append(node("span", undefined, "task-state-text"), node("span", undefined, "risk-badge"));
+    card.append(left, right);
   }
-  $("board").replaceChildren(...boardChildren);
-  const roles = new Set(
-    state.roles.filter((r) => r.projectId === projectId).map((r) => r.id),
-  );
-  $("notices").replaceChildren(
-    ...state.notices
-      .filter((n) => roles.has(n.roleId))
-      .slice(-8)
-      .reverse()
-      .map((n) => {
-        const task = state.tasks.find((item) => item.id === n.taskId);
-        const report = n.presentation ? n.presentation.report : handoffRecord(n, task);
-        const quality = n.presentation ? n.presentation.quality : noticeQualitySummary(n, task);
-        const [kind] = (n.key ?? "").split(":");
-        const rawSummary = String(n.summary ?? "");
-        const jsonMatch = rawSummary.match(/^(.*?)(?:\s*[:：]\s*(\{[\s\S]*\}))$/);
-        let displaySummary = jsonMatch ? jsonMatch[1].trim() : rawSummary;
-        let parsedJson = null;
-        if (jsonMatch) {
-          try { parsedJson = JSON.parse(jsonMatch[2]); } catch {}
-        }
-        if (parsedJson?.from && parsedJson?.to) {
-          displaySummary += `  ${String(parsedJson.from).slice(0, 7)} → ${String(parsedJson.to).slice(0, 7)}`;
-        }
-        const hasBlocking = Boolean(report?.openItems?.some((item) => item.blocking));
-        const isAlert = kind === "report-blocked" || kind === "question" || report?.verdict === "changes" || hasBlocking || Boolean(report?.gate?.conflicts?.length) || /漂移|阻断|失败|冲突|异常|告警/.test(rawSummary);
-        const row = node("div", undefined, "notice" + (n.readAt ? "" : " is-unread") + (isAlert ? " is-alert" : ""));
-
-        const head = node("div", undefined, "notice-head");
-        const headLeft = node("div", undefined, "notice-head-left");
-        const tagLabel = /漂移/.test(rawSummary) ? "Git 提交漂移"
-          : /spec/i.test(rawSummary) ? "spec 已更新"
-          : kind === "report-blocked" ? "交付阻断"
-          : kind === "question" ? "成员提问"
-          : kind === "review" ? "审查反馈"
-          : n.readAt ? "已读取" : "待处理";
-        const tag = node("span", tagLabel, "notice-tag");
-        tag.dataset.tone = isAlert ? "alert" : /spec/i.test(rawSummary) ? "info" : "neutral";
-        headLeft.append(tag);
-        if (task?.ticketKey) headLeft.append(node("span", task.ticketKey, "notice-ticket"));
-        headLeft.append(node("span", displaySummary, "notice-summary"));
-
-        const detailLines = [
-          parsedJson ? "原始 JSON：" + JSON.stringify(parsedJson, null, 2) : null,
-          quality ? (quality.fromReviewAssignment ? "开发自测 · " : "") + quality.line : null,
-          report?.summary || report?.findings ? excerpt(report.summary ?? report.findings, 600) : null,
-          ...(n.presentation?.lines ?? handoffLines(n, task, state.roles)),
-        ].filter(Boolean);
-
-        const headActions = node("div", undefined, "notice-actions");
-        const noticeKey = n.id ?? n.key ?? rawSummary;
-        const isExpanded = expandedNotices.has(noticeKey);
-        if (detailLines.length) {
-          headActions.append(button(isExpanded ? "收起详情" : (parsedJson ? "展开原始 JSON" : "展开详情"), () => {
-            if (expandedNotices.has(noticeKey)) expandedNotices.delete(noticeKey);
-            else expandedNotices.add(noticeKey);
-            render();
-          }, "notice-btn-ghost"));
-        }
-        if (task) headActions.append(button("查看原票", () => detail(task), isAlert ? "notice-btn-primary" : "notice-btn-ghost"));
-        head.append(headLeft, headActions);
-        row.append(head);
-
-        const files = report?.gate?.conflicts?.length ? report.gate.conflicts
-          : Array.isArray(parsedJson?.committedBetween) && parsedJson.committedBetween.length ? parsedJson.committedBetween
-          : report?.manifest?.files?.length ? report.manifest.files.map((f) => f.file) : [];
-        if (isAlert && report?.gate?.reason) {
-          row.append(node("div", excerpt(report.gate.reason, 220), "notice-desc"));
-        } else if (isAlert && report?.blocker) {
-          row.append(node("div", excerpt(report.blocker, 220), "notice-desc"));
-        }
-        if (files.length) {
-          const fileWrap = node("div", undefined, "notice-files");
-          for (const f of files.slice(0, 6)) fileWrap.append(node("code", f, "notice-file"));
-          if (files.length > 6) fileWrap.append(node("code", `+${files.length - 6} 项`, "notice-file"));
-          row.append(fileWrap);
-        }
-        if (isExpanded && detailLines.length) {
-          const box = node("div", undefined, "notice-details");
-          for (const line of detailLines) box.append(node("div", line));
-          row.append(box);
-        }
-        return row;
-      }),
-  );
+  const status = taskStatus(t);
+  card.title = [t.ticketKey, t.title, status, t.waitReason, t.progress].filter(Boolean).join(" · ");
+  card.classList.toggle("is-historical", isHistoricalTicket(t));
+  const key = card.querySelector(".task-key");
+  if (!t.ticketKey) key?.remove();
+  else if (!key) card.querySelector(".task-main").prepend(node("span", t.ticketKey, "task-key"));
+  else setText(key, t.ticketKey);
+  setText(card.querySelector(".task-title"), t.title);
+  setText(card.querySelector(".task-state-text"), status);
+  if (card.dataset.risk !== (t.risk ?? "none")) {
+    const riskBadge = card.querySelector(".risk-badge");
+    riskBadge.dataset.risk = card.dataset.risk = t.risk ?? "none";
+    setText(riskBadge, riskLabels[t.risk] ?? "未标记");
+  }
+  return card;
 }
+
+function boardFooter(count, totalPages) {
+  const footer = node("div", undefined, "board-footer");
+  footer.append(node("span", `共 ${count} 张 · 第 ${taskPage} / ${totalPages} 页`));
+  const pager = node("div", undefined, "board-pager");
+  const prev = button("上一页", () => { taskPage--; render(); }, "board-page-btn");
+  prev.disabled = taskPage <= 1;
+  pager.append(prev);
+  const pages = totalPages <= 7
+    ? Array.from({ length: totalPages }, (_, i) => i + 1)
+    : [...new Set([1, taskPage - 1, taskPage, taskPage + 1, totalPages].filter(p => p >= 1 && p <= totalPages))].sort((a, b) => a - b);
+  let lastPage = 0;
+  for (const p of pages) {
+    if (lastPage && p - lastPage > 1) pager.append(node("span", "…", "board-page-ellipsis"));
+    const numBtn = button(String(p), () => { taskPage = p; render(); }, "board-page-btn" + (p === taskPage ? " is-active" : ""));
+    pager.append(numBtn);
+    lastPage = p;
+  }
+  const next = button("下一页", () => { taskPage++; render(); }, "board-page-btn");
+  next.disabled = taskPage >= totalPages;
+  pager.append(next);
+  footer.append(pager);
+  return footer;
+}
+
+function renderNotices() {
+  const roles = new Set(state.roles.filter(r => r.projectId === projectId).map(r => r.id));
+  const notices = state.notices.filter(n => roles.has(n.roleId)).slice(-8).reverse();
+  const rows = notices.map(n => {
+    const task = state.tasks.find(t => t.id === n.taskId);
+    const key = n.id ?? n.key ?? n.summary;
+    return { n, task, expanded: expandedNotices.has(key) };
+  });
+  renderRows($("notices"), rows, ({ n }) => n.id ?? n.key ?? n.summary,
+    ({ n, task, expanded }) => [n, task?.id, task?.ticketKey, expanded,
+      !n.presentation && task && [task, state.roles.map(r => [r.id, r.name])]], noticeRow);
+}
+
+function noticeRow({ n, task }) {
+  const report = n.presentation ? n.presentation.report : handoffRecord(n, task);
+  const quality = n.presentation ? n.presentation.quality : noticeQualitySummary(n, task);
+  const [kind] = (n.key ?? "").split(":");
+  const rawSummary = String(n.summary ?? "");
+  const jsonMatch = rawSummary.match(/^(.*?)(?:\s*[:：]\s*(\{[\s\S]*\}))$/);
+  let displaySummary = jsonMatch ? jsonMatch[1].trim() : rawSummary;
+  let parsedJson = null;
+  if (jsonMatch) {
+    try { parsedJson = JSON.parse(jsonMatch[2]); } catch {}
+  }
+  if (parsedJson?.from && parsedJson?.to) {
+    displaySummary += `  ${String(parsedJson.from).slice(0, 7)} → ${String(parsedJson.to).slice(0, 7)}`;
+  }
+  const hasBlocking = Boolean(report?.openItems?.some((item) => item.blocking));
+  const isAlert = !n.suppressed && (kind === "report-blocked" || kind === "question" || report?.verdict === "changes" || hasBlocking || Boolean(report?.gate?.conflicts?.length) || /漂移|阻断|失败|冲突|异常|告警/.test(rawSummary));
+  const row = node("div", undefined, "notice" + (n.readAt ? "" : " is-unread") + (isAlert ? " is-alert" : ""));
+
+  const head = node("div", undefined, "notice-head");
+  const headLeft = node("div", undefined, "notice-head-left");
+  const tagLabel = n.suppressed ? "仅提示" : /漂移/.test(rawSummary) ? "Git 提交漂移"
+    : /spec/i.test(rawSummary) ? "spec 已更新"
+    : kind === "report-blocked" ? "交付阻断"
+    : kind === "question" ? "成员提问"
+    : kind === "review" ? "审查反馈"
+    : n.readAt ? "已读取" : "待处理";
+  const tag = node("span", tagLabel, "notice-tag");
+  tag.dataset.tone = isAlert ? "alert" : /spec/i.test(rawSummary) ? "info" : "neutral";
+  headLeft.append(tag);
+  if (task?.ticketKey) headLeft.append(node("span", task.ticketKey, "notice-ticket"));
+  headLeft.append(node("span", displaySummary, "notice-summary"));
+
+  const detailLines = [
+    parsedJson ? "原始 JSON：" + JSON.stringify(parsedJson, null, 2) : null,
+    quality ? (quality.fromReviewAssignment ? "开发自测 · " : "") + quality.line : null,
+    report?.summary || report?.findings ? excerpt(report.summary ?? report.findings, 600) : null,
+    ...(n.presentation?.lines ?? handoffLines(n, task, state.roles)),
+  ].filter(Boolean);
+
+  const headActions = node("div", undefined, "notice-actions");
+  const noticeKey = n.id ?? n.key ?? rawSummary;
+  const isExpanded = expandedNotices.has(noticeKey);
+  if (detailLines.length) {
+    headActions.append(button(isExpanded ? "收起详情" : (parsedJson ? "展开原始 JSON" : "展开详情"), () => {
+      if (expandedNotices.has(noticeKey)) expandedNotices.delete(noticeKey);
+      else expandedNotices.add(noticeKey);
+      render();
+    }, "notice-btn-ghost"));
+  }
+  if (task) {
+    const taskId = task.id;
+    headActions.append(button("查看原票", () => detail(taskId), isAlert ? "notice-btn-primary" : "notice-btn-ghost"));
+  }
+  head.append(headLeft, headActions);
+  row.append(head);
+
+  const files = report?.gate?.conflicts?.length ? report.gate.conflicts
+    : Array.isArray(parsedJson?.committedBetween) && parsedJson.committedBetween.length ? parsedJson.committedBetween
+    : report?.manifest?.files?.length ? report.manifest.files.map((f) => f.file) : [];
+  if (isAlert && report?.gate?.reason) {
+    row.append(node("div", excerpt(report.gate.reason, 220), "notice-desc"));
+  } else if (isAlert && report?.blocker) {
+    row.append(node("div", excerpt(report.blocker, 220), "notice-desc"));
+  }
+  if (files.length) {
+    const fileWrap = node("div", undefined, "notice-files");
+    for (const f of files.slice(0, 6)) fileWrap.append(node("code", f, "notice-file"));
+    if (files.length > 6) fileWrap.append(node("code", `+${files.length - 6} 项`, "notice-file"));
+    row.append(fileWrap);
+  }
+  if (isExpanded && detailLines.length) {
+    const box = node("div", undefined, "notice-details");
+    for (const line of detailLines) box.append(node("div", line));
+    row.append(box);
+  }
+  return row;
+}
+
 function refresh() {
   const requested = projectId;
   if (polling) return polling.then(() => requested === projectId && summaryProject !== requested ? refresh() : undefined);
@@ -1644,7 +1720,7 @@ function refresh() {
     return { ...await api("snapshot"), legacySnapshot: true };
   }).then(snapshot => {
     if (projectId !== requested) return;
-    $("error").hidden = true;
+    setHidden($("error"), true);
     if (snapshot.unchanged) return;
     if (!snapshot.projects.some(p => p.id === projectId)) projectId = orderedProjects(snapshot.projects)[0]?.id;
     state = snapshot;
@@ -1655,6 +1731,11 @@ function refresh() {
   }).catch(showError).finally(() => { polling = undefined; });
   return polling.then(() => projectId !== requested && summaryProject !== projectId ? refresh() : undefined);
 }
+const savedSelection = await window.lingflowDesktop?.initialSelection?.();
+if (savedSelection?.projectId) {
+  projectId = savedSelection.projectId;
+  specSelection.set(projectId, savedSelection.specKey);
+}
 await refresh();
 setInterval(() => { if (!document.hidden) void refresh(); }, 2500);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) void refresh(); });
@@ -1663,6 +1744,6 @@ if (window.lingflowDesktop) {
   $("desktop-pet").onclick = () => window.lingflowDesktop.showPet();
   window.lingflowDesktop.onSelection(selection => {
     projectId = selection.projectId; specSelection.set(projectId, selection.specKey);
-    if (state) render(); else void refresh();
+    if (state && (usingLegacySnapshot || summaryProject === projectId)) render(); else void refresh();
   });
 }

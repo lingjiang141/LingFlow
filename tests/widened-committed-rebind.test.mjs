@@ -38,7 +38,7 @@ test("legacy persisted widened queued ticket with committed overlap, read-to-wri
     writes: [...taskOf(f).writes, extra, extraTwo],
     reason: "补齐需要改动的实现文件",
   });
-  assert.equal(widened.redBaselineRealigned, true);
+  assert.equal(widened.redBaselineReused, true);
   assert.equal(widened.redBaselineHead, baseHead);
   beat(f);
   assert.equal(taskOf(f).state, "assigned");
@@ -103,7 +103,8 @@ test("legacy persisted widened queued ticket with committed overlap, read-to-wri
   assert.deepEqual(rebound.rebind.confirmedOwnedDirty.sort(), [extra, impl]);
   assert.deepEqual(rebound.rebind.confirmedReadPromotion, [extra]);
   assert.equal(rebound.rebind.redBaselineHead, baseHead);
-  assert.deepEqual(rebound.rebind.rerunRed ?? [], []);
+  assert.deepEqual(rebound.rebind.rerunRed, ["red"]);
+  assert.equal(rebound.rebind.invalidatedBy, "scope-overlap");
 
   const afterRebind = taskOf(f);
   assert.equal(afterRebind.baseline.head, head);
@@ -114,6 +115,11 @@ test("legacy persisted widened queued ticket with committed overlap, read-to-wri
   // Scheduler re-admits immediately; green, full, report, independent, summarize, and accept all pass.
   beat(f);
   assert.equal(taskOf(f).state, "rework", taskOf(f).waitReason);
+  f.put(impl, "module.exports = 'old';");
+  f.put(extra, "module.exports = 'old-extra';\n");
+  assert.equal((await f.run("red")).state, "passed");
+  f.put(impl, "module.exports = 'new';\n");
+  f.put(extra, "module.exports = 'extra-v2';\n");
   assert.equal((await f.run("green")).state, "passed");
   assert.equal((await f.run("full")).state, "passed");
   const dimensions = Object.fromEntries(["requirements", "implementation", "system"]

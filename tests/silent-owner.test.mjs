@@ -2,22 +2,59 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fixture } from "./helpers/evidence-fixture.mjs";
 
-test("fresh idle heartbeat overrides stale running observation and recovers exactly once", async t => {
+test("fresh idle heartbeat overrides a stale running flag without an open turn", async t => {
   const f = await fixture(t);
   f.store.change(s => {
-    s.tasks[0].state="rework";s.tasks[0].deliveredAt=Date.now();
-    const m=s.roles.find(r=>r.kind==="developer");m.state="idle";m.pending=0;m.jobs=0;m.connectedAt=Date.now();
-    m.observation={state:"running",at:Date.now()-60000,turn:{id:"old",startedAt:Date.now()-60000}};
+    const member = s.roles.find(r => r.kind === "developer");
+    member.connectedAt = Date.now();
+    member.observation = { state: "running", at: member.connectedAt - 60000 };
   });
-  const args={taskId:f.taskId,reason:"silent recovery"};
-  const result=f.call("Lead","resumeTask",args,"recover-once");
-  assert.equal(result.recoveredBy,"resume");assert.equal(result.previousOwnerState,"silent");
-  assert.deepEqual(f.call("Lead","resumeTask",args,"recover-once"),result);
-  const deliveries=f.wf.heartbeat(f.roles.map(r=>({id:r.name,state:"idle",pending:0,jobs:0}))).deliveries;
-  const wake=deliveries.find(w=>w.sessionId==="Dev");assert.ok(wake);
-  f.wf.acknowledge(wake.id,"Dev");
-  assert.ok(f.store.read().tasks[0].deliveredAt);
-  assert.equal(f.store.read().tasks[0].scheduleHistory.filter(h=>h.resumed).length,1);
+  const result = f.call("Lead", "resumeTask", { taskId: f.taskId, reason: "silent recovery" });
+  assert.equal(result.previousOwnerState, "silent");
+  assert.equal(f.store.read().tasks[0].state, "queued");
+});
+
+test("idle cannot preempt an open turn and resumes the original rework once after its confirmed end", async t => {
+  const f = await fixture(t);
+  f.call("Dev", "inbox");
+  const now = Date.now(), turn = { id: "old", startedAt: now - 60000 };
+  const beat = current => f.wf.heartbeat(f.roles.map(r => ({
+    id: r.name, state: "idle", pending: 0, jobs: 0,
+    ...(r.name === "Dev" && { telemetry: { turn: current } }),
+  }))).deliveries.filter(w => w.sessionId === "Dev");
+  f.store.change(s => {
+    s.tasks[0].state = "rework";
+    const member = s.roles.find(r => r.kind === "developer");
+    member.connectedAt = now;
+    member.observation = { state: "running", at: turn.startedAt, turn };
+  });
+  const args = { taskId: f.taskId, reason: "silent recovery" };
+  const resume = () => f.call("Lead", "resumeTask", args, "recover-once");
+  const before = f.store.read().tasks[0];
+  assert.ok(before.deliveredAt);
+  assert.throws(resume, /running-turn/);
+  assert.deepEqual(f.store.read().tasks[0], before);
+  assert.deepEqual(beat(turn), []);
+  assert.throws(resume, /running-turn/);
+
+  const ended = { ...turn, endedAt: Date.now(), outcome: "ended" };
+  assert.deepEqual(beat(ended), []);
+  const result = resume();
+  assert.equal(result.recoveredBy, "resume");
+  assert.equal(result.previousOwnerState, "silent");
+  assert.deepEqual(resume(), result);
+  const deliveries = beat(ended);
+  assert.equal(deliveries.length, 1);
+  const [wake] = deliveries;
+  assert.equal(f.wf.acknowledge(wake.id, "Dev", "dsh", { generation: wake.generation }).state, "stored");
+  assert.deepEqual(resume(), result);
+  assert.deepEqual(beat(ended), []);
+  const task = f.store.read().tasks[0];
+  assert.equal(task.state, "rework");
+  assert.equal(task.assignee, before.assignee);
+  assert.ok(task.deliveredAt);
+  assert.deepEqual(task.baseline, before.baseline);
+  assert.equal(task.scheduleHistory.filter(h => h.resumed).length, 1);
 });
 
 test("busy recovery errors identify running turn, queued input or background job",async t=>{

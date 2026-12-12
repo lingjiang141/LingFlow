@@ -1,4 +1,6 @@
 import { createHttpService } from "./http-service.mjs";
+import { legacyAdapterRetries } from "./bridge-tools.mjs";
+import { registerService } from "./instance.mjs";
 import { parseCommandRequest } from "./command-arguments.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -7,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { startWorkflowRuntime } from "./workflow-runtime.mjs";
 import { defaultDataDir, readConfig } from "./config.mjs";
 import { createAppearanceLibrary, defaultAssetRoot } from "./appearance.mjs";
-import { defaultOpenProjectTool } from "./project-tool.mjs";
+import { defaultOpenProjectTool, pickProjectDirectory as defaultPickProjectDirectory } from "./project-tool.mjs";
 import { createCodexAdapter } from "../adapters/codex/index.mjs";
 
 export { defaultDataDir };
@@ -49,7 +51,8 @@ export async function startServer({
   dataDir = defaultDataDir(),
   port,
   uiToken,
-  pickProjectDirectory,
+  serviceControl,
+  pickProjectDirectory = defaultPickProjectDirectory,
   openProjectTool = defaultOpenProjectTool,
   assetRoot = defaultAssetRoot,
   codexOptions,
@@ -59,6 +62,7 @@ export async function startServer({
   const config = readConfig(dataDir);
   uiToken = uiToken ?? config.uiToken;
   const startedAt = Date.now();
+  const adapterRetries = legacyAdapterRetries();
   let runtime, codex, closing;
   const staticRoot = fileURLToPath(new URL("../ui/", import.meta.url));
   // Imported appearance images are copied into the project folder, so this
@@ -119,7 +123,7 @@ export async function startServer({
       // Identity probe: lets other entrances decide "attach or start" without
       // spoofing anything. The token is only reported as a boolean.
       if (req.method === "GET" && route === "/api/ui/hello") {
-        const boundPort = server.address().port;
+        const boundPort = server.address().port, authenticated = authorized(req, uiToken);
         res.setHeader("Content-Type", "application/json; charset=utf-8");
         res.end(
           JSON.stringify({
@@ -127,9 +131,17 @@ export async function startServer({
             port: boundPort,
             version: VERSION,
             startedAt,
-            authorized: authorized(req, uiToken),
+            authorized: authenticated,
+            ...(authenticated && { pid: process.pid }),
           }),
         );
+        return;
+      }
+      if (req.method === "POST" && route === "/api/service/stop" && serviceControl) {
+        authorize(req, serviceControl.key);
+        res.once("finish", serviceControl.stop);
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(JSON.stringify({ stopping: true }));
         return;
       }
       if (req.method === "GET" && route.startsWith("/assets/")) {
@@ -230,21 +242,36 @@ export async function startServer({
         if (typeof body?.action !== "string" || !Object.hasOwn(actions, body.action))
           throw Error("未知动作");
         result = actions[body.action]();
-      } else if (route === "/api/ui/pick-project-directory" && pickProjectDirectory)
-        result = { directory: await pickProjectDirectory() };
-      else if (route === "/api/ui/open-project-tool") {
+      } else if (route === "/api/ui/pick-project-directory") {
+        const dialog = new AbortController(), cancel = () => dialog.abort();
+        res.once("close", cancel);
+        try { result = { directory: await pickProjectDirectory({ signal: dialog.signal }) }; }
+        finally { res.off("close", cancel); }
+      } else if (route === "/api/ui/open-project-tool") {
         const snapshot = await workflow.snapshot();
         const project = snapshot.projects.find((p) => p.id === body?.projectId);
         if (!project) throw Error("未找到对应项目");
         result = await openProjectTool(project.root, body?.tool);
       }
-      else if (route === "/api/bridge/codex/attach") result = codex.attach(body);
+      else if (route === "/api/bridge/codex/attach") {
+        const standby = body.waitForEnable === true ? new AbortController() : null;
+        if (standby) res.once("close", () => standby.abort());
+        result = codex.attach(body, standby?.signal);
+      }
       else if (route.startsWith("/api/bridge/codex/")) result = codex.command(route.slice("/api/bridge/codex/".length), body);
       else if (route === "/api/bridge/catalog") result = workflow.catalog();
-      else if (route === "/api/bridge/bindings") result = workflow.bridgeBindings();
+      else if (route === "/api/bridge/bindings") {
+        const bindings = await workflow.bridgeBindings();
+        // Older DSH adapters use sessions as the list to wake. Direct callers
+        // still need the complete registry, including disabled bindings.
+        result = req.headers["x-lingflow-client"] === "dsh-adapter"
+          ? { ...bindings, sessions: adapterRetries.sessions(bindings.activeSessions) } : bindings;
+      }
       else if (route === "/api/bridge/request") result = workflow.request(body);
-      else if (route === "/api/bridge/heartbeat")
-        result = workflow.heartbeat(body.sessions);
+      else if (route === "/api/bridge/heartbeat") {
+        result = await workflow.heartbeat(body.sessions);
+        if (req.headers["x-lingflow-client"] === "dsh-adapter") adapterRetries.observe(body.sessions);
+      }
       else if (route === "/api/bridge/valid")
         result = workflow.validWake(body.wakeId, body.sessionId, body.generation);
       else if (route === "/api/bridge/ack")
@@ -300,6 +327,7 @@ export async function startServer({
     server,
     workflow: runtime.workflow,
     port: server.address().port,
+    startedAt,
     uiToken,
     close: () => (closing ??= Promise.all([closeHttp(), codex.close()])
       .then(() => runtime.close())),
@@ -315,18 +343,27 @@ if (
     return at >= 0 ? argv[at + 1] : undefined;
   };
   const requestedPort = Number(flag("--port"));
+  const dataDir = flag("--data-dir") || defaultDataDir();
+  const key = process.env.LINGFLOW_SERVICE_KEY, owner = process.env.LINGFLOW_SERVICE_OWNER;
+  delete process.env.LINGFLOW_SERVICE_KEY;
+  delete process.env.LINGFLOW_SERVICE_OWNER;
+  async function stop() {
+    await app.close();
+    process.exit(0);
+  }
   const app = await startServer({
-    dataDir: flag("--data-dir") || defaultDataDir(),
+    dataDir,
+    serviceControl: key ? { key, stop } : undefined,
     port: Number.isInteger(requestedPort) && requestedPort > 0 ? requestedPort : undefined,
   });
+  if (key) {
+    registerService(dataDir, { pid: process.pid, port: app.port, startedAt: app.startedAt, owner, key });
+  }
   console.log(
     "LingFlow 本地服务已启动，端口 " +
       app.port +
       "；独立窗口和 DSH 侧边栏共用这一个服务。",
   );
   for (const sig of ["SIGINT", "SIGTERM"])
-    process.once(sig, async () => {
-      await app.close();
-      process.exit(0);
-    });
+    process.once(sig, stop);
 }

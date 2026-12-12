@@ -2,6 +2,7 @@ const { app, BrowserWindow, screen } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const assert = require("node:assert/strict");
+const { once } = require("node:events");
 const { installDesktopLifecycle } = require("./lifecycle.cjs");
 const root = process.env.LINGFLOW_PET_SMOKE_DIR;
 if (!root) throw Error("Use scripts/pet-smoke.mjs");
@@ -9,8 +10,12 @@ app.setPath("userData", path.join(root, "profile"));
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const result = { errors: [] };
 app.whenReady().then(async () => {
-  const main = new BrowserWindow({ webPreferences: { preload: path.join(__dirname, "selection-preload.cjs"), contextIsolation: true, sandbox: true } });
-  await main.loadURL("data:text/html," + encodeURIComponent('<title>Pet smoke host</title><button id="desktop-pet" onclick="lingflowDesktop.showPet()">桌宠模式</button>'));
+  let main, mainReady;
+  function createWorkbench() {
+    main = new BrowserWindow({ webPreferences: { preload: path.join(__dirname, "selection-preload.cjs"), contextIsolation: true, sandbox: true } });
+    mainReady = main.loadURL("data:text/html," + encodeURIComponent('<title>Pet smoke host</title><button id="desktop-pet" onclick="lingflowDesktop.showPet()">桌宠模式</button>'));
+    return main;
+  }
   const states = ["accepted", "ready", "trial", "superseded", "assigned", "rework", "reviewing", "waiting_verification", "queued", "paused", "queued", "queued", "paused", "abandoned"];
   const titles = ["统一 AI 出题入口", "移除重复表单", "资源预选状态回显", "旧入口兼容票", "生成记录面板", "停止任务交互", "状态一致性核对", "接口与界面联合验证", "空态与失败提示", "补齐边界回归", "资源列表刷新", "整版收口检查", "已释放范围的票", "已放弃的票"];
   const snapshot = { projects: [{ id: "project", name: "员工考试系统" }], roles: [{ id: "dev", name: "开发成员" }],
@@ -20,7 +25,7 @@ app.whenReady().then(async () => {
       description: "核对页面中的实际行为，保持入口、状态与接口回执一致。", sources: { spec: { file: "R35 · AI 出题工作台.md", digest: index < 5 ? "revision-one" : index < 7 ? "revision-two" : "revision-three" } } })) };
   let pointer = { x: 400, y: 300 };
   let closed = false;
-  const runtime = { workflow: { snapshot: async () => snapshot }, close: async () => {
+  const runtime = { workflow: { workbenchSummary: async () => snapshot }, close: async () => {
     closed = true; result.serviceClosedOnQuit = true;
     fs.writeFileSync(path.join(root, "result.json"), JSON.stringify(result, null, 2));
   } };
@@ -28,41 +33,41 @@ app.whenReady().then(async () => {
   const area = screen.getPrimaryDisplay().workArea;
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, "pet.json"), JSON.stringify({ x: area.x, y: area.y }));
-  const lifecycle = installDesktopLifecycle(main, runtime, { petOptions: { directory, cursor: () => pointer } });
+  const lifecycle = installDesktopLifecycle(createWorkbench, runtime, { petOptions: { directory, cursor: () => pointer } });
   const pet = lifecycle.pet;
-  const web = pet.window.webContents;
-  web.on("console-message", event => { if (event.level === "error" || event.level === 3) result.errors.push(event.message); });
-  await pet.ready;
-  const evaluate = code => web.executeJavaScript(code);
+  assert.ok(!pet.window);
+  await mainReady;
+  const evaluate = code => pet.window.webContents.executeJavaScript(code);
   async function until(code, timeout = 10000) {
     const start = Date.now();
     while (Date.now() - start < timeout) { const value = await evaluate(code); if (value) return value; await wait(60); }
     throw Error("Timed out: " + code);
   }
-  const capture = async name => fs.writeFileSync(path.join(root, name + ".png"), (await web.capturePage()).toPNG());
+  const capture = async name => fs.writeFileSync(path.join(root, name + ".png"), (await pet.window.webContents.capturePage()).toPNG());
   const trayPet = lifecycle.menu.getMenuItemById("pet");
   const expectedBounds = { x: Math.max(area.x, area.x + area.width - 220), y: Math.max(area.y, area.y + area.height - 220),
     width: Math.min(184, area.width), height: Math.min(184, area.height) };
   const windowState = () => ({ panelVisible: main.isVisible(), petOnTop: pet.window.isAlwaysOnTop(), bounds: pet.window.getBounds() });
-  async function waitForVisible(window, label) {
-    for (let attempt = 0; attempt < 60 && !window.isVisible(); attempt++) await wait(50);
-    assert.equal(window.isVisible(), true, label);
+  async function waitForVisible(getWindow, label) {
+    for (let attempt = 0; attempt < 100 && !getWindow()?.isVisible(); attempt++) await wait(50);
+    assert.equal(getWindow()?.isVisible(), true, label);
   }
   main.show();
-  await waitForVisible(main, "The main panel must be visible before clicking");
-  pet.window.setAlwaysOnTop(false);
+  await waitForVisible(() => main, "The main panel must be visible before clicking");
   await main.webContents.executeJavaScript("document.getElementById('desktop-pet').click()", true);
-  await waitForVisible(pet.window, "The panel button must show the pet");
+  await waitForVisible(() => pet.window, "The panel button must show the pet");
   const fromPanel = windowState();
 
+  const firstPet = pet.window;
+  const closedPet = once(firstPet, "closed");
   trayPet.click();
-  assert.equal(pet.window.isVisible(), false);
+  await closedPet;
+  assert.ok(firstPet.isDestroyed() && !pet.window);
   main.show();
-  await waitForVisible(main, "The main panel must be visible before the tray action");
-  pet.window.setPosition(area.x, area.y);
-  pet.window.setAlwaysOnTop(false);
+  await waitForVisible(() => main, "The main panel must be visible before the tray action");
   trayPet.click();
-  await waitForVisible(pet.window, "The tray menu must show the pet");
+  await waitForVisible(() => pet.window, "The tray menu must show the pet");
+  pet.window.webContents.on("console-message", event => { if (event.level === "error" || event.level === 3) result.errors.push(event.message); });
   const fromTray = windowState();
   for (const [entry, state] of Object.entries({ panel: fromPanel, tray: fromTray })) {
     assert.equal(state.panelVisible, true, `${entry} must keep the main panel visible`);
@@ -73,14 +78,14 @@ app.whenReady().then(async () => {
     }
   }
   result.petActivation = { fromPanel, fromTray };
-  trayPet.click();
-
   main.close();
   await until("document.getElementById('sprite').dataset.animation");
   await wait(250);
-  result.closedPageKeptPet = !main.isDestroyed() && !main.isVisible() && pet.window.isVisible() && !closed;
+  result.closedPageKeptPet = main.isDestroyed() && pet.window.isVisible() && !closed;
   assert.equal(result.closedPageKeptPet, true);
   const idle = await evaluate("document.getElementById('sprite').dataset.animation");
+  result.sheetBytes = Number(await evaluate("document.getElementById('sprite').dataset.bitmapBytes"));
+  assert.ok(result.sheetBytes > 0 && result.sheetBytes <= 32 * 1024 ** 2);
   assert.notEqual(idle, "写代码");
   await capture("dsh-idle");
   const started = Date.now();
@@ -158,6 +163,8 @@ app.whenReady().then(async () => {
   await until(`document.querySelectorAll('.ticket').length === ${states.length}`);
   result.specCycleIncludesAdditions = true;
   await capture("spec-cycle-all-revisions");
+  lifecycle.openWorkbench();
+  await mainReady;
   for (const theme of ["white", "lavender", "sky", "mint", "sugar", "crimson", "citrus", "dark"]) {
     await main.webContents.executeJavaScript(`window.lingflowDesktop.setTheme(${JSON.stringify(theme)})`);
     await until(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);

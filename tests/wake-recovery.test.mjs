@@ -140,11 +140,11 @@ test('C/E: a 130-second unconsumed admission is retried automatically and wake h
   const f=await fixture(t);const {lead}=seed(f,130000);
   f.store.change(state => {
     const wake = state.wakes.find(item => item.id === 'old-enqueued');
-    state.notices.find(notice => wake.noticeIds.includes(notice.id)).key = 'message:unconsumed';
+    Object.assign(state.notices.find(notice => wake.noticeIds.includes(notice.id)), { key:'message:unconsumed', actionable:true });
   });
   const listedBefore=f.call('Lead','list'),before=listedBefore.roles.find(role=>role.id===lead.id).wakeHealth;
   assert.equal(before.stuck,1);assert.ok(before.oldestStuckAgeMs>=130000);
-  assert.equal(listedBefore.tasks[0].wakeHealth.stuck,1);
+  assert.equal(listedBefore.tasks[0].wakeHealth.stuck,0, 'an unrelated controller message is not a stuck ticket delivery');
   const wake=f.wf.heartbeat(sessions(f)).deliveries.find(wake=>wake.roleId===lead.id);
   assert.ok(wake);assert.ok(wake.handedOffAt);assert.ok(wake.deliveryAttempts>=1);
   const lost=events(f,'wake.delivery_lost').find(event=>event.wakeId===wake.id);assert.ok(lost.ageMs>=130000);

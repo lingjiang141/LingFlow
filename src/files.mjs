@@ -154,6 +154,25 @@ export function fileSha256(root, relative) {
   return fileDigests[file];
 }
 
+// Return the exact bytes checked against a delivery receipt, including a proven deletion.
+export function sharedInputBytes(root, { file, sha256, taskId }) {
+  if (scopePaths([file])[0] !== file || realpathSync(root) !== root) throw Error("共享输入路径无效");
+  const mismatch = Object.assign(Error("共享输入与交付时的字节不一致：" + file), { verificationCode: "contract-invalid",
+    ...(taskId && { nextAction: { command: "diagnoseTask", args: { taskId } } }) });
+  let target = root, stat;
+  for (const segment of file.split("/")) {
+    target = path.join(target, segment);
+    stat = lstatSync(target, { throwIfNoEntry: false });
+    if (!stat && sha256 === null) return null;
+    if (!stat || stat.isSymbolicLink()) throw mismatch;
+  }
+  if (stat.isFile() && stat.size <= 20 * 1024 * 1024 && /^[a-f0-9]{64}$/.test(sha256)) {
+    const bytes = readFileSync(target);
+    if (createHash("sha256").update(bytes).digest("hex") === sha256) return bytes;
+  }
+  throw mismatch;
+}
+
 export function implementationFingerprint(root, task, eol = fingerprintEol, onFileBytes) {
   const sourceFiles = Object.create(null);
   const sources = fingerprint(root, task.writes, task.verification.testWrites, undefined, { eol, fileDigests: sourceFiles, onFileBytes });
