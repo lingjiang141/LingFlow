@@ -3,7 +3,7 @@ const { mkdirSync, readFileSync, writeFileSync, renameSync } = require("node:fs"
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { fitBounds, aroundCenter } = require("./pet-geometry.cjs");
-const { normalizePomodoro, pomodoroSnapshot, pomodoroCommand, phaseTitle } = require("./pet-pomodoro.cjs");
+const { restorePomodoro, pomodoroSnapshot, pomodoroCommand, phaseTitle } = require("./pet-pomodoro.cjs");
 
 const THEME_IDS = new Set(["dark", "white", "lavender", "sky", "mint", "sugar", "crimson", "citrus"]);
 
@@ -17,7 +17,8 @@ function createDesktopPet(runtime, { getWorkbench, openWorkbench, onTimerFinishe
   const getAssets = () => assets ??= require("./pet-assets.cjs").createPetAssets(path.join(directory, "pet-cache"));
   let character = saved.character ?? "dsh";
   let theme = THEME_IDS.has(saved.theme) ? saved.theme : "dark";
-  let pomodoro = normalizePomodoro(saved.pomodoro);
+  const restored = restorePomodoro(saved.pomodoro);
+  let pomodoro = restored.state;
   let selection = saved.selection ?? {}, expanded = false, dragging, regions = [], disposed = false, ignore;
   const defaultBounds = area => fitBounds({ x: area.x + area.width - 220, y: area.y + area.height - 220, width: 184, height: 184 }, area);
   let restBounds = Number.isFinite(saved.x) && Number.isFinite(saved.y)
@@ -119,21 +120,29 @@ function createDesktopPet(runtime, { getWorkbench, openWorkbench, onTimerFinishe
   handle("initialize", () => ({ catalog: getAssets().catalog, character, theme, expanded, pomodoro: pomodoroSnapshot(pomodoro) }));
   handle("pomodoro", action => runPomodoro(action));
   handle("image", (id, animation) => getAssets().image(id, animation));
-  handle("snapshot", async () => {
+  handle("snapshot", async revision => {
+    const requested = selection;
+    const options = { projectId: requested.projectId, specKey: requested.specKey, compact: !expanded, revision };
+    if (runtime.workflow?.petProgress) return runtime.workflow.petProgress(options);
     let snapshot;
-    if (runtime.workflow) snapshot = await runtime.workflow.workbenchSummary(selection.projectId);
+    if (runtime.workflow) snapshot = await runtime.workflow.workbenchSummary(requested.projectId);
     else {
       const request = (route, body) => fetch(`http://127.0.0.1:${runtime.port}/api/ui/${route}`, { method: "POST", headers: {
         "Content-Type": "application/json", Authorization: "Bearer " + runtime.uiToken,
       }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
-      let response = await request("summary", { projectId: selection.projectId });
+      let response = await request("pet-progress", options);
+      if (response.ok) return response.json();
+      if (response.status !== 400 || (await response.json().catch(() => null))?.error !== "未知接口")
+        throw Error("进度服务暂不可用");
+      // A desktop update may attach to an older bridge still serving a project.
+      response = await request("summary", { projectId: requested.projectId });
       if (response.status === 400 && (await response.json().catch(() => null))?.error === "未知接口")
         response = await request("snapshot", {});
       if (!response.ok) throw Error("进度服务暂不可用");
       snapshot = await response.json();
     }
     model ??= import(pathToFileURL(path.join(__dirname, "../ui/pet-model.js")));
-    return (await model).petProgress(snapshot, selection);
+    return (await model).petProgress(snapshot, requested, options);
   });
   handle("open-tool", async (projectId, tool) => {
     if (typeof projectId !== "string" || !["folder", "cmd"].includes(tool)) throw Error("无效项目工具参数");
@@ -187,6 +196,10 @@ function createDesktopPet(runtime, { getWorkbench, openWorkbench, onTimerFinishe
       runPomodoro({ type: "tick" });
       onTimerFinished();
     }, Math.max(1, pomodoro.targetEndAt - Date.now()));
+  }
+  if (restored.transitioned) {
+    save();
+    notifyPomodoro(restored.transitioned);
   }
   schedulePomodoro();
   function createWindow() {

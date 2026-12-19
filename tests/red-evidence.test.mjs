@@ -6,8 +6,22 @@ import path from "node:path";
 import { fixture } from "./helpers/evidence-fixture.mjs";
 import { redEvidence, redFailure, redReceiptValid } from "../src/red-evidence.mjs";
 import { fingerprint } from "../src/files.mjs";
+import { readVerification } from "../src/quality.mjs";
 
 const assertion = "require('node:assert/strict').equal(require('../implementation.cjs'), 'new');";
+
+test("explicit empty expectedOutput round-trips for silent success but never qualifies a red check", () => {
+  const file = "feature.test.cjs";
+  const checks = ["red", "green", "full"].map(stage => ({
+    id: stage, stage, argv: ["node", file], inputs: [file], covers: ["AC1"],
+    expectedOutput: stage === "red" ? "AssertionError" : "",
+  }));
+  const freeze = () => readVerification({ acceptance: [{ id: "AC1", text: "behavior" }], testWrites: [file], checks },
+    { root: process.cwd(), writes: [file], risk: "high" });
+  assert.equal(freeze().checks.find(check => check.stage === "full").expectedOutput, "");
+  checks[0].expectedOutput = "";
+  assert.throws(freeze, /红阶段须指定/);
+});
 
 test("a test-only ticket gets isolated red from the committed implementation and green from the worktree", async t => {
   const f = await fixture(t, "AssertionError", { testOnly: true,

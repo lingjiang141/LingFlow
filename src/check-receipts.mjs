@@ -152,7 +152,7 @@ export function retainWidenedCheck(state, before, after, check, job, git, added)
   const proof = redEvidence(root, after, check, next.sources, 2);
   if (job.redTestProof && job.redTestProof !== proof.redTestProof || !validCheck(state, before, check, job.id)) return false;
   job.scopeEquivalence = { red: { head, sources: next.sources,
-    snapshot: prior ? prior.snapshot : redSnapshotSpec(before, check), proof: proof.redProof, testProof: proof.redTestProof } };
+    snapshot: prior ? prior.snapshot : redSnapshotSpec(before, check, job), proof: proof.redProof, testProof: proof.redTestProof } };
   return true;
 }
 
@@ -167,6 +167,20 @@ function matchesWidenedInputs(root, task, job, fileBytes) {
 }
 
 function matchesRedReceipt(root, task, check, job) {
+  // A targeted red can keep proving exactly its original assertions when the
+  // only new tests are separate regression inputs. Suite-wide commands, build
+  // steps and explicit dependencies must include the expanded test set.
+  if (task.testMode && task.regressionWrites?.length && job.excludedTestWrites && !task.redBaseline?.replay &&
+      hasScopedTest(task,check)) {
+    const added = task.verification.testWrites.filter(file => !job.excludedTestWrites.includes(file));
+    if (added.length && added.every(file => task.regressionWrites.includes(file)) &&
+        !overlaps(added,[...check.inputs,...(check.requiredArtifacts ?? [])]) &&
+        !check.argv.some(arg => added.includes(arg.replaceAll("\\","/").replace(/^\.\//,""))) &&
+        job.excludedTestWrites.every(file => task.verification.testWrites.includes(file))) {
+      task = {...task,writes:task.writes.filter(file=>!added.includes(file)),
+        verification:{...task.verification,testWrites:job.excludedTestWrites}};
+    }
+  }
   const scope = job.scopeEquivalence?.red;
   const basis = task.redBaseline ?? task.baseline;
   if (scope && (scope.head !== (basis.sourcesHead ?? basis.head) || scope.sources !== basis.sources)) return false;
@@ -174,8 +188,8 @@ function matchesRedReceipt(root, task, check, job) {
   const existingDelivery = ["ready", "trial", "accepted", "waiting_review", "reviewing", "waiting_verification", "waiting_batch"].includes(task.state);
   // Validate every original pin against the recorded observation. Only execution inputs have
   // to match the current pins when an independently verified read moves on.
-  if (!(existingDelivery && !job.redSnapshot && !basis.replay && !basis.isolated) && !redSnapshotValid(job, job.receipt,
-    scope && !basis.replay ? scope.snapshot : redSnapshotSpec(task, check), scope ? undefined : [...check.inputs, ...(check.requiredArtifacts ?? [])])) return false;
+  if (!(existingDelivery && !job.redDeliveryIsolation && !job.redSnapshot && !basis.replay && !basis.isolated && !basis.isolatedChecks?.includes(check.id)) && !redSnapshotValid(job, job.receipt,
+    scope && !basis.replay ? scope.snapshot : redSnapshotSpec(task, check, job), scope ? undefined : [...check.inputs, ...(check.requiredArtifacts ?? [])])) return false;
   if (scope?.proof) {
     const current = redEvidence(root, task, check, basis.sources, 2);
     return scope.proof === current.redProof && scope.testProof === current.redTestProof;

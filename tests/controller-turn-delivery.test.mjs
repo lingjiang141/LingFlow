@@ -149,6 +149,40 @@ test("controller returns accumulate across a turn and compaction, then queue onc
   assert.equal(f.prompts[0].mode, "queue");
 });
 
+test("a paused developer adding two compile checks hands the ticket back to the original DSH controller chat", async t => {
+  const f = await setup(t);
+  const relay = createRelay(f.relayOptions);
+  const args = { taskId: f.taskId, reason: "补齐编译检查" };
+  f.call("Dev", "inbox");
+  f.call("Dev", "yieldForSchedule", args);
+  f.emit("turn/start", 1);
+  f.agent.status = "running";
+  f.call("Lead", "inbox");
+  f.call("Lead", "reviseSchedule", { ...args, allowCheckRevision: true });
+  f.call("Dev", "inbox");
+  const frozen = f.store.read().tasks.find(task => task.id === f.taskId).verification.checks;
+  const extra = ["implementation.cjs", f.testFile].map((file, i) => ({
+    id: "compile-" + i, stage: "full", argv: ["node", "--check", file], inputs: [file], covers: ["AC1"],
+  }));
+  const result = f.call("Dev", "registerChecks", { ...args, replace: true, checks: [...frozen, ...extra] });
+  assert.deepEqual(result.checkIds.slice(-2), ["compile-0", "compile-1"]);
+  f.call("Lead", "inspect", { taskId: f.taskId, section: "full" });
+  f.advance(5000);
+  assert.deepEqual(f.heartbeat(), []);
+  f.agent.status = "idle";
+  f.emit("turn/end", 1);
+  const wakes = f.heartbeat();
+  assert.equal(wakes.length, 1);
+  assert.deepEqual(wakes[0].noticeIds, [result.controllerNoticeId]);
+  assert.match(wakes[0].text, /检查修订已登记.*NEW-TEST.*resumeTask/s);
+  await relay.accept(wakes);
+  await relay.accept(f.heartbeat());
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.prompts[0].mode, "queue");
+  const receipt = f.call("Lead", "inbox").notices.find(n => n.id === result.controllerNoticeId);
+  assert.equal(receipt.nextAction.command, "resumeTask");
+});
+
 test("a DSH background job does not strand returns after a confirmed controller turn end", async t => {
   const f = await setup(t);
   const relay = createRelay(f.relayOptions);

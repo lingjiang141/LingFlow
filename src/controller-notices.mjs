@@ -2,6 +2,7 @@ import { parseCommandArgs } from './command-arguments.mjs';
 import { activeWake, selfDiagnosticNotice } from './wake-state.mjs';
 import { malformedResumeKey, malformedResumePrefix, stalledTurnId } from './wake-policy.mjs';
 import { obsoleteMemberNotice } from "./member-notices.mjs";
+import { runningMemberCheck } from "./recovery.mjs";
 export const inspectionCommands = new Set(['inspect','list','checkStatus','checkEvidence','diagnoseTask','deliveryEvidence']);
 export const inspectionMetadata = Symbol.for('lingflow.inspection.metadata');
 export const silentResumeText = '本轮无你的责任，无需核对收件箱；如无异常请直接结束回合。';
@@ -10,11 +11,16 @@ const reviewWakeKinds = /^(review|question|answer|message):/;
 export const admissionNoticeKind = key => /^(preflight-ready|dependency-ready):/.exec(key)?.[1];
 export const controllerPassiveNotice = notice => Boolean(admissionNoticeKind(notice.key)) ||
   notice.key.startsWith("turn-stale:") && notice.diagnostic !== "stalled-turn";
-export const currentCheckRevisionNotice = (task, notice) => task?.state === "paused" &&
-  task.assignee === notice.roleId && task.developerId === notice.roleId && !task.releasedScope &&
-  task.checkRevisionApproval?.id && !task.checkRevisionApproval.revokedAt &&
-  task.checkRevisionApproval.scheduleVersion === (task.scheduleVersion ?? 0) &&
-  notice.key === `check-revision-requested:${task.id}:${task.checkRevisionApproval.id}`;
+export const isCheckRevisionNotice = notice => /^check-revision-(requested|registered):/.test(notice.key);
+export function currentCheckRevisionNotice(task, notice) {
+  if (task?.state !== "paused" || task.releasedScope || task.candidate) return false;
+  const approval = task.checkRevisionApproval;
+  if (notice.key.startsWith("check-revision-registered:"))
+    return !approval && notice.key === `check-revision-registered:${task.id}:${task.scheduleVersion}`;
+  return task.assignee === notice.roleId && task.developerId === notice.roleId &&
+    approval?.id && !approval.revokedAt && approval.scheduleVersion === (task.scheduleVersion ?? 0) &&
+    notice.key === `check-revision-requested:${task.id}:${approval.id}`;
+}
 
 export function roleHasOpenResponsibility(role, state) {
   const reviewer = role.kind === 'reviewer';
@@ -65,7 +71,7 @@ export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}
       const member = s.roles.find(item => item.id === notice.blockedRoleId);
       const active = member?.enabled && !member.archivedAt && member.bridgePresent !== false &&
         member.sessionId === notice.blockedSessionId && member.jobs === 0 && ["running", "idle"].includes(member.state) &&
-        member.observation?.pendingQuestionId === notice.blockedQuestionId &&
+        member.observation?.pendingQuestionId === notice.blockedQuestionId && !runningMemberCheck(s, member.id) &&
         stalledTurnId(member.observation, member.observation?.at, notice) === notice.blockedTurnId;
       const suppress = !active || abandoned.has(notice.id);
       return { ...notice, critical: Boolean(active), actionable: !suppress, suppress,
@@ -91,7 +97,7 @@ export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}
     const controllerChecked = Boolean(controller && reads && reads.sinceInbox === (role.lastInboxAt ?? 0) &&
       (reads.notices ? reads.notices[notice.id] : checkedAt >= notice.at));
     const critical = /^(question|report-blocked|review-blocked|preflight|preflight-blocked|check-reconcile|batch-stale|delivery-blocked|owner-silent|patrol-alert|wake-stuck|wake-abandoned|schedule)$/.test(kind) ||
-      kind === 'review' && task?.state === 'changes_requested';
+      kind === 'check-revision-registered' || kind === 'review' && task?.state === 'changes_requested';
     const abnormal = ['failed','transient'].includes(role.observation?.turn?.outcome) ||
       s.tasks.some(task => task.projectId === role.projectId && (task.ownerState === 'silent' || task.state === 'blocked' || task.deliveryIssue));
     const quietPatrol = controller && kind === 'patrol-resume' && !abnormal;
@@ -100,7 +106,8 @@ export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}
     const noMemberWork = !controller && task && (task.state === "trial" || task.state === "accepted" ||
       task.candidate && task.developerId === role.id && !["assigned", "rework"].includes(task.state)) &&
       !["message", "question", "answer", "verification-resume"].includes(kind);
-    const resolved = kind === 'check-revision-requested' && !currentCheckRevisionNotice(task, notice) ||
+    const expiredRevision = isCheckRevisionNotice(notice) && !currentCheckRevisionNotice(task, notice);
+    const resolved = expiredRevision ||
       kind === 'preflight' && task && !task.preflightFailure ||
       kind === 'question' && task?.questions?.some(question => question.id === ref && question.answer) ||
       kind === 'owner-silent' && task && task.deliveryIssue?.reason !== 'member-silent' ||
@@ -111,7 +118,7 @@ export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}
     const alreadyCovered = controllerChecked && !critical && kind !== 'git-drift' && !releasedAtTurnEnd;
     const abandonedDelivery = abandoned.has(notice.id);
     return { ...notice, controllerChecked, ...(silent && { silent }),
-      actionable: !silent && !informational && !noMemberWork && !abandonedDelivery && (kind !== 'check-revision-requested' || !resolved), critical,
+      actionable: !silent && !informational && !noMemberWork && !abandonedDelivery && !expiredRevision, critical,
       suppress: Boolean(noMemberWork || abandonedDelivery || resolved || quietPatrol || alreadyCovered),
       suppressionReason: noMemberWork ? "no-member-responsibility" :
         abandonedDelivery ? "delivery-loss-limit" : resolved ? "resolved" :

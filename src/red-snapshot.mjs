@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { coversPath, fingerprint, implementationFingerprint, overlaps, scopePaths, sharedInputBytes } from "./files.mjs";
 import { implementationSnapshotAtCommit, readGit, replayPatch } from "./quality.mjs";
+import { readRedDelivery } from "./red-delivery-snapshot.mjs";
+import { workspaceBuilds } from "./red-workspaces.mjs";
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const status = root => readGit(root, ["status", "--porcelain=v1", "-z"]);
@@ -30,44 +32,6 @@ function copyDependencies(source, target, root, snapshot, checkBudget) {
     symlinkSync(process.platform === "win32" && directory ? destination : path.relative(path.dirname(to), destination),
       to, directory ? (process.platform === "win32" ? "junction" : "dir") : "file");
   }
-}
-
-function workspaceBuilds(root, snapshot, directories, check, testWrites) {
-  const packages = new Map();
-  for (const directory of directories.filter(Boolean)) {
-    // Tests in this package already run against its source. Only bootstrap linked dependencies.
-    if (testWrites.some(file => coversPath([directory.split(path.sep).join("/")], file))) continue;
-    const manifest = JSON.parse(readFileSync(path.join(snapshot, directory, "package.json"), "utf8"));
-    const { main, name, scripts } = manifest;
-    if (typeof main !== "string" || typeof name !== "string" || !/^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) || !scripts?.build) continue;
-    const mainPath = path.resolve(snapshot, directory, main);
-    if (!contained(path.join(snapshot, directory), mainPath) || existsSync(mainPath) ||
-        !existsSync(path.resolve(root, directory, main))) continue;
-    const output = path.relative(snapshot, path.dirname(mainPath)).split(path.sep).join("/");
-    if (path.dirname(mainPath) === path.join(snapshot, directory) ||
-        check.preSteps?.some(step => coversPath(step.outputs, output))) continue;
-    const packageRoot = realpathSync(path.join(root, directory));
-    const linked = directories.some(owner => {
-      const link = path.join(root, owner, "node_modules", name);
-      return lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink() && realpathSync(link) === packageRoot;
-    });
-    if (!linked) continue;
-    packages.set(name, { manifest, output });
-  }
-  const builds = [], visited = new Set(), visiting = new Set();
-  function visit(name) {
-    const item = packages.get(name);
-    if (!item || visited.has(name)) return;
-    if (visiting.has(name)) throw Error("隔离取红的工作区构建依赖成环：" + name);
-    visiting.add(name);
-    const { manifest, output } = item;
-    for (const dep of Object.keys({ ...manifest.dependencies, ...manifest.devDependencies })) visit(dep);
-    builds.push({ argv: ["npm", "run", "build", "--workspace", name], outputs: [output], timeoutMs: check.timeoutMs });
-    visiting.delete(name);
-    visited.add(name);
-  }
-  for (const name of packages.keys()) visit(name);
-  return builds;
 }
 
 function materializeTree(root, snapshot, entries, checkBudget) {
@@ -169,6 +133,10 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
   if (job.check.argv.some(arg => arg.replaceAll("\\", "/").toLowerCase().includes(root.replaceAll("\\", "/").toLowerCase())))
     throw Error("隔离取红须使用相对项目路径");
   const replay = redSnapshot.replay;
+  const verifyFrozenFiles = replay || job.redDeliveryIsolation;
+  const deliveries = redSnapshot.deliveries ?? [];
+  if (!Array.isArray(deliveries) || replay && deliveries.length)
+    throw Error("隔离取红不能混用未提交交付快照和提交补丁反演");
   const task = { writes, verification: { testWrites: rawPaths } };
   const relevant = scopePaths([...job.files, ...rawPaths, ...(redSnapshot.sharedInputs ?? []).map(i => i.file)]);
   const scopedStatus = () => readGit(root, ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--", ...relevant]);
@@ -202,9 +170,22 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
       return { path: match[4], blob: match[2], size: Number(match[3]), mode: Number.parseInt(match[1], 8) };
     });
     const tracked = new Map(entries.map(file => [file.path, file.blob]));
-    materializeTree(root, snapshot, replay ? entries.filter(file => !coversPath(rawPaths, file.path)) : entries, checkBudget);
+    materializeTree(root, snapshot, verifyFrozenFiles ? entries.filter(file => !coversPath(rawPaths, file.path)) : entries, checkBudget);
     const projected = replay ? replayInSnapshot(root, snapshot, replay, writes, rawPaths, tracked, checkBudget) : {};
-    const shared = new Map();
+    const pinned = new Map();
+    const delivered = new Set();
+    for (const entry of deliveries) {
+      checkBudget();
+      const file = entry.file;
+      if (!coversPath(writes, file) || overlaps([file], rawPaths) || delivered.has(file.toLowerCase()))
+        throw Error("隔离取红交付必须是实施写集内不重复的非测试文件：" + file);
+      const bytes = readRedDelivery(entry);
+      const target = path.join(snapshot, file);
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, bytes);
+      delivered.add(file.toLowerCase());
+      pinned.set(file, entry.sha256);
+    }
     for (const input of redSnapshot.sharedInputs ?? []) {
       checkBudget();
       if (overlaps([input.file], writes)) throw Error("交付的只读输入与取红写集冲突：" + input.file);
@@ -216,21 +197,15 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
         mkdirSync(path.dirname(target), { recursive: true });
         writeFileSync(target, bytes);
       }
-      shared.set(input.file, input.sha256);
+      pinned.set(input.file, input.sha256);
     }
-    const files = new Set([...tracked.keys(), ...shared.keys(), ...job.files]);
+    const files = new Set([...tracked.keys(), ...pinned.keys(), ...job.files]);
     const packages = ["", ...[...files].filter(file => file.endsWith("/package.json") &&
-      (shared.has(file) ? shared.get(file) !== null : tracked.has(file))).map(file => path.dirname(file))];
-    const builds = workspaceBuilds(root, snapshot, packages, job.check, rawPaths);
-    const conflictingOutputs = builds.flatMap(step => step.outputs).filter(output => overlaps([output], job.files));
-    if (conflictingOutputs.length)
-      throw Error("这些自动构建目录与冻结读写或检查输入重叠，请核对后由主控移除误加的产物路径：" + conflictingOutputs.join("、"));
-    preflight(builds);
-
+      (pinned.has(file) ? pinned.get(file) !== null : tracked.has(file))).map(file => path.dirname(file))];
     const restoredFiles = [];
     const observed = Object.create(null);
     for (const file of files) {
-      if (coversPath(rawPaths, file) || !shared.has(file) && !coversPath(job.files, file)) continue;
+      if (coversPath(rawPaths, file) || !pinned.has(file) && !coversPath(job.files, file)) continue;
       checkBudget();
       const from = path.join(root, file), to = path.join(snapshot, file);
       if (existsSync(to) && lstatSync(to).isDirectory()) continue;
@@ -239,7 +214,7 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
         .update("blob " + bytes.length + "\0").update(bytes).digest("hex");
       const before = existsSync(from) && lstatSync(from).isFile() ? sha256(readFileSync(from)) : null;
       const after = bytes ? sha256(bytes) : null;
-      const expected = shared.has(file) ? shared.get(file) : Object.hasOwn(projected, file) ? projected[file] : undefined;
+      const expected = pinned.has(file) ? pinned.get(file) : Object.hasOwn(projected, file) ? projected[file] : undefined;
       if (expected !== undefined ? expected !== after : (tracked.get(file) ?? null) !== blob)
         throw Error("隔离取红输入与冻结字节不符：" + file);
       observed[file] = after;
@@ -260,6 +235,12 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
         return true;
       } });
     }
+    // Inspect the frozen tests and the overlaid sources, before any dependency links are copied.
+    const { automatic, steps } = workspaceBuilds(job, snapshot, packages, files, checkBudget);
+    const conflictingOutputs = automatic.flatMap(step => step.outputs).filter(output => overlaps([output], job.files));
+    if (conflictingOutputs.length)
+      throw Error("这些自动构建目录与冻结读写或检查输入重叠，请核对后由主控移除误加的产物路径：" + conflictingOutputs.join("、"));
+    preflight(automatic);
     for (const directory of packages) {
       checkBudget();
       copyDependencies(path.join(root, directory, "node_modules"), path.join(snapshot, directory, "node_modules"),
@@ -267,7 +248,7 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
     }
     const executionRoot = realpathSync(snapshot);
     const rawProof = () => fingerprint(executionRoot, rawPaths, [], undefined, { eol: "raw" });
-    if (replay && rawProof() !== job.redTestProof) throw Error("隔离测试字节与本次冻结测试不符");
+    if (verifyFrozenFiles && rawProof() !== job.redTestProof) throw Error("隔离测试字节与本次冻结测试不符");
     const witness = replay?.witnesses[job.check.id];
     const witnessTestProof = witness && fingerprint(executionRoot, witness.testPaths, [], undefined, { eol: "raw" });
     const readObserved = () => Object.fromEntries(Object.keys(observed).map(file => {
@@ -279,8 +260,8 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
     return { root: executionRoot, cleanup, observed, restoredFiles, actualSources,
       ...(replay && { witnessTestProof, replay: { targetHead: replay.targetHead, deliveryCommit: replay.deliveryCommit,
         parent: replay.parent, patchSha256: replay.patchSha256, sources: actualSources, files: projected } }),
-      workspaceBuilds: builds,
-      inputsIntact: () => (!replay || rawProof() === job.redTestProof &&
+      workspaceBuilds: steps,
+      inputsIntact: () => (!verifyFrozenFiles || rawProof() === job.redTestProof &&
         implementationFingerprint(executionRoot, task, job.fingerprintEol).sources === actualSources) &&
         JSON.stringify(readObserved()) === JSON.stringify(observed),
       statusIntact: () => {

@@ -35,8 +35,13 @@ export function detectEnvironmentFailure(receipt = {}, output = '', startedAt = 
     evidenceKind, testCountSeen, testCaseSeen, elapsedMs, ...(code && { redEvidenceRequirement: redEvidenceRequirement(evidenceKind) }) };
 }
 
-export function environmentRetry(job) {
-  return { hint: environmentFailureHint, membersCanRetry: !job.batchId,
+export function environmentRetry(job, receipt) {
+  const proof = receipt?.redProofDiagnostics;
+  const hint = proof?.verdict === "preparation-failed"
+    ? "隔离准备失败" + (proof.failedWorkspace ? "（" + proof.failedWorkspace + "）" : "") +
+      "。先用 checkEvidence 核对构建日志，对照 sharedInputs 与上游交付清单。缺少源码先停写补 reads，缺少产物核对 preSteps.outputs，保留隔离模式，勿移动工作树产物。"
+    : environmentFailureHint;
+  return { hint, membersCanRetry: !job.batchId,
     nextAction: job.batchId
       ? { command: 'retryBatch', args: { batchId: job.batchId, reason: '环境修复后重跑原累计检查' }, argv: job.check.argv, inputs: job.check.inputs }
       : { command: 'check', ownerRole:['independent','controller'].includes(job.check.stage)?'controller':'developer',ownerId:job.requester,

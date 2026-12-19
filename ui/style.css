@@ -1,4 +1,4 @@
-/* LingFlow 独立窗口：四套预设主题 + 自定义背景图层，全部色值走 CSS 变量。 */
+/* LingFlow 独立窗口：预设主题 + 自定义背景图层，全部色值走 CSS 变量。 */
 
 :root {
   color-scheme: dark;
@@ -34,7 +34,6 @@
   --lf-danger-bg: #402727;
   --lf-empty-a: #25314b;
   --lf-empty-b: #171e2b;
-  --lf-scrim: rgba(8, 11, 18, 0.42);
   --lf-backdrop: rgba(8, 13, 23, 0.8);
   --lf-shadow: 0 24px 60px rgba(3, 6, 12, 0.5);
   --lf-ring: rgba(123, 155, 250, 0.5);
@@ -78,7 +77,6 @@ html[data-theme="white"] {
   --lf-danger-bg: #fdeceb;
   --lf-empty-a: #e7eefb;
   --lf-empty-b: #f8fafe;
-  --lf-scrim: rgba(250, 252, 255, 0.42);
   --lf-backdrop: rgba(28, 45, 74, 0.32);
   --lf-shadow: 0 18px 40px rgba(28, 45, 74, 0.1);
   --lf-ring: rgba(76, 110, 240, 0.35);
@@ -115,7 +113,6 @@ html[data-theme="lavender"] {
   --lf-danger-bg: #fdecef;
   --lf-empty-a: #ece2fb;
   --lf-empty-b: #faf7ff;
-  --lf-scrim: rgba(250, 246, 255, 0.42);
   --lf-backdrop: rgba(58, 39, 84, 0.3);
   --lf-shadow: 0 18px 44px rgba(78, 51, 116, 0.12);
   --lf-ring: rgba(143, 111, 208, 0.4);
@@ -152,7 +149,6 @@ html[data-theme="sky"] {
   --lf-danger-bg: #fdeceb;
   --lf-empty-a: #e0eefb;
   --lf-empty-b: #f8fcff;
-  --lf-scrim: rgba(246, 251, 255, 0.42);
   --lf-backdrop: rgba(24, 64, 98, 0.3);
   --lf-shadow: 0 18px 44px rgba(24, 64, 98, 0.12);
   --lf-ring: rgba(63, 143, 212, 0.4);
@@ -189,7 +185,6 @@ html[data-theme="mint"] {
   --lf-danger-bg: #fdecef;
   --lf-empty-a: #dcf7f0;
   --lf-empty-b: #e6f6fe;
-  --lf-scrim: rgba(242, 253, 250, 0.44);
   --lf-backdrop: rgba(16, 62, 66, 0.28);
   --lf-shadow: 0 18px 44px rgba(18, 92, 92, 0.12);
   --lf-ring: rgba(24, 185, 143, 0.42);
@@ -228,7 +223,6 @@ html[data-theme="sugar"] {
   --lf-danger-bg: #fdebf0;
   --lf-empty-a: #fbe9f3;
   --lf-empty-b: #edf6ff;
-  --lf-scrim: rgba(252, 246, 253, 0.44);
   --lf-backdrop: rgba(84, 52, 98, 0.28);
   --lf-shadow: 0 18px 44px rgba(108, 66, 128, 0.12);
   --lf-ring: rgba(235, 120, 171, 0.4);
@@ -267,7 +261,6 @@ html[data-theme="crimson"] {
   --lf-danger-bg: #541725;
   --lf-empty-a: #3b1320;
   --lf-empty-b: #18080e;
-  --lf-scrim: rgba(16, 6, 10, 0.42);
   --lf-backdrop: rgba(10, 3, 6, 0.82);
   --lf-shadow: 0 24px 60px rgba(6, 1, 3, 0.64), inset 0 1px rgba(240, 194, 94, 0.14);
   --lf-ring: rgba(240, 194, 94, 0.56);
@@ -306,7 +299,6 @@ html[data-theme="citrus"] {
   --lf-danger-bg: #fdebe8;
   --lf-empty-a: #ffe9d2;
   --lf-empty-b: #fff9f0;
-  --lf-scrim: rgba(255, 250, 242, 0.44);
   --lf-backdrop: rgba(74, 38, 12, 0.28);
   --lf-shadow: 0 18px 44px rgba(154, 82, 24, 0.12);
   --lf-ring: rgba(244, 124, 32, 0.42);
@@ -355,34 +347,20 @@ html[data-theme="citrus"]:not([data-wallpaper="1"]) body {
     #fff9f1;
 }
 
-html[data-theme="mint"] aside,
-html[data-theme="mint"] #workspace > .section,
-html[data-theme="mint"] .metric-card,
-html[data-theme="mint"] .notice,
-html[data-theme="sugar"] aside,
-html[data-theme="sugar"] #workspace > .section,
-html[data-theme="sugar"] .metric-card,
-html[data-theme="sugar"] .notice,
-html[data-theme="crimson"] aside,
-html[data-theme="crimson"] #workspace > .section,
-html[data-theme="crimson"] .metric-card,
-html[data-theme="crimson"] .notice,
-html[data-theme="citrus"] aside,
-html[data-theme="citrus"] #workspace > .section,
-html[data-theme="citrus"] .metric-card,
-html[data-theme="citrus"] .notice {
+html:is([data-theme="mint"], [data-theme="sugar"], [data-theme="crimson"], [data-theme="citrus"]):not([data-wallpaper="1"])
+  :is(aside, #workspace > .section, .metric-card, .notice) {
   backdrop-filter: blur(14px) saturate(1.1);
 }
 
-html[data-theme="crimson"] #workspace > .section,
-html[data-theme="crimson"] .metric-card,
-html[data-theme="crimson"] .role:not(.has-media),
-html[data-theme="crimson"] .task {
+html[data-theme="crimson"]:where(:not([data-wallpaper="1"])) #workspace > .section,
+html[data-theme="crimson"]:where(:not([data-wallpaper="1"])) .metric-card,
+html[data-theme="crimson"]:where(:not([data-wallpaper="1"])) .role:not(.has-media),
+html[data-theme="crimson"]:where(:not([data-wallpaper="1"])) .task {
   background-image: linear-gradient(150deg, rgba(224, 40, 67, 0.14) 0%, rgba(42, 14, 24, 0.22) 55%, rgba(240, 194, 94, 0.08) 100%);
   border-top-color: rgba(240, 194, 94, 0.44);
 }
 
-html[data-theme="crimson"] aside {
+html[data-theme="crimson"]:where(:not([data-wallpaper="1"])) aside {
   border-right-color: rgba(240, 194, 94, 0.34);
   background-image: linear-gradient(180deg, rgba(224, 40, 67, 0.16) 0%, rgba(26, 9, 15, 0.22) 52%, rgba(240, 194, 94, 0.08) 100%);
 }
@@ -442,13 +420,36 @@ html[data-theme="citrus"] .board-page-btn.is-active {
   color: #ffffff;
 }
 
-/* 自定义背景图：右侧面板退成磨砂玻璃，磨砂度与通透度由外观滑块控制；左侧工作空间栏始终保持清晰可读。 */
+/* 窗口背景保持原图。大框和文字衬底各自合成，侧栏与弹窗使用主题底色。 */
 html[data-wallpaper="1"] {
   --lf-aside-bg: var(--lf-panel);
-  --lf-column-bg: color-mix(in srgb, var(--lf-panel-2) var(--lf-panel-alpha, 20%), transparent);
+  --lf-column-bg: color-mix(in srgb, var(--lf-panel) var(--lf-panel-alpha, 0%), transparent);
   --lf-dialog-bg: color-mix(in srgb, var(--lf-surface) 94%, transparent);
-  --lf-empty-a-solid: color-mix(in srgb, var(--lf-panel) 54%, transparent);
-  --lf-empty-b-solid: color-mix(in srgb, var(--lf-bg) 44%, transparent);
+  --lf-reading-opacity: var(--lf-reading-alpha, 45%);
+  --lf-reading-bg: color-mix(in srgb, var(--lf-surface) var(--lf-reading-opacity), transparent);
+  --lf-reading-filter: none;
+}
+
+.reading-filters {
+  position: absolute;
+  pointer-events: none;
+}
+
+/* 先做少量降噪，再按明暗叠加局部遮罩。跟随滚动、裁切、缩放及动图逐帧变化。 */
+html[data-wallpaper="1"][data-auto-contrast="1"] {
+  --lf-reading-mask: url("#reading-light");
+  --lf-reading-filter: blur(calc(2px * var(--lf-reading-strength, 1)))
+    saturate(calc(1 - 0.5 * var(--lf-reading-strength, 1))) var(--lf-reading-mask);
+}
+
+html[data-wallpaper="1"][data-auto-contrast="1"]:is([data-theme="dark"], [data-theme="crimson"]) {
+  --lf-reading-mask: url("#reading-dark");
+}
+
+@supports not (backdrop-filter: url("#reading-dark")) {
+  html[data-wallpaper="1"][data-auto-contrast="1"] {
+    --lf-reading-opacity: max(calc(85% * var(--lf-reading-strength, 1)), var(--lf-reading-alpha, 45%));
+  }
 }
 
 :root {
@@ -460,15 +461,10 @@ html[data-wallpaper="1"] {
   box-sizing: border-box;
 }
 
-#window-background,
-#window-scrim {
+#window-background {
   position: fixed;
   inset: 0;
   pointer-events: none;
-}
-
-/* cover 保证任意窗口比例下都不变形；位置由外观设置里的百分比控制。 */
-#window-background {
   z-index: -2;
   background-position: 50% 50%;
   background-size: cover;
@@ -476,17 +472,6 @@ html[data-wallpaper="1"] {
   background-color: transparent;
   opacity: 0;
   transition: opacity 0.28s ease;
-}
-
-#window-scrim {
-  z-index: -1;
-  background: var(--lf-scrim);
-  opacity: 0;
-  transition: opacity 0.28s ease;
-}
-
-html[data-wallpaper="1"] #window-scrim {
-  opacity: 1;
 }
 
 body {
@@ -598,18 +583,9 @@ html[data-sidebar="collapsed"] main {
   width: 100%;
 }
 
-html[data-wallpaper="1"] aside {
-  background: var(--lf-panel);
-  backdrop-filter: none;
-}
-
-html[data-wallpaper="1"] #workspace > .section,
-html[data-wallpaper="1"] .column,
-html[data-wallpaper="1"] #empty {
-  backdrop-filter: blur(var(--lf-glass-blur, 10px)) saturate(1.1);
-}
-
 html[data-wallpaper="1"] dialog {
+  --lf-text-dim: color-mix(in srgb, var(--lf-text) 88%, var(--lf-panel));
+  --lf-text-mute: color-mix(in srgb, var(--lf-text) 78%, var(--lf-panel));
   backdrop-filter: blur(22px) saturate(1.15);
 }
 
@@ -1735,6 +1711,40 @@ dialog.appearance-dialog[open] {
   color: var(--lf-text-mute);
 }
 
+.appearance-preview-panel {
+  position: absolute;
+  inset: 16% 7%;
+  display: flex;
+  align-items: flex-end;
+  padding: 10px;
+}
+
+.appearance-preview.is-empty .appearance-preview-panel {
+  display: none;
+}
+
+.appearance-preview-panel span {
+  font-size: 12px;
+  padding: 6px 9px;
+  border-radius: var(--lf-radius-sm);
+}
+
+.appearance-contrast {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0;
+  color: var(--lf-text);
+  cursor: pointer;
+}
+
+.appearance-contrast input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--lf-accent);
+}
+
 .appearance-sliders {
   display: grid;
   gap: 12px;
@@ -1916,6 +1926,91 @@ header {
 .project-actions button {
   padding: 7px 12px;
   font-size: 12px;
+}
+
+.mode-controls {
+  display: inline-flex;
+  flex-wrap: nowrap;
+}
+
+#test-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: var(--lf-radius-sm) 0 0 var(--lf-radius-sm);
+}
+
+#test-mode::before {
+  content: "";
+  width: 23px;
+  height: 13px;
+  border-radius: 10px;
+  background: radial-gradient(circle at 6.5px 50%, var(--lf-text) 4px, transparent 5px) var(--lf-border-strong);
+}
+
+#test-mode[aria-checked="true"] {
+  color: var(--lf-accent-strong);
+  background: var(--lf-accent-soft);
+  border-color: var(--lf-accent);
+}
+
+#test-mode[aria-checked="true"]::before {
+  background: radial-gradient(circle at 16.5px 50%, var(--lf-accent-text) 4px, transparent 5px) var(--lf-accent);
+}
+
+#mode-comparison {
+  border-left: 0;
+  border-radius: 0 var(--lf-radius-sm) var(--lf-radius-sm) 0;
+}
+
+#mode-notice {
+  margin-bottom: 14px;
+  padding: 8px 12px;
+  background: var(--lf-accent-soft);
+  color: var(--lf-accent-strong);
+  border-radius: var(--lf-radius-sm);
+  font-size: 13px;
+}
+
+.mode-report {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.mode-report table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.mode-report :is(th, td) {
+  padding: 8px 5px;
+  text-align: right;
+  border-bottom: 1px solid var(--lf-divider);
+}
+
+.mode-report th:first-child {
+  text-align: left;
+}
+
+.mode-report :is(small, tbody th) {
+  font-weight: 400;
+  color: var(--lf-text-dim);
+}
+
+.mode-report small {
+  display: inline-block;
+}
+
+.mode-report th:last-child {
+  color: var(--lf-accent-strong);
+}
+
+.mode-report summary {
+  margin-top: 15px;
+  color: var(--lf-accent-strong);
+  cursor: pointer;
 }
 
 button:not(.icon-button):not(.project-link):active:not(:disabled) {
@@ -2138,50 +2233,100 @@ select:focus {
 .task-list > .muted { margin: 4px 0; font-size: 12px; }
 .task .task-progress { -webkit-line-clamp: 1; }
 
-/* The image remains visible between localized reading surfaces. */
-html[data-wallpaper="1"] {
-  --lf-column-bg: color-mix(in srgb, var(--lf-panel) var(--lf-panel-alpha, 20%), transparent);
+/* 大框只负责框内空白区域的底色和磨砂。模糊放在兄弟图层，避免截断子项的背景采样。 */
+html[data-wallpaper="1"] :is(header, #workspace > .section, #empty, .appearance-preview-panel) {
+  isolation: isolate;
+  background: var(--lf-column-bg);
+  border-color: var(--lf-column-bg);
+  border-radius: var(--lf-radius-lg);
+  box-shadow: none;
 }
-html[data-wallpaper="1"] #window-scrim {
-  opacity: var(--lf-scrim-opacity, 0.2);
+html[data-wallpaper="1"] main :is(header, #workspace > .section, #empty) {
+  position: relative;
 }
+html[data-wallpaper="1"] :is(header, #workspace > .section, #empty, .appearance-preview-panel)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  backdrop-filter: var(--lf-panel-filter, none);
+  pointer-events: none;
+}
+
+/* 对比度调节只作用于衬底，按钮和状态灯沿用主题配色。 */
 html[data-wallpaper="1"] main {
   --lf-text-dim: color-mix(in srgb, var(--lf-text) 92%, transparent);
   --lf-text-mute: color-mix(in srgb, var(--lf-text) 86%, transparent);
 }
 html[data-wallpaper="1"] header {
-  background: color-mix(in srgb, var(--lf-panel) var(--lf-panel-alpha, 22%), transparent);
-  backdrop-filter: blur(var(--lf-glass-blur, 10px));
-  border-radius: var(--lf-radius-lg);
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--lf-border);
+  padding: 10px 16px;
+  gap: 12px;
 }
-html[data-wallpaper="1"] .section-head,
-html[data-wallpaper="1"] .spec-board-header {
-  background: color-mix(in srgb, var(--lf-panel) var(--lf-capsule-alpha, 45%), transparent);
-  backdrop-filter: blur(calc(var(--lf-glass-blur, 10px) * 0.8));
+
+/* 每组信息共用一个衬底。标题、翻页说明和空状态只占用文字所需的宽度。 */
+html[data-wallpaper="1"] :is(
+  .header-text, .header-tool-btn, .project-actions button:not(.primary, .danger), .section-actions button:not(.primary, .danger),
+  .section-title-group, .section-head > h2, .section-head > span, .risk-filters,
+  .metric-card, .task, .role:not(.has-media, .has-color, .role-drag-ghost), .notice, .binding, .column h3,
+  .board-footer > span, .board-page-btn:not(.is-active), .board-page-ellipsis, .task-list > .muted, :where(#no-roles),
+  .notice-file, .notice-tag[data-tone="neutral"],
+  :where(#empty) h2, :where(#empty) p, footer, .appearance-preview-panel span
+),
+html[data-wallpaper="1"] #notices:empty::after {
+  background: var(--lf-reading-bg);
+  backdrop-filter: var(--lf-reading-filter);
+}
+html[data-wallpaper="1"] :is(
+  .header-text, .section-title-group, .section-head > h2, .section-head > span,
+  .board-footer > span, .board-pager, .task-list > .muted, :where(#no-roles), :where(#empty) h2, :where(#empty) p, footer
+),
+html[data-wallpaper="1"] #notices:empty::after {
+  width: fit-content;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: var(--lf-radius-sm);
+}
+html[data-wallpaper="1"] header .header-text {
+  padding: 10px 14px;
   border-radius: var(--lf-radius);
-  padding: 8px 12px;
 }
-html[data-wallpaper="1"] .task,
-html[data-wallpaper="1"] .role:not(.has-media),
-html[data-wallpaper="1"] .metric-card,
-html[data-wallpaper="1"] .notice,
-html[data-wallpaper="1"] #project-path.is-path,
-html[data-wallpaper="1"] .risk-filters,
-html[data-wallpaper="1"] .section-delivery .section-title-group select,
-html[data-wallpaper="1"] .header-tool-btn,
-html[data-wallpaper="1"] .project-actions button:not(.primary):not(.danger),
-html[data-wallpaper="1"] .section-actions button,
-html[data-wallpaper="1"] .board-page-btn:not(.is-active),
-html[data-wallpaper="1"] .notice-file,
-html[data-wallpaper="1"] .notice-tag[data-tone="neutral"] {
-  background: color-mix(in srgb, var(--lf-surface) var(--lf-capsule-alpha, 45%), transparent);
-  backdrop-filter: blur(calc(var(--lf-glass-blur, 10px) * 0.75));
+html[data-wallpaper="1"] .header-text h1 {
+  margin: 6px 0;
 }
-html[data-wallpaper="1"] main :is(h1,h2,h3,h4,p,small,label,span,code) {
-  text-shadow: 0 1px 2px color-mix(in srgb, var(--lf-bg) 92%, transparent), 0 0 8px color-mix(in srgb, var(--lf-bg) 65%, transparent);
+html[data-wallpaper="1"] .section-delivery .section-title-group select {
+  width: auto;
+  max-width: min(280px, 100%);
 }
+html[data-wallpaper="1"] #project-path.is-path {
+  padding: 0;
+  border: none;
+  background: none;
+}
+html[data-wallpaper="1"] #empty :is(h2, p) {
+  margin-inline: auto;
+}
+html[data-wallpaper="1"] main .board-pager {
+  padding: 3px;
+  flex-wrap: wrap;
+}
+html[data-wallpaper="1"] .board-footer {
+  border: 0;
+  padding-top: 0;
+}
+html[data-wallpaper="1"] .board .task:is(.is-planned, .is-historical) {
+  opacity: 1;
+  background: var(--lf-reading-bg);
+}
+html[data-wallpaper="1"] .section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+html[data-wallpaper="1"] .section-actions button {
+  margin: 0;
+}
+
 .section-title-group {
   display: flex;
   align-items: center;
@@ -2931,9 +3076,9 @@ html[data-wallpaper="1"] .role-more-btn {
   overflow-wrap: anywhere;
 }
 
-/* 壁纸模式下的告警动态卡片也跟随胶囊通透度 */
-html[data-wallpaper="1"] .notice.is-alert {
-  background: color-mix(in srgb, var(--lf-danger-bg) 56%, color-mix(in srgb, var(--lf-surface) var(--lf-capsule-alpha, 45%), transparent));
+html[data-wallpaper="1"] #notices .notice.is-alert {
+  --lf-alert-surface: color-mix(in srgb, var(--lf-danger-bg) 56%, var(--lf-surface));
+  background: color-mix(in srgb, var(--lf-alert-surface) var(--lf-reading-opacity), transparent);
 }
 
 @media (max-width: 900px) {

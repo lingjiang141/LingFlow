@@ -3,6 +3,7 @@ import { operationIdIssue } from "./compliance-errors.mjs";
 import { activeMemberTicket } from "./task-scope.mjs";
 import { historyCollections, StoreHistory } from "./store-history.mjs";
 import { StoreItems, decodeTelemetry, encodeTelemetry } from "./store-items.mjs";
+import { ScopeActivity } from "./scope-activity.mjs";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -47,10 +48,9 @@ function copyJson(value) {
   return copy;
 }
 
-// Most heartbeats inspect active roles, tasks and delivery queues. Other
-// collections stay in the immutable business snapshot until the callback uses
-// them. Plain accessors keep Array methods, spread and structuredClone usable.
-function stateDraft({ business, telemetry }, history) {
+// Defer both read projections and writable drafts until a collection is used.
+// Plain accessors keep Array methods, spread and structuredClone usable.
+function lazyFields(business, load) {
   const state = {};
   for (const key of Object.keys(business)) {
     const replace = value => {
@@ -59,14 +59,19 @@ function stateDraft({ business, telemetry }, history) {
     };
     Object.defineProperty(state, key, {
       enumerable: true, configurable: true, set: replace,
-      get() {
-        const value = copyJson(business[key]);
-        if (Object.hasOwn(telemetryFields, key))
-          telemetry?.[key]?.forEach((record, index) => Object.assign(value[index], copyJson(record)));
-        return replace(history ? history.open(key, value) : value);
-      },
+      get() { return replace(load(key)); },
     });
   }
+  return state;
+}
+
+function stateDraft({ business, telemetry }, history) {
+  const state = lazyFields(business, key => {
+    const value = copyJson(business[key]);
+    if (Object.hasOwn(telemetryFields, key))
+      telemetry?.[key]?.forEach((record, index) => Object.assign(value[index], copyJson(record)));
+    return history ? history.open(key, value) : value;
+  });
   return {
     state,
     parts() {
@@ -97,6 +102,7 @@ function bindingState(state) {
 export class Store {
   #cachedBusiness;
   #idleTimer;
+  #lazySnapshot = false;
   #commitListeners = new Set();
 
   constructor(file, { readOnly = false } = {}) {
@@ -104,6 +110,7 @@ export class Store {
     this.readOnly = readOnly;
     if (readOnly) {
       this.db = new DatabaseSync(file, { readOnly: true });
+      this.scopeActivity = new ScopeActivity(this.db, true);
       if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='state_telemetry' AND type='table'").get())
         this.#prepareStateRead();
       return;
@@ -136,6 +143,7 @@ export class Store {
         requests: [],
       }),
     );
+    this.scopeActivity = new ScopeActivity(this.db);
     this.#prepareStateRead();
   }
 
@@ -151,6 +159,7 @@ export class Store {
     this.stateRead = this.db.prepare(`SELECT t.revision, t.data AS telemetry,
       CASE WHEN t.revision IS NULL OR t.revision IS NOT ? THEN s.data END AS business
       FROM state s LEFT JOIN state_telemetry t ON s.id=t.id WHERE s.id=1`);
+    this.revisionRead = this.db.prepare("SELECT revision FROM state_telemetry WHERE id=1");
     if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_bindings'").get())
       this.bindingsRead = this.db.prepare("SELECT b.data FROM state_bindings b JOIN state_telemetry t USING(id,revision) WHERE b.id=1");
   }
@@ -166,9 +175,12 @@ export class Store {
       const header = JSON.parse(row.business);
       // An already-open legacy reader can observe the first migration.
       if (!this.items && Object.values(header).some(value => value?.$rows !== undefined)) this.#prepareStateRead();
-      this.#cachedBusiness = this.items ? this.items.read(header, row.revision, this.#cachedBusiness)
+      this.#cachedBusiness = this.items ? this.items.read(header, row.revision, this.#cachedBusiness,
+        this.#lazySnapshot && (revision => this.db.isTransaction && this.businessRevision() === revision))
         : { revision: row.revision, business: header, header, views: new Map() };
     }
+    if (!this.#lazySnapshot && this.#cachedBusiness.deferred)
+      for (const key of this.#cachedBusiness.deferred) void this.#cachedBusiness.business[key];
     if (this.readOnly) {
       if (this.#idleTimer) this.#idleTimer.refresh();
       else this.#idleTimer = setTimeout(() => { this.#cachedBusiness = this.#idleTimer = undefined; }, 30000).unref();
@@ -191,31 +203,39 @@ export class Store {
 
   // A different connection can revise a ticket or remove its last history
   // reference while this reader is preparing a response. Pin the WAL snapshot
-  // through serialization, including the getters invoked by postMessage.
-  withSnapshot(fn) {
+  // through serialization, including the getters invoked by postMessage. Lazy
+  // worker calls must consume the result synchronously inside this snapshot.
+  withSnapshot(fn, { lazy = false } = {}) {
     if (this.db.isTransaction) return fn();
     this.db.exec("BEGIN");
+    this.#lazySnapshot = this.readOnly && lazy;
     try { return fn(); }
-    finally { this.db.exec("ROLLBACK"); }
+    finally {
+      this.#lazySnapshot = false;
+      this.db.exec("ROLLBACK");
+    }
+  }
+
+  businessRevision() {
+    if (!this.revisionRead && this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='state_telemetry'").get())
+      this.#prepareStateRead();
+    return this.revisionRead?.get()?.revision ?? null;
   }
 
   view() {
     // Read-only projections can share historical records across requests.
     const { business, telemetry, views } = this.#readParts();
-    const state = { ...business };
-    for (const key of ["roles", ...historyCollections]) {
-      if (!state[key] || !views) continue;
+    return lazyFields(business, key => {
+      const collection = business[key];
+      if (!collection || !views || key !== "roles" && !historyCollections.includes(key)) return collection;
       const records = telemetry?.[key];
       const cached = views.get(key);
-      if (cached && isDeepStrictEqual(records, cached.records)) {
-        state[key] = cached.value;
-        continue;
-      }
-      if (records) state[key] = state[key].map((record, index) => ({ ...record, ...records[index] }));
-      if (this.history) state[key] = this.history.open(key, state[key], true);
-      views.set(key, { value: state[key], records });
-    }
-    return state;
+      if (cached && isDeepStrictEqual(records, cached.records)) return cached.value;
+      let value = records ? collection.map((record, index) => ({ ...record, ...records[index] })) : collection;
+      if (this.history) value = this.history.open(key, value, true);
+      views.set(key, { value, records });
+      return value;
+    });
   }
 
   bindings() {
@@ -305,7 +325,8 @@ export class Store {
   operation(scope, id, input, fn) {
     const issue = operationIdIssue(input.command, id, { force: true });
     if (issue) throw Object.assign(Error(issue.remedy), { argumentIssue: issue });
-    return this.change((state) => {
+    let rejected;
+    const apply = (state) => {
       const encoded = canonical(input);
       const old = this.db
         .prepare("SELECT * FROM operations WHERE scope=? AND id=?")
@@ -315,13 +336,24 @@ export class Store {
           throw Error("同一 operationId 不能用于不同内容");
         return JSON.parse(old.result);
       }
+      const observation = this.scopeActivity.observe(state, scope, id, input);
+      rejected = observation?.rejected;
       const result = fn(state);
+      rejected = undefined;
+      observation?.success(result);
       this.db
         .prepare("INSERT INTO operations VALUES(?,?,?,?)")
         .run(scope, id, encoded, JSON.stringify(result));
       this.event(input.command, { scope, operationId: id });
       return result;
-    });
+    };
+    try { return this.change(apply); }
+    catch (error) {
+      // A rejected registration creates neither a business change nor an
+      // operation receipt. Count it only after the transaction rolled back.
+      rejected?.(error);
+      throw error;
+    }
   }
   receipt(scope, id, expectedInput) {
     const encoded = expectedInput === undefined ? null : canonical(expectedInput);

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { findRecord as find, requireText as text, requireValue as need } from "./command-arguments.mjs";
 import { coversPath, overlaps, scopePaths } from "./files.mjs";
 import { parseHiveTicket, splitHiveTickets, substituteTicket } from "./hive-plan.mjs";
@@ -11,6 +12,11 @@ import { cumulativeCheck, key, list, planSources, readGit, readVerification, ver
 import { freezeRiskItems } from "./review-contract.mjs";
 import { hasSpecChangeLog, readSpecVersion } from "./spec-revision.mjs";
 import { relatedTestWarnings } from "./test-scope-hints.mjs";
+import { assertScopeEntries, resolveScopePolicy } from "./scope-policy.mjs";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const interfaces = () => require("./interface-preflight.mjs");
 
 const checkReadPaths = (verification) => verification?.checks.flatMap(check => [...check.inputs, ...(check.requiredArtifacts ?? [])]) ?? [];
 export const readsFor = (task) => [...task.reads, ...checkReadPaths(task.verification)];
@@ -59,7 +65,10 @@ function buildPlannedTicketEntry({
   ticketKey, raw, hive, contract, ticketChecks, sources, ticketDocuments,
   specVersion, project, requirement, role, prefix, warnings, violations,
 }) {
-  if (raw !== undefined) unknownFields(raw, ["key", "title", "risk", "dependsOn"], prefix, warnings);
+  if (raw !== undefined) {
+    need(raw.scopePolicy === undefined, "planIntake 从票面 lingflow-contract 读取 scopePolicy，请在正式派单时确认预授权");
+    unknownFields(raw, ["key", "title", "risk", "dependsOn"], prefix, warnings);
+  }
   const missingAc = !hive || !hive.acceptance?.length;
   const missingContract = !contract;
   const missingChecks = !ticketChecks.has(ticketKey) && !contract?.developerChecks;
@@ -73,6 +82,8 @@ function buildPlannedTicketEntry({
     violations.push(violation(prefix + ".verification.checks", "缺少有效的 lingflow-checks 围栏", "```lingflow-checks ... ```", "在票面补齐有效的 lingflow-checks JSON 围栏，或声明 developerChecks:true"));
   }
   if (missingAc || missingContract || missingChecks) return null;
+  const scopePolicy = resolveScopePolicy(project, requirement, contract.scopePolicy);
+  assertScopeEntries(project.root, scopePolicy, [...contract.requiredWrites, ...contract.requiredTestWrites, ...hive.writes], sources);
   const risk = raw?.risk ?? hive.risk ?? "medium";
   need(["low", "medium", "high"].includes(risk), "风险必须为 low/medium/high");
   const title = raw?.title !== undefined ? text(raw.title, "票标题") : text(hive.title || ticketKey, "票标题");
@@ -89,6 +100,8 @@ function buildPlannedTicketEntry({
     source: docEntry.file,
     projectId: project.id,
     requirementId: requirement.id,
+    ...(requirement.testMode === true && { testMode: true, ...interfaces().plannedInterfaceScope(hive, contract) }),
+    ...(scopePolicy && { scopePolicy }),
     specSource: sources.spec,
     ...(specVersion && { specVersion }),
     dependsOn: [...new Set(dependsOn)],
@@ -134,6 +147,27 @@ function planMissingTickets({
   return { entries, failedKeys };
 }
 
+// A repeated directory intake may include the original files of dispatched
+// tickets. Only skip a byte-identical frozen ticket, never apply overrides.
+function dispatchedIntakeSource(tasks, requirement, key, raw, source, contract) {
+  const task = tasks.find(task => task.ticketKey === key);
+  if (requirement.testMode === true && source) {
+    // Changing the heading as well as the contract must not turn a previously
+    // dispatched document into a new ticket.
+    const changed = tasks.find(item => item.sources?.tickets?.file === source.file && item.sources.tickets.digest !== source.digest);
+    need(!changed, "已派发票的冻结票面发生变化：" + source.file + "。请用 inspectPlan 核对原票，补票另存新文件");
+  }
+  if (!task) return;
+  need(requirement.testMode === true && task.testMode === true && task.requirementId === requirement.id,
+    "该票已派发，不能重复登记为计划票：" + key);
+  need(Object.keys(raw).every(field => field === "key"), "已派发票不能覆盖字段，重新登记目录时只传 key：" + key);
+  const frozen = task.sources?.tickets;
+  need(source && frozen?.file === source.file && frozen.digest === source.digest &&
+    (!contract || contract.source === source.file) && (!task.ticketSourceReview || task.ticketSourceReview.digest === source.digest),
+    "未能确认已派发票的冻结票面路径和摘要：" + key + "。请用 inspectPlan 核对原票或只传新增票文件");
+  return source;
+}
+
 export function planIntake(state, role, args) {
   const requirement = find(state.requirements, args.requirementId);
   need(role?.kind === "controller" && role.projectId === requirement.projectId, "请在本项目已开启的 DSH 主控会话登记计划票");
@@ -158,24 +192,31 @@ export function planIntake(state, role, args) {
     ? [...hiveTickets.values()].map(h => ({ key: h.key }))
     : args.tickets;
 
-  const entries = [];
+  const entries = [], skipped = new Map();
   if (hasTickets) {
     if (!Array.isArray(requestedTickets) || !requestedTickets.length || requestedTickets.length > 30) {
       throw invalidPlan([...violations, violation("tickets", "规划须含 1–30 张票", [{ key: "R35-01", risk: "medium" }], "按票编号分批登记")], warnings);
     }
     const seen = new Set();
+    const projectTasks = state.tasks.filter(task => task.projectId === project.id);
     for (const [index, raw] of requestedTickets.entries()) {
       const prefix = `tickets[${raw?.key ?? index}]`;
       try {
         const ticketKey = key(raw?.key, "票");
         need(!seen.has(ticketKey), "重复的计划票编号：" + ticketKey);
         seen.add(ticketKey);
-        need(!state.tasks.some(t => t.projectId === project.id && t.ticketKey === ticketKey), "该票已派发，不能重复登记为计划票：" + ticketKey);
+        checkPlannedRequirement(state, project, requirement, ticketKey);
+        const hive = hiveTickets.get(ticketKey), contract = contracts.get(ticketKey);
+        const dispatched = dispatchedIntakeSource(projectTasks, requirement, ticketKey, raw, sources[hive?.name], contract);
+        if (dispatched) {
+          skipped.set(ticketKey, dispatched.file);
+          continue;
+        }
         const entry = buildPlannedTicketEntry({
           ticketKey,
           raw,
-          hive: hiveTickets.get(ticketKey),
-          contract: contracts.get(ticketKey),
+          hive,
+          contract,
           ticketChecks,
           sources,
           ticketDocuments,
@@ -192,6 +233,13 @@ export function planIntake(state, role, args) {
         violations.push(...(error.violations ?? [violation(prefix, error.message, { key: "R35-01", risk: "medium" }, "核对计划票编号、标题、风险与前置依赖")]));
       }
     }
+  }
+  if (skipped.size && !violations.length) {
+    const files = [...new Set(skipped.values())];
+    const staged = readGit(project.root, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--",
+      ...files.map(file => ":(icase,literal)" + file)]).split("\0").filter(Boolean);
+    if (staged.length) violations.push(violation("sources.tickets", "冻结票面在暂存区：" + staged.join("、"),
+      null, "请主控核对原票暂存归属，或只传新增票文件"));
   }
   if (violations.length) throw invalidPlan(violations, warnings);
 
@@ -228,9 +276,11 @@ export function planIntake(state, role, args) {
     }
   }
 
+  if (requirement.testMode === true) warnings.push(...interfaces().interfaceWarnings(state, project, requirement, entries));
   const projectPlanned = state.plannedTickets.filter(item => item.projectId === project.id)
     .map(item => ({ ...item, digestShort: item.digest.slice(0, 8) }));
-  return { receipt: "accepted", validationScope: "structure", added, updated, removed, digestChanged, warnings, plannedTickets: projectPlanned };
+  return { receipt: "accepted", validationScope: "structure", added, updated, removed, digestChanged, warnings,
+    ...(skipped.size && { skippedDispatched: [...skipped.keys()] }), plannedTickets: projectPlanned };
 }
 
 export function previewPlan(state, role, args, options) {
@@ -266,6 +316,14 @@ function applyPlanningReadScope(task, warnings, prefix) {
     message: "项目的规划来源已转为背景阅读，保留版本和差异审计" });
 }
 
+// A mode switch only affects newly approved work, including when promoting a
+// planned ticket later. Never consume another round's already-registered ticket.
+function checkPlannedRequirement(state, project, requirement, ticketKey) {
+  const other = (state.plannedTickets ?? []).find(item => item.projectId === project.id &&
+    item.key === ticketKey && item.requirementId !== requirement.id);
+  need(!other || !(requirement.testMode === true || other.testMode === true), "该票已绑定其他轮次，须沿原需求派发：" + ticketKey);
+}
+
 function createTask(state, role, requirement, input, taskId, sources, ticketKey, warnings = [], prefix = "ticket") {
   need(role?.kind === "controller" && role.projectId === requirement.projectId, "请在本项目已开启的 DSH 主控会话派单");
   const worker = find(state.roles, input.developerId);
@@ -281,16 +339,23 @@ function createTask(state, role, requirement, input, taskId, sources, ticketKey,
   const resources = list(input.resources ?? [], "共享资源").map((resource) => text(resource, "资源名称").toLowerCase());
   const project = find(state.projects, requirement.projectId);
   const developerChecksPending = input.developerChecks === true;
+  const scopePolicy = resolveScopePolicy(project, requirement, input.scopePolicy);
+  need(!scopePolicy || !readOnly && sources, "动态范围预授权仅用于有规划来源的实施票");
+  assertScopeEntries(project.root, scopePolicy, writes, sources);
+  const scopePending = developerChecksPending && Boolean(scopePolicy);
   need(input.developerChecks === undefined || typeof input.developerChecks === "boolean", "developerChecks 须为布尔值");
   need(!developerChecksPending || !readOnly && sources, "开发登记检查仅支持引用规划文件的实施票");
   const verification = readOnly ? null : readVerification(input.verification,
-    { root: project.root, writes, risk: input.risk, warnings, prefix: prefix + ".verification", developerChecksPending });
+    { root: project.root, writes, risk: input.risk, warnings, prefix: prefix + ".verification", developerChecksPending, scopePending });
   if (verification) need(sources, "实施票必须引用已批准的规划文件");
   const riskItems = sources && freezeRiskItems(input, verification, warnings, prefix);
   const ownedDirty = scopePaths(input.ownedDirty ?? []);
   need(ownedDirty.every((file) => coversPath(writes, file)), "已有改动授权必须在本票写入范围内");
   return {
     id: taskId, projectId: project.id, requirementId: requirement.id, ticketKey,
+    ...(requirement.testMode === true && { testMode: true }),
+    ...(scopePolicy && { scopePolicy }), ...(scopePending && !verification.testWrites.length && { scopePending: true }),
+    controllerActions: [], scopeGrants: [],
     sources, title: text(input.title, "任务标题"), description: text(input.description, "任务及验收条件"),
     dispatchedBy: role.id,
     ...Object.fromEntries(["brief", "boundaries", "stopConditions", "riskReason", "assignmentReason"].filter((field) =>
@@ -405,7 +470,7 @@ function readPlanTickets(root, ticketDocuments, violations) {
   return { contracts, hiveTickets, ticketChecks };
 }
 
-export function preflightTicketDraft(state, project, document) {
+export function preflightTicketDraft(state, project, document, requirement) {
   const violations = [], warnings = [];
   const { contracts, hiveTickets, ticketChecks } = readPlanTickets(project.root, [["ticket:0", document]], violations);
   const [hive] = hiveTickets.values();
@@ -433,8 +498,11 @@ export function preflightTicketDraft(state, project, document) {
   const risk = input.risk;
   const developerChecksPending = contract.developerChecks === true;
   try {
+    const scopePolicy = resolveScopePolicy(project, requirement, contract.scopePolicy);
+    assertScopeEntries(project.root, scopePolicy, writes, [document]);
+    const scopePending = Boolean(scopePolicy) && developerChecksPending;
     const verification = readVerification(input.verification,
-      { root: project.root, writes, risk, prefix: at + ".verification", warnings, developerChecksPending });
+      { root: project.root, writes, risk, prefix: at + ".verification", warnings, developerChecksPending, scopePending });
     assertTicketContract({ ticketKey: hive.key, writes, verification, developerChecksPending }, contract);
     freezeRiskItems({ ticketKey: hive.key, risk, riskReason: input.riskReason, riskItems: contract.riskItems }, verification, warnings, at);
   } catch (error) {
@@ -486,12 +554,30 @@ function freezePlan(state, role, args, mode, { developerAvailability, assignment
     try {
       const ticketKey = key(raw?.key,"票");
       need(!seenKeys.has(ticketKey) && !state.tasks.some((t)=>t.projectId===project.id&&t.ticketKey===ticketKey),"票编号已存在，请沿原票续接："+ticketKey);
+      checkPlannedRequirement(state, project, requirement, ticketKey);
       seenKeys.add(ticketKey);
-      unknownFields(raw,["key","developerId","title","description","brief","boundaries","stopConditions","risk","riskItems","riskReason","writes","reads","contextReads","resources","ownedDirty","after","readOnly","verification","browserE2E","developerChecks","upstreamRedTaskId","assignmentReason"],prefix,warnings);
+      unknownFields(raw,["key","developerId","title","description","brief","boundaries","stopConditions","risk","riskItems","riskReason","writes","reads","contextReads","resources","ownedDirty","after","readOnly","verification","browserE2E","developerChecks","upstreamRedTaskId","assignmentReason","scopePolicy"],prefix,warnings);
       const hive=hiveTickets.get(ticketKey);
       if (hiveTickets.size && !hive && !raw.readOnly) need(contracts.has(ticketKey),"未找到匹配的 Hive H1："+ticketKey);
       const merged = {...raw};
       const contract = contracts.get(ticketKey), checks = ticketChecks.get(ticketKey);
+      if (contract?.scopePolicy !== undefined) {
+        // A source file alone must never be able to issue a new grant. The
+        // controller sees the resolved snapshot before sending dispatchPlan.
+        const declared = resolveScopePolicy(project, requirement, contract.scopePolicy);
+        if (mode === "materialize") raw.scopePolicy = declared;
+        if (raw.scopePolicy?.module !== undefined || !isDeepStrictEqual(declared, resolveScopePolicy(project, requirement, raw.scopePolicy))) {
+          const path = prefix + ".scopePolicy";
+          const schema = { command: "dispatchPlan", requirementId: requirement.id,
+            spec: sources.spec.file, attempts: sources.attempts.file, tickets: [contract.source],
+            ...(raw.developerId && { developerIds: { [ticketKey]: raw.developerId } }) };
+          throw invalidPlan([violation(path, "请通过 schema 生成 dispatchPlan 参数并显式核对 scopePolicy",
+            "与当前票面及模块一致的预授权快照",
+            "调用 schema " + JSON.stringify(schema) + "，核对返回的 args.tickets 中本票 scopePolicy 的 allow、deny，确认后再填入原派单参数并预检",
+            { path, requiresInput: true, value: null, nextAction: { command: "schema", args: schema } })]);
+        }
+        merged.scopePolicy = declared;
+      }
       merged.developerChecks ??= contract?.developerChecks;
       if (merged.developerChecks) need(contract, "由开发登记检查须有 lingflow-contract 约束写入、测试和 AC");
       if ((checks || merged.developerChecks) && contract && !raw.readOnly)
@@ -616,6 +702,11 @@ function freezePlan(state, role, args, mode, { developerAvailability, assignment
   const companions = plannedBatchCandidates(state, requirement, byKey, sources.spec);
   if (companions.length) warnings.push({ code: "planned-batch-candidates", path: "tickets", tickets: companions,
     message: "同一需求和规格还有已登记的票，可将这些票面一同预检，核对范围后同批入队。实际开工由调度器按成员、前置及冲突逐票准入。" });
+  const { entries: autoEntries, failedKeys } = planMissingTickets({
+    state, project, requirement, role, byKey, hiveTickets, contracts, ticketChecks,
+    sources, ticketDocuments, specVersion, skipAutoPlanIntake,
+  });
+  if (requirement.testMode === true) warnings.push(...interfaces().interfaceWarnings(state, project, requirement, [...order, ...autoEntries]));
   if (mode === "materialize") {
     const byTicket = new Map(args.tickets.map(input => [input.key, input]));
     const recommendations = recommendDevelopers(developers, state.tasks, order, explicitDevelopers, developerAvailability);
@@ -630,22 +721,21 @@ function freezePlan(state, role, args, mode, { developerAvailability, assignment
     }
     return { state: "valid", warnings, args, checks: order.map(task => ({
       ticket: task.ticketKey, checks: task.verification.checks, browserE2E: task.verification.browserE2E,
+      ...(task.scopePending && { scopePending: true }),
       ...(task.developerChecksPending && { developerChecksPending: true }),
     })) };
   }
   if (mode === "preview") {
     if (assignmentWarnings) warnings.push(...assignmentWarnings(order));
-    const { entries: previewEntries } = planMissingTickets({
-      state, project, requirement, role, byKey, hiveTickets, contracts, ticketChecks,
-      sources, ticketDocuments, specVersion, skipAutoPlanIntake,
-    });
-    const plannedTicketsToRegister = previewEntries.map(entry => entry.key);
+    const plannedTicketsToRegister = autoEntries.map(entry => entry.key);
     return {
       state: "valid", violations: [], warnings, sources,
       plannedTicketsToRegister,
       ...(plannedTicketsToRegister.length && { plannedTicketsNote: "正式派发时会自动登记为 plannedTickets" }),
       tickets: order.map((task) => ({
         key: task.ticketKey, developerId: task.developerId, writes: task.writes, reads: task.reads, resources: task.resources,
+        ...(task.scopePolicy && { scopePolicy: task.scopePolicy }),
+        ...(task.scopePending && { scopePending: true }),
         ...(task.contextReads.length && { contextReads: task.contextReads }),
         after: normalized.find(input => input.key === task.ticketKey)?.after ?? [],
         verification: task.verification, verificationMode: verificationMode(task),
@@ -669,10 +759,6 @@ function freezePlan(state, role, args, mode, { developerAvailability, assignment
   if (promotedKeys.size) {
     state.plannedTickets = state.plannedTickets.filter(item => !(item.projectId === project.id && promotedKeys.has(item.key)));
   }
-  const { entries: autoEntries, failedKeys } = planMissingTickets({
-    state, project, requirement, role, byKey, hiveTickets, contracts, ticketChecks,
-    sources, ticketDocuments, specVersion, skipAutoPlanIntake,
-  });
   const autoPlanned = [];
   if (autoEntries.length) {
     const now = Date.now();

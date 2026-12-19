@@ -2,6 +2,13 @@ import { turnInProgress } from "./wake-policy.mjs";
 
 export const SILENCE_THRESHOLD_MS = 10 * 60 * 1000;
 const activeJob = job => ["queued", "launching", "uncertain"].includes(job.state);
+const trackedStates = new Set(["assigned", "rework", "paused", "reviewing", "waiting_review", "waiting_verification"]);
+const tracksOwner = task => trackedStates.has(task.state) && !task.releasedScope;
+// Clear the last active episode once. Subsequent heartbeats must not rewrite
+// the entire ticket history when one developer starts a new turn.
+export const needsOwnerUpdate = task => tracksOwner(task) || task.ownerState != null ||
+  task.ownerSilentSince != null || task.ownerSilentForMs != null || task.ownerSilentNotified != null ||
+  task.deliveryIssue?.reason === "member-silent";
 function waitingForController(task, ownerId) {
   if (!ownerId) return false;
   return task.questions?.some(question => question.from === ownerId && question.blocking && !question.answer) ||
@@ -12,7 +19,7 @@ function waitingForController(task, ownerId) {
 export function ownerStatus(state, task, now = Date.now(), ownerId = task.developerId) {
   const member = state.roles.find(member => member.id === ownerId);
   const heartbeat = member?.connectedAt ?? 0, observed = member?.observation;
-  if (!['assigned','rework','paused','reviewing','waiting_review','waiting_verification'].includes(task.state) || task.releasedScope) return {
+  if (!tracksOwner(task)) return {
     ownerState:'none',applicable:false,ownerSilentForMs:0,lastHeartbeatAt:heartbeat||null,lastTurnState:observed?.turn?.outcome??member?.state??'unknown',silent:false,
     blockers:[{code:'state-not-applicable',detail:`当前状态 ${task.state} 不适用成员静默恢复`}],
   };

@@ -332,6 +332,7 @@ export function createPanelHost({
       version: probe.version ?? version,
       startedAt: probe.startedAt ?? target.startedAt ?? null,
       running: probe.running === true,
+      ...(probe.trayActive && { trayActive: true }),
       authorized: probe.authorized === true,
       pid: target.pid ?? null,
       dataDir,
@@ -407,7 +408,8 @@ export function createPanelHost({
         // frame reloading; the service half needs a new process. Reload it by
         // itself only while nothing is running, because a restart disables roles
         // (by design) and would otherwise silence someone's work.
-        if (changed && info.mode === "owned") {
+        // A minimized desktop still needs this bridge for its native tray and timer.
+        if (changed && info.mode === "owned" && !info.trayActive) {
           try {
             const snapshot = await serviceRequest("/api/ui/snapshot", {});
             const idle = (snapshot.roles ?? []).every((role) => !role.enabled);

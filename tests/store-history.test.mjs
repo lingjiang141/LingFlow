@@ -104,6 +104,33 @@ test("legacy history is stored once and only opened by detail, with detached rea
   assert.equal(reader.view().plans.length, 0);
 });
 
+test("trial evidence stays lazy, survives rollback and remains editable during rework", t => {
+  const tasks = [{ id: "trial", state: "trial", reports: [{ summary: "evidence".repeat(60) }],
+    verification: { description: "criteria".repeat(60) } }];
+  const { writer, reader } = sample(t, { tasks });
+  const reads = t.mock.method(reader.history, "load");
+  reader.withSnapshot(() => {
+    const ticket = reader.view().tasks[0];
+    assert.equal(ticket.state, "trial");
+    assert.equal(reads.mock.callCount(), 0);
+    assert.deepEqual(ticket.reports, tasks[0].reports);
+    assert.equal(reads.mock.callCount(), 1);
+  }, { lazy: true });
+  assert.throws(() => writer.change(s => {
+    s.tasks[0].reports[0].summary = "uncommitted";
+    throw Error("cancel");
+  }), /cancel/);
+  assert.deepEqual(reader.read().tasks, tasks);
+  writer.change(s => {
+    s.tasks[0].state = "assigned";
+    s.tasks[0].reports.push({ summary: "follow-up" });
+  });
+  const updated = reader.read().tasks[0];
+  assert.equal(updated.state, "assigned");
+  assert.deepEqual(updated.reports, [...tasks[0].reports, { summary: "follow-up" }]);
+  assert.deepEqual(updated.verification, tasks[0].verification);
+});
+
 test("rollback after history insertion leaves no orphans, and corrupted evidence never becomes an empty receipt", t => {
   const { writer, reader } = sample(t);
   const add = () => writer.change(s => {

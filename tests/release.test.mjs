@@ -15,7 +15,10 @@ test("source release is complete, excludes private runtime material and refuses 
   const manifest = exportProject(target);
   const files = new Set(manifest.files.map(f => f.file));
   for (const required of ["src/workflow.mjs", "desktop/main.cjs", "adapters/dsh/index.mjs", "package-lock.json",
-    "LICENSE", "THIRD_PARTY_NOTICES.md", ".github/workflows/ci.yml", "scripts/build-portable.mjs", "tests/release.test.mjs"])
+    "LICENSE", "THIRD_PARTY_NOTICES.md", ".github/workflows/ci.yml", "scripts/build-portable.mjs", "tests/release.test.mjs",
+    "scripts/build-tray.mjs", "desktop/native/tray.c", "src/tray-host.mjs",
+    "docs/r38-scheduling.md", "src/red-delivery-snapshot.mjs", "src/verified-deliveries.mjs", "src/read-suspension.mjs",
+    "src/scope-assistance.mjs", "src/scope-activity.mjs", "src/red-schedule-delivery.mjs", "src/interface-preflight.mjs"])
     assert.ok(files.has(required), required);
   for (const file of files) {
     assert.doesNotMatch(file, /(^|\/)(\.git|node_modules|\.validation|ui\/assets)(\/|$)|\.sqlite|\.log$/);

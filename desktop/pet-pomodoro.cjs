@@ -25,7 +25,11 @@ function nextBreakPhase(round) {
   return round > 0 && round % ROUNDS_PER_CYCLE === 0 ? "longBreak" : "shortBreak";
 }
 
-function normalizePomodoro(saved = {}, now = Date.now()) {
+function normalizePomodoro(saved, now) {
+  return restorePomodoro(saved, now).state;
+}
+
+function restorePomodoro(saved = {}, now = Date.now()) {
   const today = localDateKey(now);
   const focusMinutes = clampMinutes(saved?.focusMinutes, 25, 1, 90);
   const breakMinutes = clampMinutes(saved?.breakMinutes, 5, 1, 30);
@@ -62,14 +66,14 @@ function normalizePomodoro(saved = {}, now = Date.now()) {
       base.remainingMs = Math.min(maxDuration, remaining);
       base.targetEndAt = saved.targetEndAt;
     } else {
-      return advanceCompletedPhase(base, now).state;
+      return advanceCompletedPhase(base, now);
     }
   } else if (base.status === "completed") {
     base.remainingMs = maxDuration;
   } else {
     base.status = "idle";
   }
-  return base;
+  return { state: base, transitioned: null };
 }
 
 function advanceCompletedPhase(state, now = Date.now()) {
@@ -228,6 +232,7 @@ module.exports = {
   ROUNDS_PER_CYCLE,
   localDateKey,
   normalizePomodoro,
+  restorePomodoro,
   pomodoroSnapshot,
   pomodoroCommand,
   phaseDurationMs,

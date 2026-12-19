@@ -1,4 +1,4 @@
-// 窗口外观：左上角 Logo 下方的主题切换按钮、四套预设主题与自定义窗口背景图。
+// 窗口外观：左上角 Logo 下方的主题切换按钮、预设主题与自定义窗口背景图。
 import {
   DEFAULT_GLASS,
   DEFAULT_OPACITY,
@@ -40,14 +40,15 @@ function applyWallpaper(image) {
 
 function applyGlass(value) {
   glass = normalizeGlass(value);
-  const rootStyle = document.documentElement.style;
-  const capsuleAlpha = Math.max(8, Math.round(100 - glass.transparency));
-  const panelAlpha = Math.max(4, Math.round(capsuleAlpha * 0.45));
-  const scrimOpacity = (capsuleAlpha * 0.0045).toFixed(2);
-  rootStyle.setProperty("--lf-glass-blur", glass.blur + "px");
-  rootStyle.setProperty("--lf-capsule-alpha", capsuleAlpha + "%");
-  rootStyle.setProperty("--lf-panel-alpha", panelAlpha + "%");
-  rootStyle.setProperty("--lf-scrim-opacity", scrimOpacity);
+  const root = document.documentElement;
+  const readingAlpha = 100 - glass.transparency;
+  // 默认值以内保持原来的对比度。继续调透明时，让遮罩、降噪和底色一起淡出。
+  const strength = Math.min(1, readingAlpha / (100 - DEFAULT_GLASS.transparency));
+  root.dataset.autoContrast = glass.autoContrast && readingAlpha > 0 && readingAlpha < 100 ? "1" : "0";
+  root.style.setProperty("--lf-panel-filter", glass.blur ? `blur(${glass.blur}px)` : "none");
+  root.style.setProperty("--lf-panel-alpha", 100 - glass.panelTransparency + "%");
+  root.style.setProperty("--lf-reading-alpha", readingAlpha + "%");
+  root.style.setProperty("--lf-reading-strength", String(strength));
 }
 
 function save() {
@@ -56,10 +57,13 @@ function save() {
 
 function load() {
   const value = readPref(PREF.theme, null);
+  const glass = normalizeGlass(value?.glass);
+  // 旧版保存主题时也写入默认的 10px 磨砂。只迁移旧默认值，保留已调过的参数。
+  if (value?.glass?.panelTransparency === undefined && glass.blur === 10) glass.blur = DEFAULT_GLASS.blur;
   return {
     theme: THEME_IDS.has(value?.theme) ? value.theme : DEFAULT_THEME,
     wallpaper: normalizeImage(value?.wallpaper),
-    glass: normalizeGlass(value?.glass),
+    glass,
   };
 }
 
@@ -67,14 +71,14 @@ function openEditor() {
   openAppearanceDialog({
     title: "窗口外观",
     description:
-      "选择一套预设主题，或导入图片作为整个窗口的背景。支持自由调节大框磨砂度与文字胶囊通透度。",
+      "选择主题或导入背景图。大框与文字衬底的通透度可分别调整，设置自动保存在本机。",
     theme,
     image: wallpaper,
     glass,
-    onChange(next) {
-      applyTheme(next.theme);
-      applyWallpaper(next.image);
-      if (next.glass) applyGlass(next.glass);
+    onChange(next, reason) {
+      if (reason === "theme" || reason === "reset") applyTheme(next.theme);
+      if (reason !== "glass" && reason !== "theme") applyWallpaper(next.image);
+      if (reason === "glass" || reason === "reset") applyGlass(next.glass);
       save();
       syncButton();
     },
@@ -143,7 +147,7 @@ export function setWallpaper(value) {
 }
 
 export function setGlass(value) {
-  applyGlass(value);
+  applyGlass(value ? { ...glass, ...value } : DEFAULT_GLASS);
   save();
   return { ...glass };
 }

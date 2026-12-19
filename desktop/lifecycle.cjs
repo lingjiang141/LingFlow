@@ -2,6 +2,21 @@ const { app, BrowserWindow, Menu, Tray } = require("electron");
 const path = require("node:path");
 const { createDesktopPet } = require("./pet-window.cjs");
 
+function desktopStartup() {
+  // Starting a detached bridge while Chromium is initializing its GPU process
+  // can leave the first Windows browser process alive even after app.quit().
+  // Only a cold bridge start needs to wait. Restoring a window attaches at once.
+  return process.platform === "win32" && new Promise(resolve => {
+    function done() {
+      app.off("gpu-info-update", done);
+      clearTimeout(timeout);
+      resolve();
+    }
+    const timeout = setTimeout(done, 2500).unref();
+    app.once("gpu-info-update", done);
+  });
+}
+
 function restoreWindow(window) {
   if (!window || window.isDestroyed()) return;
   if (window.isMinimized()) window.restore();
@@ -9,7 +24,7 @@ function restoreWindow(window) {
   window.focus();
 }
 
-function installDesktopLifecycle(createWorkbench, runtime, { petOptions } = {}) {
+function installDesktopLifecycle(createWorkbench, runtime, { petOptions, nativeDisconnect, petOnly = false } = {}) {
   let window;
   let tray;
   let menu;
@@ -18,19 +33,31 @@ function installDesktopLifecycle(createWorkbench, runtime, { petOptions } = {}) 
   let stopService = false;
   function openWorkbench() {
     if (quitting) return;
-    if (!window || window.isDestroyed()) window = createWorkbench();
+    if (!window || window.isDestroyed()) {
+      window = createWorkbench();
+      const current = window;
+      // Keep an editable modal alive, and ignore a minimize already undone.
+      if (nativeDisconnect) current.on("minimize", async () => {
+        try {
+          const editing = await current.webContents.executeJavaScript(
+            "!!document.querySelector('dialog[open] input,dialog[open] textarea,dialog[open] select,[contenteditable=true]')");
+          if (!editing && nativeDisconnect && !current.isDestroyed() && current.isMinimized()) current.close();
+        } catch { /* A navigating window keeps its normal minimize behavior. */ }
+      });
+    }
     restoreWindow(window);
     return window;
   }
   function quitIfIdle() {
-    if (!tray && !quitting && !pet.timerRunning && !BrowserWindow.getAllWindows().length) app.quit();
+    if (!tray && !quitting && (nativeDisconnect || !pet.timerRunning) && !BrowserWindow.getAllWindows().length) app.quit();
   }
   const pet = createDesktopPet(runtime, {
     ...petOptions, getWorkbench: () => window?.isDestroyed() ? null : window,
     openWorkbench, onTimerFinished: quitIfIdle,
   });
 
-  if (process.platform === "win32") {
+  function installFallbackTray() {
+    if (tray || quitting || process.platform !== "win32") return;
     tray = new Tray(path.join(__dirname, "tray.ico"));
     tray.setToolTip("LingFlow");
     menu = Menu.buildFromTemplate([
@@ -44,6 +71,17 @@ function installDesktopLifecycle(createWorkbench, runtime, { petOptions } = {}) 
     tray.on("click", openWorkbench);
     tray.on("double-click", openWorkbench);
   }
+  if (!nativeDisconnect) installFallbackTray();
+  function command(action) {
+    if (quitting) return;
+    if (action === "background") app.quit();
+    else if (action === "pet") pet.toggle();
+    else if (action === "open") openWorkbench();
+    else if (action === "disconnected") {
+      nativeDisconnect = undefined;
+      installFallbackTray();
+    }
+  }
   app.on("window-all-closed", quitIfIdle);
   app.on("before-quit", (event) => {
     if (stopped) return;
@@ -51,6 +89,10 @@ function installDesktopLifecycle(createWorkbench, runtime, { petOptions } = {}) 
     if (quitting) return;
     quitting = true;
     pet.dispose();
+    if (nativeDisconnect) {
+      app.releaseSingleInstanceLock();
+      nativeDisconnect();
+    }
     Promise.resolve()
       .then(() => stopService && runtime.stopIfOwned ? runtime.stopIfOwned() : runtime.close())
       .catch((error) => console.error("LingFlow 关闭本地服务失败：", error.message))
@@ -61,8 +103,9 @@ function installDesktopLifecycle(createWorkbench, runtime, { petOptions } = {}) 
   });
   app.once("will-quit", () => tray?.destroy());
 
-  openWorkbench();
-  return { tray, menu, pet, openWorkbench };
+  if (petOnly && nativeDisconnect) void pet.show({useDefaultPosition:true});
+  else openWorkbench();
+  return { get tray() { return tray; }, get menu() { return menu; }, pet, openWorkbench, command };
 }
 
-module.exports = { installDesktopLifecycle, restoreWindow };
+module.exports = { installDesktopLifecycle, restoreWindow, desktopStartup };

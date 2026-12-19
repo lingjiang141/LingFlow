@@ -8,7 +8,9 @@ const noticeFields = ["summary"];
 const wakeFields = ["text"];
 const documentFields = ["text"];
 export const historyCollections = ["tasks", "checkJobs", "notices", "wakes", "plans"];
-const archived = new Set(["accepted", "superseded", "abandoned"]);
+// A handed-off ticket can stay in trial for weeks. Its payload remains
+// editable through the normal transaction when it comes back for rework.
+const archived = new Set(["trial", "accepted", "superseded", "abandoned"]);
 const finished = new Set(["passed", "failed", "stale", "interrupted", "cancelled"]);
 const reference = Symbol("history reference");
 const digest = data => createHash("sha256").update(data).digest("hex");

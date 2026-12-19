@@ -46,6 +46,47 @@ function deliver(f, taskId) {
   } });
 }
 
+test("supplementing admitted reads pins just the newly declared, reviewed delivery in isolated red", async t => {
+  const f = await fixture(t, "AssertionError", { initialFiles: { [read]: "module.exports = 1;" } });
+  const task = id => f.store.read().tasks.find(row => row.id === id);
+  const writer = task(f.taskId);
+  f.put(localTest, "require('node:assert/strict').equal(require('../implementation.cjs'), 'new');");
+  assert.equal((await f.run("red")).state, "passed");
+  f.put(source, "module.exports = 'new';");
+  for (const stage of ["green", "full"]) assert.equal((await f.run(stage)).state, "passed");
+  deliver(f, writer.id);
+  const before = task(writer.id).reports.at(-1);
+  const recipes = checks(peerTest, read);
+  recipes[0].redMode = "auto-revert";
+  const { tasks: [{ taskId }] } = f.call("Lead", "dispatchPlan", { requirementId: writer.requirementId, sources, tickets: [{
+    key: "READER", developerId: writer.developerId, title: "补齐依赖", description: "核对隔离交接", risk: "high",
+    riskReason: "跨票依赖", writes: [read, peerTest], reads: [localTest],
+    verification: { acceptance: [{ id: "AC1", text: "前票行为" }], testWrites: [peerTest], checks: recipes },
+  }] });
+  heartbeat(f);
+  const original = task(taskId).sharedInputs;
+  assert.deepEqual(original.map(input => input.file), [localTest]);
+  const args = { taskId, reason: "补齐上游源码" };
+  f.call("Dev", "yieldForSchedule", args);
+  const revise = () => f.call("Lead", "reviseSchedule", { ...args, reads: [localTest, source] });
+  f.put(source, "module.exports = 'unreviewed';");
+  assert.throws(revise, /共享输入/);
+  assert.deepEqual(task(taskId).sharedInputs, original);
+  f.put(source, "module.exports = 'new';");
+  const revised = revise();
+  assert.deepEqual(revised.addedSharedInputs, [source]);
+  assert.deepEqual(task(taskId).sharedInputs, [...original,
+    { file: source, taskId: writer.id, reportId: before.id, sha256: fileSha256(f.root, source) }]);
+  assert.equal(task(taskId).state, "paused");
+  f.call("Lead", "resumeTask", args);
+  heartbeat(f);
+  f.put(peerTest, "const assert=require('node:assert/strict'); if(require('../implementation.cjs')!=='new')process.exit(0); assert.equal(require('../shared.cjs'), 2);");
+  const red = await f.run("red", false, "Dev", taskId);
+  assert.equal(red.state, "passed", red.error);
+  assert.equal(red.receipt.redProofDiagnostics.redObservedImplementation[source], fileSha256(f.root, source));
+  assert.deepEqual(task(writer.id).reports.at(-1), before);
+});
+
 async function verifyPeerReadRecovery(t, redReads) {
   const originalChecks = checks(localTest, source);
   for (const check of originalChecks) if (check.stage === "full" || redReads) check.inputs.push(read);

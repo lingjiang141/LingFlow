@@ -5,17 +5,22 @@ const { mkdirSync, readFileSync, writeFileSync } = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const assert = require("node:assert/strict");
-const { installDesktopLifecycle } = require("./lifecycle.cjs");
+const { installDesktopLifecycle, desktopStartup } = require("./lifecycle.cjs");
 const root = process.env.LINGFLOW_TRAY_EXIT_SMOKE_DIR;
 if (!root) throw Error("Use scripts/tray-exit-smoke.mjs");
 app.setPath("userData", path.join(root, "profile"));
+const native = process.argv.includes("--native");
+const beforeStart = native && desktopStartup();
 app.whenReady().then(async () => {
   const { ensureService, requestJson } = await import(pathToFileURL(path.join(__dirname, "../src/instance.mjs")));
   const dataDir = path.join(root, "data");
-  const runtime = await ensureService({ dataDir, owner: "desktop" });
+  const runtime = await ensureService({ dataDir, owner: "desktop", beforeStart });
   assert.equal(runtime.owner, "desktop");
   const directory = path.join(root, "pet"), timed = process.argv.includes("--timer-test");
-  const background = process.argv.includes("--background-test");
+  const background = native || process.argv.includes("--background-test");
+  let instance;
+  const nativeDisconnect = native && await runtime.connectDesktop(action => instance.command(action));
+  if (native) assert.equal(typeof nativeDisconnect, "function", "Build the native tray first and run with Windows Explorer");
   const preferences = path.join(directory, "pet.json");
   if (timed) {
     process.env.LINGFLOW_PET_SMOKE_DIR = root;
@@ -23,11 +28,11 @@ app.whenReady().then(async () => {
     writeFileSync(preferences, JSON.stringify({ pomodoro: { visible: true, status: "running", targetEndAt: Date.now() + 1500 } }));
   }
   let loaded;
-  const lifecycle = installDesktopLifecycle(() => {
+  const lifecycle = instance = installDesktopLifecycle(() => {
     const window = new BrowserWindow({ show: false });
     if (background) loaded = window.loadURL(runtime.origin + "/#" + runtime.uiToken);
     return window;
-  }, runtime, { petOptions: { directory } });
+  }, runtime, { nativeDisconnect, petOptions: { directory: native ? path.join(dataDir, "desktop") : directory } });
   async function closeToTray(window) {
     const closed = once(app, "window-all-closed");
     window.close();
@@ -61,6 +66,21 @@ app.whenReady().then(async () => {
     const request = await requestJson(runtime.port, "/api/bridge/request", { token: runtime.bridgeToken, body: { roleId: role.id, sessionId: "background-test", cwd: root } });
     await call("confirmBinding", { requestId: request.json.id });
     await call("enable", { roleId: role.id, enabled: true });
+    if (native) {
+      assert.equal(lifecycle.tray, undefined);
+      const window = lifecycle.openWorkbench();
+      await window.webContents.executeJavaScript("document.getElementById('fields').innerHTML='<textarea>draft</textarea>'; document.getElementById('modal').showModal()");
+      window.minimize();
+      await new Promise(resolve => setTimeout(resolve, 350));
+      assert.equal(await window.webContents.executeJavaScript("document.querySelector('#fields textarea').value"), "draft");
+      window.restore();
+      await window.webContents.executeJavaScript("document.getElementById('modal').close()");
+      app.once("will-quit", () => writeFileSync(path.join(root, "background.json"), JSON.stringify({
+        pid: runtime.pid, roleId: role.id, windows: BrowserWindow.getAllWindows().length,
+      })));
+      window.minimize();
+      return;
+    }
     async function verifyReopen(lastWindow, open) {
       await closeToTray(lastWindow);
       open();

@@ -78,6 +78,7 @@ export async function probeInstance(port, { token, timeoutMs = 900 } = {}) {
       port,
       authorized: json.authorized === true,
       pid: json.pid ?? null,
+      ...(json.trayActive && { trayActive: true }),
       startedAt: json.startedAt ?? null,
       version: json.version ?? null,
     };
@@ -152,11 +153,53 @@ async function stopRegistered(record) {
   }
 }
 
+// Only the confirmed desktop may subscribe to tray commands. Keep the private
+// service key in this process, never in a renderer, command line or URL.
+function connectDesktop(port, key, onCommand) {
+  return new Promise(resolve => {
+    let connected = false, closed = false;
+    const request = http.request({ host: "127.0.0.1", port, path: "/api/service/desktop",
+      method:"POST", agent:false, headers:{ Authorization:"Bearer " + key, "Content-Length":0 } });
+    const deadline = setTimeout(() => request.destroy(), 5000);
+    function disconnect() {
+      if (closed) return;
+      closed = true;
+      clearTimeout(deadline);
+      if (connected) onCommand("disconnected");
+      else resolve(null);
+    }
+    request.on("error", disconnect);
+    request.on("close", disconnect);
+    request.on("response", response => {
+      if (response.statusCode !== 200) { response.resume(); disconnect(); return; }
+      let buffer = "";
+      response.setEncoding("utf8");
+      response.on("error", disconnect);
+      response.on("data", data => {
+        buffer += data;
+        let end;
+        while (!closed && (end = buffer.indexOf("\n")) !== -1) {
+          const action = buffer.slice(0,end);
+          buffer = buffer.slice(end + 1);
+          if (!connected && action === "ready") {
+            connected = true;
+            clearTimeout(deadline);
+            resolve(() => { closed = true; request.destroy(); });
+          } else if (connected && ["open","pet","background"].includes(action)) onCommand(action);
+        }
+      });
+    });
+    request.end();
+  });
+}
+
 function handle(config, dataDir, port, probe, owner) {
   const managed = registration(dataDir, port, probe);
   const owned = managed?.owner === owner;
   return {
     mode: owned ? "owned" : "external",
+    ...(managed && owner === "desktop" && process.platform === "win32" &&
+      { connectDesktop: onCommand => connectDesktop(port, managed.key, onCommand) }),
     origin: "http://127.0.0.1:" + port,
     port,
     uiToken: config.uiToken,
@@ -189,6 +232,7 @@ export async function ensureService({
   port,
   timeoutMs = 30000,
   owner = "panel",
+  beforeStart,
 } = {}) {
   const config = readConfig(dataDir);
   const targetPort = port ?? config.port;
@@ -202,6 +246,11 @@ export async function ensureService({
         targetPort +
         " 上的 LingFlow 服务是旧版本（没有侧边栏令牌）。请先退出正在运行的 LingFlow 独立窗口或结束该服务，再重试。",
     );
+  if (beforeStart) {
+    await beforeStart;
+    // A panel may have started the shared service during desktop initialization.
+    return ensureService({ dataDir, port: targetPort, timeoutMs, owner });
+  }
   const child = spawnService(dataDir, targetPort, owner);
   let spawnError;
   child.once("error", error => { spawnError = error; });

@@ -12,6 +12,7 @@ export function rememberFileVersions(project, entries, branch, head, legacyVersi
 
 export function attachFileOwnership(git, project, task, peers, legacyVersions) {
   const protectedInputs = [...git.protectedPaths, ...(task.verification?.checks ?? []).flatMap(check => check.requiredArtifacts ?? [])];
+  git.protectedInputs = protectedInputs;
   const owners = new Map();
   git.fileOwners = file => {
     if (!owners.has(file)) owners.set(file, peers.filter(peer => coversPath(peer.writes, file) &&

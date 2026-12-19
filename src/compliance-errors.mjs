@@ -1,7 +1,7 @@
 import { requiredArguments, textLengthLimit } from './command-arguments.mjs';
 import { requiresRiskReview } from './review-contract.mjs';
 
-const reads = new Set(['guide','list','governance','context','inbox','messages','operation','schema','inspect','diagnoseTask','describeDrift','deliveryEvidence','checkEvidence','checkStatus','inspectPlan','roundAcceptance','scopePreview','previewPlan','cacheDiagnostics','buildCache']);
+const reads = new Set(['guide','list','governance','context','inbox','messages','operation','schema','inspect','diagnoseTask','describeDrift','deliveryEvidence','checkEvidence','checkStatus','inspectPlan','roundAcceptance','scopePreview','previewPlan','cacheDiagnostics','buildCache','knowledge']);
 export const writeCommands = Object.keys(requiredArguments).filter(name => !reads.has(name));
 export function operationIdIssue(command, id, { force = false } = {}) {
   if (!force && !writeCommands.includes(command)) return null;

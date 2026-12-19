@@ -20,6 +20,64 @@
 
 后续提交覆盖已验证票的写集时，如果原分支历史能完整重建原交付，且写集工作树与当前提交一致，主控仍可核对原交付并记录用户验收。`diagnoseTask` 显示 `historicalCommit`，证据查询和验收回执显示 `deliveryCommit`。差异取自该提交，历史检查回执对应原交付时的输入。缺少等价提交、回执失效或写集有未提交变化时，须先处理诊断给出的阻碍。
 
+## 测试模式
+
+工作台开关按项目保存，缺省为关。只有用户工作台能切换。主控用 `approve` 登记需求时确定本轮模式。`list.requirements` 中 `testMode: true` 表示测试轮，缺省沿用默认规则。开关不改旧需求、已有票、分组、在途检查、角色或提示词配置。关闭后原测试轮仍可继续派发、补票和验收。该模式直接作用于项目工作区，文件登记由 LingFlow 协调，不能阻止外部程序直接写磁盘。
+
+### 按需登记文件
+
+1. 沿用 spec 与垂直切片。主控写明 AC、已知实现入口、关键读集、依赖、共享资源和原风险策略要求的探针或审查。小修复可以继续填写原固定读写集。
+2. 对不容易一次找齐文件的票，主控可在 `lingflow-contract` 加 `"scopePolicy":{"allow":["src/exams","tests/exams"],"deny":["src/exams/auth.ts"]}`。也可以一次调用 `setScopeModule` 保存本项目模块，参数为 `{requirementId,name,allow,deny}`，同名更新带 `expectedVersion`。后续票用 `"scopePolicy":{"module":"考试"}` 引用。用 `knowledge` 查模块版本。模块目录不独占，授权快照随票冻结，以后修改模块不影响原票。
+3. 仍须指定至少一个具体写入入口。若由开发定位测试文件，票面填 `developerChecks: true`，可以先填 `requiredTestWrites: []`。用 `saveTicket`、`planIntake` 保存和登记，再用 `schema` 生成 `dispatchPlan` 参数，核对解析后的授权和探针再派发。
+4. 开发读 `inbox` 的本票 `scopeGuide` 和 `evidenceProgress`。测试文件已在写集且下一步是 `registerChecks` 时直接登记检查，无需空登记。若 `scopePending` 为真或有文件要补，保持原文件不动，只读定位后调用 `registerScope`。只填新增路径，`testWrites` 自动并入写集。例如
+
+   ```json
+   {"taskId":"<原票ID>","reason":"定位到列表过滤函数与回归测试","writes":["src/exams/visible.ts"],"reads":["tests/exams/rows.ts"],"testWrites":["tests/exams/list.test.ts"]}
+   ```
+
+5. `applied` 后用 `registerChecks` 登记真实的红、绿和完整检查，再开始测试与实现。检查冻结后，先收口在途作业，再用 `writes` 申请追加实现文件，或用 `regressionWrites` 追加已有回归测试。预授权内干净已跟踪的文件，以及可由已核实交付证明当前字节的未提交文件，可自动承接。授权外、受保护路径、链接、归属不明或必须改变检查口径时，按原票请主控处理。`waiting` 时尚未授权，收到占用变化通知后用新 `operationId` 重试。新增回归测试会加入完整检查的输入，开发须确认命令确实执行这些测试。
+6. 同轮顺序修改同一文件时保留真实前置。遇到 `verified-history` 可继续使用已核实的交付链。补票需先写入暂停票读取的文件时，主控可用 `suspendReads` 仅向该补票临时让出读取。详见[调度阻塞与恢复](r38-scheduling.md)。
+
+### 在答复中批准文件
+
+测试轮中，预授权内无需裁决的新增文件由责任开发直接申请。需要主控选方案时，可在 `question` 带上本阶段所需的具体路径。仅在文字提到本票已声明且能唯一定位的只读文件时，系统也可提示候选。主控在 `inbox.scopeGuide.active` 查看待处理问题，核对 `scopeCheck` 预检信息，若决定采纳可在 `approvalAction` 中填写答复并选择实际批准的文件。以下两段分别是冻结检查后开发的问题和主控的答复参数。
+
+```json
+{"taskId":"<原票ID>","text":"提交后需要同步刷新列表，是否一起调整页面和旧断言？","scopeRequest":{"writes":["src/exams/view.ts"],"regressionWrites":["tests/exams/old.test.ts"]}}
+```
+
+```json
+{"taskId":"<原票ID>","questionId":"<问题ID>","text":"同步刷新并更新旧断言。","approveScope":{"writes":["src/exams/view.ts"],"regressionWrites":["tests/exams/old.test.ts"]}}
+```
+
+批准时重新核验当前阶段、预授权、文件占用、原交付及实际字节。成功后答复与登记一起入库，回执中有 `scopeGrant`。失败则两者均不生效，可仅答复方案或按原因重新处理。预检和文字均不授权。开发按最新写集及 `invalidatedChecks` 补验，已登记的文件不再申请。看到 `isolatedRed` 时正常执行 `check`，平台自动用核实过的交付副本取红，保留当前工作树。
+
+### 可选的接口协作
+
+测试轮登记计划、生成派单参数和预览派发时，`warnings` 中的 `interface-fields-unchecked` 列出可能共用接口的提供票与消费票。提示依据票面前置、文件和已发布的契约生成。主控核对实际请求链，再决定是否发布字段约定。提示不自动添加依赖，也不阻塞派发。
+
+前后端按同一接口开发时，主控在 `planIntake` 后、派发前用 `publishContract` 发布约定。可用 `fieldChecks.provides` 和 `fieldChecks.requires` 按方法、路径和可选场景比对响应字段。提交结果和刷新查询分别声明，具体格式见 `schema {command:"publishContract"}`。下面是简版契约。
+
+```json
+{"requirementId":"<需求ID>","key":"scores","provider":"R1-01","consumers":["R1-02"],"integration":"R1-03","definition":"GET /scores 返回当前学生成绩数组，无记录返回 []。"}
+```
+
+提供票和消费票仍遵守原有依赖、资源和实际文件冲突。各方责任开发先用 `knowledge {taskId}` 阅读，再用 `ackContract {taskId,key,version}` 确认。主控修订须携带 `expectedVersion`，收口在途检查并先处理已提交的候选。受影响的票须重新确认和验证。
+
+联调票的 `after` 直接以 `verified` 依赖各方，至少一项 `full` 的 `inputs` 或 `requiredArtifacts` 同时覆盖各方实现或构建产物。模拟响应可用于并行开发。最终验收要求联合验证和有效交付回执。程序核对版本、依赖、输入和证据，主控仍须检查断言是否实际走通用户流程。
+
+### 跨窗口的项目经验
+
+本项目成员可用 `remember {taskId,title,lesson,tags}` 记录适用场景、走通的办法和例外。主控核对来源票交付后用 `reviewLesson {taskId,id,status:"verified",evidence}` 确认，过时改为 `retired`。仅经确认且原交付仍匹配的经验进入精简上下文。换主控后可用 `knowledge {query}` 检索，关闭模式后查询旧测试轮要带原 `requirementId`。成员按原票 `taskId` 查询。经验只作参考，不授予新权限，请勿写入令牌或隐私数据。
+
+主控在 `summarize`、`roundAcceptance`、`closeRound` 的 `pendingLessons` 查看已交付票的待核实经验。单票汇总先看本票，整轮就绪后看本轮总数和最近五条。用 `detailAction` 查原文，再核实证据并补齐 `reviewLesson` 的 `status` 和 `evidence`。暂不处理不影响验收。
+
+### 如何看效果对比
+
+工作台按项目和票所属模式累计统计，排除只读、已释放、已放弃和已替代的票。耗时等指标采用已汇总或已验收的实施票。每项独立列出样本数，缺失数据不计零。并发占比用不同开发从首次投递至交付之间的时间重叠估算，含暂停和等待。主控介入统计有记录的管理操作。人工扩写与自动登记按操作次数累计。观察返工和失效证据，结合票规模与人员差异评估收益。
+
+范围登记单独统计，包含进行中的实施票。从升级后开始记录责任开发发出的登记、失败、失败后换编号重试和等待释放，按操作编号去重。失败只记录类别，等待释放单列。人工接管统计主控实际修订范围、确认归属、手工对齐取红和临时让读，答复中由平台批准的文件计入自动登记。历史无样本时显示未测，升级后才有观测的旧票只反映部分过程。
+
 ## 活规格与冻结票面
 
 票在飞时，主控可以及时更新 `spec.md`。新计划必须在文档头部写 `Version: vN` 或 `Version: N`，并包含 `## 变更记录`。修订时递增版本并追加一行。协调事项可随时更新到 `planned-attempts.md`。

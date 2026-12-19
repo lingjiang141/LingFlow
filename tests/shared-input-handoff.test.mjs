@@ -4,7 +4,7 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { fixture, reviewedDimensions } from "./helpers/evidence-fixture.mjs";
 import { gitState } from "../src/quality.mjs";
-import { sharedReadHandoff } from "../src/shared-inputs.mjs";
+import { sharedReadHandoff, sharedInputReview } from "../src/shared-inputs.mjs";
 import { fileSha256 } from "../src/files.mjs";
 import { prepareRedSnapshot } from "../src/red-snapshot.mjs";
 
@@ -12,6 +12,20 @@ const shared = "implementation.cjs";
 const delivered = "module.exports = 'new';\r\n";
 const dimensions = Object.fromEntries(["requirements", "implementation", "system"].map(axis =>
   [axis, { state: "pass", evidence: "已验证共享实现", checkIds: ["full"] }]));
+
+test("preparation diagnostics identify unshared source siblings from the matching delivery only", () => {
+  const receipt = { file: "route.ts", taskId: "upstream", reportId: "reviewed", sha256: "a".repeat(64) };
+  const files = ["route.ts", "db.ts", "db.test.ts"].map(file => ({ file }));
+  const peer = { id: "upstream", projectId: "p", writes: files.map(item => item.file),
+    verification: { testWrites: ["db.test.ts"] }, reports: [{ id: "reviewed", manifest: { files } }] };
+  const task = { projectId: "p", writes: ["web.ts"], sharedInputs: [receipt] };
+  const job = { redSnapshot: { sharedInputs: [{ file: receipt.file, sha256: receipt.sha256 }] },
+    receipt: { redProofDiagnostics: { verdict: "preparation-failed" } } };
+  assert.deepEqual(sharedInputReview({ tasks: [peer] }, task, job).unsharedSources, ["db.ts"]);
+  assert.equal(task.sharedInputs.length, 1);
+  job.redSnapshot.sharedInputs[0].sha256 = "b".repeat(64);
+  assert.equal(sharedInputReview({ tasks: [peer] }, task, job), undefined);
+});
 
 test("a persisted pendingCommit wait resumes on heartbeat and the whole round reaches user trial on the original Git head", async t => {
   const f = await fixture(t, "AssertionError", { risk: "medium", externalDirty: { "tmp-validate.js": "// unrelated\n" } });

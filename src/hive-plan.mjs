@@ -32,6 +32,21 @@ export function splitHiveTickets(document) {
     .filter((text) => ticketId.test(text)).map((text) => ({ ...document, text }));
 }
 
+function prerequisiteKeys(line = "") {
+  const keys = text => [...new Set(text.match(/[A-Z][\w]*-\d+/g))].filter(key => !/^AC-?\d+$/.test(key));
+  let depth = 0, outside = "";
+  for (const char of line) {
+    if (char === "(" || char === "（") {
+      if (!depth) outside += " ";
+      depth++;
+    } else if (depth && (char === ")" || char === "）")) depth--;
+    else if (!depth) outside += char;
+  }
+  // Preserve a list that is itself parenthesized, or an unfinished line.
+  const explicit = keys(outside);
+  return depth || !explicit.length ? keys(line) : explicit;
+}
+
 export function parseHiveTicket(document, { exists = () => false } = {}) {
   const match = ticketId.exec(document.text);
   if (!match) return null;
@@ -70,7 +85,7 @@ export function parseHiveTicket(document, { exists = () => false } = {}) {
   const reads = normalize(readRefs.filter(filePath));
   const unresolvedReads = readRefs.filter((ref) => !filePath(ref));
   const prerequisites = ownership.split("\n").find((line) => /^\s*[-*]\s*前置[:：]\s*(?!无)/.test(line) && !/前置[:：]\s*无/.test(line));
-  const after = [...new Set(prerequisites?.match(/[A-Z][\w]*-\d+/g) ?? [])].filter((ticket) => !/^AC-?\d+$/.test(ticket)).map((ticket) => ({ ticket, stage: "verified" }));
+  const after = prerequisiteKeys(prerequisites).map((ticket) => ({ ticket, stage: "verified" }));
   const resourceLine = ownership.split("\n").find(line => /^\s*[-*]\s*共享资源[:：]/.test(line));
   const resources = resourceLine && codeSpans(resourceLine);
   const riskPattern = /(?:等级|风险)(?:\*\*)?[:：]\s*(?:\*\*)?(low|medium|high|低[-–—]中|低|中|高)(?![a-z])/i;

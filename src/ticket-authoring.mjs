@@ -30,7 +30,7 @@ export function saveTicket(state, role, { requirementId, file: rawFile, markdown
   need(typeof markdown === "string" && markdown.trim() && !markdown.includes("\0") && Buffer.byteLength(markdown) <= 128 * 1024,
     "票面须为 128 KiB 以内的非空 UTF-8 Markdown 文本");
 
-  const { key, warnings } = preflightTicketDraft(state, project, { file, text: markdown });
+  const { key, warnings } = preflightTicketDraft(state, project, { file, text: markdown }, requirement);
   // A tracked deletion is user work too. Never restore it via the authoring API.
   need(!readGit(project.root, ["ls-files", "--", `:(icase,literal)${file}`]).trim(), "所选路径已被 Git 跟踪，请为新票选择新文件");
   const parent = destinationDirectory(project.root, file);

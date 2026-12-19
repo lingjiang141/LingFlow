@@ -96,6 +96,22 @@ test("desktop summaries return only selected project cards and preserve complete
   assert.equal(first.checkJobs[0].receipt, undefined);
   assert.ok(Buffer.byteLength(JSON.stringify(first)) < 10000);
   assert.deepEqual(await post("summary", { projectId: "p1", revision: first.revision }), { unchanged: true, revision: first.revision });
+  const compact = await post("summary", { projectId: "p1", compact: true });
+  assert.equal(compact.comparisonAvailable, true);
+  assert.equal(compact.modeComparison, undefined);
+  assert.deepEqual(compact.tasks, first.tasks);
+  assert.ok(compact.revision);
+  assert.deepEqual(await post("summary", { projectId: "p1", compact: true, revision: compact.revision }),
+    { unchanged: true, revision: compact.revision });
+  assert.deepEqual(await post("mode-comparison", { projectId: "p1" }), first.modeComparison);
+  const pet = await post("pet-progress", { projectId: "p1", specKey: "all", compact: true });
+  assert.deepEqual([pet.total, pet.completed, pet.percent], [1, 1, 100]);
+  assert.equal(pet.groups, undefined);
+  assert.deepEqual(await post("pet-progress", { projectId: "p1", specKey: "all", compact: true, revision: pet.revision }),
+    { unchanged: true, revision: pet.revision });
+  const fullPet = await post("pet-progress", { projectId: "p1", specKey: "all", revision: pet.revision });
+  assert.equal(fullPet.groups[0].tickets[0].id, "first");
+  assert.equal(JSON.stringify(fullPet).includes("history"), false);
   const detail = await post("task-detail", { taskId: "first" });
   assert.deepEqual(detail.task.reports, [evidence]);
   assert.deepEqual(detail.checkJobs[0].receipt, evidence);

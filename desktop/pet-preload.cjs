@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("lingflowPet", {
   initialize: () => ipcRenderer.invoke("lingflow-pet:initialize"),
-  snapshot: () => ipcRenderer.invoke("lingflow-pet:snapshot"),
+  snapshot: revision => ipcRenderer.invoke("lingflow-pet:snapshot", revision),
   image: (character, animation) => ipcRenderer.invoke("lingflow-pet:image", character, animation),
   select: selection => ipcRenderer.send("lingflow-pet:pick", selection),
   openTool: (projectId, tool) => ipcRenderer.invoke("lingflow-pet:open-tool", projectId, tool),

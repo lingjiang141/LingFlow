@@ -39,16 +39,26 @@ export class PetAnimator {
   constructor(canvas, api, catalog) {
     this.canvas = canvas; this.api = api; this.catalog = catalog; this.generation = 0;
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) { this.pausedAt = performance.now(); cancelAnimationFrame(this.raf); }
+      if (document.hidden) { this.pausedAt = performance.now(); this.cancelFrame(); }
       else if (this.current) {
         if (this.pausedAt) this.started += performance.now() - this.pausedAt;
         this.pausedAt = null; this.draw(this.generation);
       }
     });
   }
-  async load(character, animation, generation = this.generation) {
+  cancelFrame() {
+    clearTimeout(this.frameTimer);
+    cancelAnimationFrame(this.raf);
+  }
+  async load(character, animation, generation = this.generation, prefetch = false) {
     const result = await this.api.image(character.id, animation.id);
     if (generation !== this.generation) throw Error("Animation request replaced");
+    // Fetch early for slow connections, but retain only compressed bytes
+    // until the current action is nearly finished (two full playbacks).
+    if (prefetch && this.remaining() > 2000) {
+      await new Promise(resolve => { this.resumeDecode = resolve; });
+      if (generation !== this.generation) throw Error("Animation request replaced");
+    }
     const frames = displayFrames(animation, devicePixelRatio || 1);
     const bitmap = await createImageBitmap(new Blob([result.bytes], { type: "image/webp" }), {
       resizeWidth: frames.frameWidth * animation.columns, resizeHeight: frames.frameHeight * animation.rows, resizeQuality: "high",
@@ -67,7 +77,9 @@ export class PetAnimator {
       return;
     }
     const generation = ++this.generation;
-    cancelAnimationFrame(this.raf);
+    this.cancelFrame();
+    this.resumeDecode?.();
+    this.resumeDecode = null;
     this.next?.bitmap.close(); this.next = null;
     this.character = this.catalog.characters.find(character => character.id === characterId);
     this.viewing = viewing;
@@ -88,15 +100,23 @@ export class PetAnimator {
     this.prefetching = generation;
     const character = this.character;
     const target = chooseIdle(character, this.current.animation.id, Math.random, false, this.mood);
-    void this.load(character, target, generation).catch(error => {
+    void this.load(character, target, generation, true).catch(error => {
       if (generation !== this.generation) throw error;
-      return this.load(character, chooseIdle(character, this.current?.animation.id, Math.random, true, this.mood), generation);
+      return this.load(character, chooseIdle(character, this.current?.animation.id, Math.random, true, this.mood), generation, true);
     })
       .then(next => { if (generation !== this.generation) next.bitmap.close(); else this.next = next; }).catch(() => {})
       .finally(() => { if (this.prefetching === generation) this.prefetching = null; });
   }
+  remaining() {
+    const { frameCount, fps } = this.current.animation;
+    return this.started + 2000 * frameCount / fps - performance.now();
+  }
   draw(generation) {
     if (generation !== this.generation || document.hidden) return;
+    if (this.resumeDecode && this.remaining() <= 2000) {
+      this.resumeDecode();
+      this.resumeDecode = null;
+    }
     let position = playbackFrame(this.current.animation, performance.now() - this.started, this.viewing);
     if (position.finished && this.next) {
       this.current.bitmap.close(); this.current = this.next; this.next = null;
@@ -129,6 +149,12 @@ export class PetAnimator {
       this.canvas.dataset.loops = String(position.loops);
       delete this.canvas.dataset.error;
     }
-    this.raf = requestAnimationFrame(() => this.draw(generation));
+    // The bundled animations are 12 fps. Wake just before the next frame
+    // instead of polling on every monitor refresh, even on 144 Hz screens.
+    const duration = 1000 / this.current.animation.fps;
+    const remaining = duration - (performance.now() - this.started) % duration;
+    this.frameTimer = setTimeout(() => {
+      this.raf = requestAnimationFrame(() => this.draw(generation));
+    }, Math.max(0, remaining - 16));
   }
 }

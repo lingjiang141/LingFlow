@@ -1,4 +1,4 @@
-import { cpSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { exportProject, projectRoot } from "./export-project.mjs";
@@ -21,6 +21,12 @@ if (arch.status !== 0 || arch.stdout.trim() !== "x64") throw Error("Electron run
 cpSync(runtime, target, { recursive: true, errorOnExist: true, force: false });
 renameSync(path.join(target, "electron.exe"), path.join(target, "LingFlow.exe"));
 const manifest = exportProject(path.join(target, "resources/app"));
+const { trayBinary } = await import("./build-tray.mjs");
+if (existsSync(trayBinary)) {
+  const dist = path.join(target, "resources/app/dist");
+  mkdirSync(dist, { recursive:true });
+  copyFileSync(trayBinary, path.join(dist, "LingFlowTray.exe"));
+} else console.warn("No native tray built. The portable app will use its Electron tray.");
 writeFileSync(path.join(target, "Start-LingFlow.cmd"), '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE="\r\nstart "" "%~dp0LingFlow.exe" %*\r\n');
 writeFileSync(path.join(target, "README.txt"),
   "LingFlow " + manifest.version + " - Windows x64\r\nExtract the whole folder to a writable location, then run Start-LingFlow.cmd.\r\nDo not copy LingFlow.exe alone. No Node installation is needed for the desktop UI.\r\nDSH integration needs your own DSH installation; CLI setup scripts need Node.js 24+.\r\nDocs, MIT license and third-party notices: resources/app/README.md and THIRD_PARTY_NOTICES.md.\r\nRuntime data defaults to %LOCALAPPDATA%/LingFlow, outside this application directory.\r\n");

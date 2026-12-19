@@ -15,7 +15,9 @@ const env = {
 };
 delete env.ELECTRON_RUN_AS_NODE;
 const exe = path.resolve("node_modules/electron/dist/electron.exe");
-const child = spawn(exe, ["--disable-gpu", path.join("scripts", "visual-main.cjs")], {
+// 与桌面冒烟测试一致，避免被遮挡的隔离窗口停止出帧。
+const flags = ["--disable-features=CalculateNativeWinOcclusion", "--disable-backgrounding-occluded-windows", "--disable-gpu"];
+const child = spawn(exe, [...flags, path.join("scripts", "visual-main.cjs")], {
   env,
   windowsHide: true,
   stdio: ["ignore", "pipe", "pipe"],
@@ -51,7 +53,7 @@ assert.equal(result.themeButton, true, "左上角 Logo 下方缺少主题切换�
 assert.ok(result.dialogSummary, "窗口外观对话框未打开");
 assert.equal(result.dialogSummary.open, true);
 assert.equal(result.dialogSummary.themeCards, 8, "应展示 8 个预设主题");
-assert.ok(result.dialogSummary.hasRange >= 3, "应提供位置与透明度滑块");
+assert.equal(result.dialogSummary.hasRange, 6, "图片位置、图片不透明度、两种通透度和磨砂度均可调");
 assert.ok(result.dialogSummary.assets >= 1, "对话框里应列出已导入素材");
 
 // 背景偏好在刷新后仍然生效
@@ -59,6 +61,39 @@ assert.equal(result.persisted.wallpaper, "1", "刷新后自定义窗口背景未
 assert.equal(result.persisted.hasImage, true, "刷新后背景图未绘制");
 assert.equal(result.persisted.backgroundSize, "cover", "背景图应使用 cover 等比铺满");
 assert.ok(result.persisted.opacity > 0.5, "背景图透明度应大于 0.5");
+assert.deepEqual(result.persisted.glass, { blur: 0, transparency: 39, panelTransparency: 100, autoContrast: true });
+const controls = result.controls;
+assert.deepEqual(controls.endpoints.map(item => item.glass.transparency), [0, 100], "文字衬底滑块应可到达两端");
+for (const { glass, filters } of controls.endpoints) {
+  assert.ok(glass.autoContrast, "滑动到两端应保留自动对比度偏好");
+  assert.deepEqual(filters, ["none", "none"], "完全透明和不透明时工作台和预览均不应保留滤镜");
+}
+assert.notEqual(controls.initial.text, controls.text.text);
+assert.equal(controls.initial.section, controls.text.section, "调节文字衬底不应改变大框");
+assert.notEqual(controls.text.section, controls.panel.section);
+assert.equal(controls.text.text, controls.panel.text, "调节大框不应改变文字衬底");
+assert.equal(controls.initial.image, controls.panel.image, "两种通透度不应改动背景图");
+assert.deepEqual(controls.panel, controls.manual, "切换自动对比度和磨砂度不应改写底色");
+assert.deepEqual(controls.reloaded, { blur: 10, transparency: 23, panelTransparency: 71, autoContrast: false });
+
+const { manual, dark, light, themes, darkFaded, lightFaded, opaque, clearDark, clearLight } = result.readingContrast;
+assert.equal(themes.length, 8);
+for (const { theme, panel, overlay, background, reading } of themes) {
+  assert.deepEqual([panel, overlay, background], ["none", "none", "none"], theme + " 的大框应默认清晰透明");
+  const filter = ["dark", "crimson"].includes(theme) ? "reading-dark" : "reading-light";
+  assert.ok(reading.includes(filter), theme + " 的文字衬底应采用 " + filter);
+}
+for (const sample of [manual, dark, light, darkFaded, lightFaded, opaque, clearDark, clearLight]) {
+  assert.ok(sample.gap[0] >= 245 && sample.gap[1] <= 10, "大框空隙应透出原图 " + JSON.stringify(sample));
+}
+assert.ok(manual.inside[0] > 215 && manual.inside[1] < 20, "手动模式应遵循文字衬底滑块");
+assert.ok(dark.inside[0] < 90 && dark.inside[1] < 20, "暗色主题应只压暗亮处 " + dark.inside);
+assert.ok(light.inside[0] > 240 && light.inside[1] > 175, "浅色主题应只提亮暗处 " + light.inside);
+assert.ok(darkFaded.inside[0] > 175 && darkFaded.inside[0] < manual.inside[0] - 10, "暗色遮罩应随通透度渐隐 " + darkFaded.inside);
+assert.ok(lightFaded.inside[1] > 35 && lightFaded.inside[1] < 90, "浅色遮罩应随通透度渐隐 " + lightFaded.inside);
+assert.deepEqual(opaque.inside, [35, 35], "0% 时两侧均应显示不透明的深色主题衬底 #19212e");
+for (const sample of [clearDark, clearLight])
+  assert.deepEqual(sample.inside, sample.gap, "100% 时衬底下应显示原始背景像素");
 
 // 窗口比例变化不变形
 for (const [label, size] of [["narrow", result.narrow], ["wide", result.wide]]) {

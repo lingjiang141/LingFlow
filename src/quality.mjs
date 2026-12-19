@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { verifyRegisteredFiles } from "./scope-policy.mjs";
+import { readRedDelivery } from "./red-delivery-snapshot.mjs";
 import { classifySourceEdit, frozenSourceBytes, isRecordAppend, sourceFileFingerprint } from "./source-edit.mjs";
 import { planningDiff, readSpecVersion, specImpact, planningDecisionOptions } from "./spec-revision.mjs";
 import { checkShape, invalidPlan, planSchema, unknownFields, violation } from "./plan-schema.mjs";
@@ -146,14 +148,11 @@ export function cumulativeCheck(input, members, root) {
     covers,
     expectedExit: 0,
     ...(input.failureOutput !== undefined && { failureOutput: note(input.failureOutput, "断言失败标记") }),
-    expectedOutput:
-      input.expectedOutput === undefined
-        ? ""
-        : note(input.expectedOutput, "预期输出"),
+    expectedOutput: input.expectedOutput === undefined || input.expectedOutput === "" ? "" : note(input.expectedOutput, "预期输出"),
   };
 }
 
-export function readVerification(input, { root, writes, risk, warnings = [], prefix = "verification", developerChecksPending = false }) {
+export function readVerification(input, { root, writes, risk, warnings = [], prefix = "verification", developerChecksPending = false, scopePending = false }) {
   const issues = [];
   const add = (path, message, expected, remedy, replacement) =>
     issues.push(violation(prefix + path, message, expected, remedy, replacement));
@@ -169,7 +168,7 @@ export function readVerification(input, { root, writes, risk, warnings = [], pre
   const acIds = new Set(acceptance.map((ac) => ac.id));
   if (!acIds.size || acIds.size !== acceptance.length) add(".acceptance","验收条款编号不能为空或重复",["AC-1"],"逐条补齐且去重");
   const testWrites = attempt(".testWrites", ["test/example.test.cjs"],"填写实际要改的测试文件",()=>scopePaths(input.testWrites ?? []),[]);
-  if (!testWrites.length || testWrites.some((file)=>!coversPath(writes,file)))
+  if ((!testWrites.length && !(developerChecksPending && scopePending)) || testWrites.some((file)=>!coversPath(writes,file)))
     add(".testWrites","必须声明写入范围内的行为测试文件",["test/example.test.cjs"],"把必改测试加入 writes 与 testWrites；只读回归文件放入 inputs");
   const entries = attempt(".checks", [checkShape],"提交冻结检查数组",()=>list(input.checks ?? (developerChecksPending ? [] : undefined),"检查方案",20),[]);
   const checks = [], ownershipChecks = [];
@@ -200,8 +199,10 @@ export function readVerification(input, { root, writes, risk, warnings = [], pre
       add(at+".timeoutMs","主控收口检查限低负载短探针：limit="+INDEPENDENT_LIMIT_MS+" actual="+timeoutMs,INDEPENDENT_LIMIT_MS,"将长验证移到开发 full/regression 或累计批次；主控保留短探针",
         { path: prefix+at+".timeoutMs", value: INDEPENDENT_LIMIT_MS });
     const expectedExit = stage==="red" ? (check.expectedExit??1) : 0;
-    const expectedOutput = check?.expectedOutput === undefined ? "" :
-      attempt(at+".expectedOutput","AssertionError: expected behavior","填入对应断言的实际失败标记",()=>note(check.expectedOutput,"预期输出"),"");
+    // A serialized silent-success recipe contains "". Red still requires a nonempty assertion marker below.
+    const expectedOutput = check?.expectedOutput === undefined || check.expectedOutput === "" ? "" :
+      attempt(at+".expectedOutput","AssertionError: expected behavior",stage === "red" ? "填入对应断言的实际失败标记" :
+        "成功时无输出的检查可省略 expectedOutput 或填写空串",()=>note(check.expectedOutput,"预期输出"),"");
     if (stage==="red" && (!Number.isInteger(expectedExit)||expectedExit<1||expectedExit>125||!expectedOutput))
       add(at+".expectedOutput","红阶段须指定预期失败退出码和失败输出",{expectedExit:1,expectedOutput:"AssertionError: expected behavior"},"用同一检查的真实反例，声明退出码和断言失败标记");
     const failureOutput = check?.failureOutput===undefined ? undefined :
@@ -488,16 +489,21 @@ export function projectImplementationBaseline(root, task, nextWrites, previous, 
   const unique = [...new Map(writeSets.map(writes => [JSON.stringify(scopePaths(writes)), writes])).values()];
   const eol = task.baseline.fingerprintEol ?? "raw";
   try {
-    const readEntry = committedImplementationReader(root, [...nextWrites, ...unique.flat()], head, eol, previous.sourceFiles);
+    const committed = committedImplementationReader(root, [...nextWrites, ...unique.flat()], head, eol, previous.sourceFiles);
+    const archived = new Map((previous.deliveries ?? []).map(item => [item.file,item]));
+    const readEntry = file => archived.has(file) ? readRedDelivery(archived.get(file)) : committed(file);
     for (const writes of unique) {
       if (implementationTreeFingerprint({ ...task, writes }, eol, readEntry).sources !== previous.sources) continue;
       const newPaths = nextWrites.filter(file => !coversPath(writes, file));
       const admitted = [task.baseline, ...(task.scheduleHistory ?? []).map(entry => entry.previous?.baseline)]
         .filter(base => base && (base.sourcesHead ?? base.head) === head && base.sources === previous.sources);
       if (admitted.some(base => overlaps(newPaths, [...(base.other ?? []).map(([file]) => file)
-        .filter(file => !confirmedAdditions.includes(file)), ...(base.excludedPeerDirty ?? [])]))) continue;
+        .filter(file => !confirmedAdditions.includes(file)), ...(base.excludedPeerDirty ?? []).filter(file =>
+          !(archived.has(file) || task.testMode && coversPath(task.verification.testWrites,file)) || !confirmedAdditions.includes(file))]))) continue;
       const target = { ...task, writes: nextWrites };
       const result = { head, writes: [...nextWrites], ...implementationTreeFingerprint(target, eol, readEntry),
+        ...(archived.size && { deliveries:previous.deliveries.filter(item => coversPath(nextWrites,item.file)) }),
+        ...(previous.isolatedChecks && { isolatedChecks:previous.isolatedChecks }),
         ...(previous.isolated && { isolated: true }) };
       if (previous.replay) {
         const replay = previous.replay;
@@ -601,14 +607,14 @@ export function gitState(root, task, ignorePatterns) {
   ]));
   let ownershipMetrics;
   let ignoredOutside;
-  let ownershipIgnoreDetails;
+  let ownershipIgnoreDetails, declaredGitIgnored;
   if (filter) {
     const gitVisible = entries(git(gitList));
     const extraIgnored = gitVisible.filter(file => filter.ignores(file) && !coversPath(protectedPaths, file));
     const excluded = new Set(extraIgnored);
     const visible = gitVisible.filter(file => !excluded.has(file));
     const untracked = new Set(visible);
-    const declaredGitIgnored = protectedPaths.length
+    declaredGitIgnored = protectedPaths.length
       ? entries(git(["--literal-pathspecs", ...gitList, "--ignored", "--", ...protectedPaths])) : [];
     for (const file of declaredGitIgnored) untracked.add(file);
     // Historical outside entries can predate the repository's present ignore rules.
@@ -640,7 +646,7 @@ export function gitState(root, task, ignorePatterns) {
       return scopePaths([row.slice(3)])[0];
     });
   return { head, branch, index, indexStamp, indexClean, dirty: files, tracked, shortStatus: dirty.map((row, i) => ({ status: row.slice(0, 2), file: files[i] })),
-    filter, protectedPaths, ignoredOutside, ownershipIgnoreDetails, ownershipMetrics };
+    filter, protectedPaths, ignoredOutside, declaredGitIgnored, ownershipIgnoreDetails, ownershipMetrics };
 }
 
 export function changedFromBaseline(root, base) {
@@ -1159,6 +1165,7 @@ export function assertFingerprintMode(task) {
 }
 
 export function assertScope(root, task, foreignWrites, git = gitState(root, task), protectedPaths = [], plan) {
+  verifyRegisteredFiles(root, task);
   assertFrozenTicket(root, task, git, plan);
   assertFingerprintMode(task);
   const drift = baselineDrift(root, task, git, [...task.writes, ...(task.reads ?? []),

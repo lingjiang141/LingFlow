@@ -195,6 +195,7 @@ export function createCodexAdapter(workflow, { appToolsFactory, pollMs = 2500 } 
     attach,
     command,
     diagnostic: roleId => diagnostics.get(roleId),
+    diagnostics: () => [...diagnostics],
     async withRoleAction(command, roleId, run) {
       if (!["enable", "unbindRole", "archiveRole"].includes(command) || typeof roleId !== "string") return run();
       const roles = await workflow.codexBindings();

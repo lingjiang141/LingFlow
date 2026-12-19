@@ -32,6 +32,8 @@ function dshExcerpt(value, limit) {
 function purpose(notice, task, job, kind, ref, phase) {
   if (notice.silent) return { label: "角色已开启 · 本轮无责任", detail: silentResumeText };
   if (kind === "check-revision-requested") return { label: "检查修订已授权", next: notice.summary, priority: 0 };
+  if (kind === "check-revision-registered") return { label: "检查修订已登记", detail: notice.summary,
+    next: "请主控核对收件箱中的 nextAction 和当前票面后续接。", priority: 0 };
   switch (kind) {
     case "git-drift":
       return { label: "Git 提交漂移 · 提交者未知",

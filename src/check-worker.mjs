@@ -63,13 +63,19 @@ function saveResult(result, output = "") {
       ...(result.phase && { phase: result.phase }),
       inputsIntact, worktreeCleanAfter, verdict,
     };
+    if (verdict === "preparation-failed") {
+      const argv = result.preparation?.steps?.find(step => step.exitCode !== 0 || step.signal || step.timedOut)?.argv;
+      if (argv?.length === 5 && argv.slice(0, 4).join(" ") === "npm run build --workspace")
+        result.redProofDiagnostics.failedWorkspace = argv[4];
+      result.redProofDiagnostics.sharedInputs = (job.redSnapshot.sharedInputs ?? []).map(input => input.file);
+    }
   }
   result = { ...result, startedAt, finishedAt: Date.now() };
   result = { ...result, ...detectEnvironmentFailure(result, output, startedAt, job.check) };
   result = { ...result, ...checkEvidenceFacts(job.check,result,output) };
   if (result.environmentFailure) Object.assign(result, { failureOutputSeen: false, classification: result.environmentFailureReason==='preparation-timeout'?'preparation-timeout':"environment-failed",
     ...(result.environmentFailureReason==='preparation-timeout'?{hint:preparationTimeoutHint,membersCanRetry:false,
-      nextAction:{command:'checkStatus',args:{jobId:job.id},message:'读取重建承接票的完整 dispatchPlan 参数'}}:environmentRetry(job)) });
+      nextAction:{command:'checkStatus',args:{jobId:job.id},message:'读取重建承接票的完整 dispatchPlan 参数'}}:environmentRetry(job, result)) });
   writeFileSync(path.join(directory, "output.txt"), output, "utf8");
   const temporary = path.join(directory, "result.tmp");
   const outputHash = createHash("sha256").update(output, "utf8").digest("hex");
@@ -116,7 +122,7 @@ try {
     executionRoot = snapshot.root;
   }
   const timeoutMs = job.redSnapshot ? Math.max(1, deadline - Date.now()) : job.check.timeoutMs;
-  const preSteps = snapshot?.workspaceBuilds.length ? [...snapshot.workspaceBuilds, ...(job.check.preSteps ?? [])] : job.check.preSteps;
+  const preSteps = snapshot?.workspaceBuilds ?? job.check.preSteps;
   preparation = await prepareCheck(executionRoot, { ...job.check, timeoutMs, preSteps }, snapshot
     ? { env: preparationEnv, preferredNode }
     : { preferredNode, projectId: job.projectId, dataDir: path.dirname(path.dirname(directory)) });

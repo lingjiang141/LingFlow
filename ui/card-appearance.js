@@ -93,6 +93,7 @@ function paintCard(card, roleId) {
   paintImage(ensureLayer(card), image);
   if (color) card.style.backgroundColor = color;
   else card.style.removeProperty("background-color");
+  card.classList.toggle("has-color", Boolean(color));
   card.classList.toggle("has-media", Boolean(image));
 }
 

@@ -11,13 +11,17 @@ npm test
 npm start
 ```
 
+Windows x64 上可在 Visual Studio 的 x64 开发者终端执行 `npm run build:tray`。也可使用 PATH 中的 Zig 或 MinGW GCC，或通过环境变量 `LINGFLOW_TRAY_CC` 指定编译器路径。生成的 `dist/LingFlowTray.exe` 随便携版一起复制，源码包只含 C 源码和构建脚本。缺少编译器时可直接使用 Electron 托盘。原生托盘需要 Windows 资源管理器和本版本的本地桥接。
+
+在交互式 Windows 桌面执行 `node scripts/tray-exit-smoke.mjs --native`，可以用隔离项目验证最小化释放、编辑草稿、桥接进程和成员心跳。去掉 `--native` 可校验 Electron 托盘的回退路径。
+
 若 npm 禁止依赖安装脚本，显式运行 `node node_modules/electron/install.js` 后再启动。Electron 下载需要网络，版本由锁文件固定。成员模型、供应商和登录由所选宿主管理。首次使用创建项目、团队和角色绑定。
 
 源码的 `npm run service` 可只启动本地服务。默认监听 `127.0.0.1:47831`，仅供本机使用，不是公网网站服务。独立窗口、侧边栏与适配器共用同一数据目录，见 [数据说明](data-storage.md)。
 
 ## Windows 安装版和便携版
 
-在 [GitHub Releases](https://github.com/lingjiang141/LingFlow/releases/latest) 的 Assets 中双击下载好的 `LingFlow-<版本>-win-x64-Setup.exe`。安装程序使用当前用户权限，默认把程序放在 `%LOCALAPPDATA%\Programs\LingFlow`，并在开始菜单建立入口。升级时先从托盘完全退出 LingFlow。卸载可在 Windows 的「已安装的应用」中进行，默认运行数据独立保存在 `%LOCALAPPDATA%\LingFlow`。
+v0.5.0 发布 Windows x64 便携版。需要历史安装版时，可从 [v0.4.0](https://github.com/lingjiang141/LingFlow/releases/tag/v0.4.0) 下载并双击 `LingFlow-<版本>-win-x64-Setup.exe`。安装程序使用当前用户权限，默认把程序放在 `%LOCALAPPDATA%\Programs\LingFlow`，并在开始菜单建立入口。升级时先从托盘完全退出 LingFlow。卸载可在 Windows 的「已安装的应用」中进行，默认运行数据独立保存在 `%LOCALAPPDATA%\LingFlow`。
 
 从 [GitHub Releases](https://github.com/lingjiang141/LingFlow/releases/latest) 的 Assets 中下载名称带 `win-x64` 的 ZIP。页面中的 `Source code (zip)` 和仓库绿色“代码 → 下载 ZIP”都是源码包。
 
@@ -52,9 +56,10 @@ node scripts/register-dsh.mjs --profile "D:\YourDSHProfile\cordis.patch.yml" --a
 
 ```powershell
 npm ci
+npm run build:tray
 node scripts/export-project.mjs E:\Releases\LingFlow-source
 node scripts/build-portable.mjs E:\Releases\LingFlow-win-x64
-npm run build:installer -- E:\Releases\LingFlow-win-x64 E:\Releases\LingFlow-0.4.0-win-x64-Setup.exe
+npm run build:installer -- E:\Releases\LingFlow-win-x64 E:\Releases\LingFlow-0.5.0-win-x64-Setup.exe
 ```
 
 目标必须是源码外的新目录，脚本拒绝覆盖。导出只包含明确允许的产品代码、测试、技能、通用文档与第三方声明；排除 `.git`、依赖、真实数据、`.validation`、自定义背景与本机诊断文档。`RELEASE-MANIFEST.json` 列出源码文件、大小和 SHA-256。便携构建在 Windows x64 上使用锁定版 Electron，按 `resources/app` 目录方式封装，后台 worker 保持为真实文件。

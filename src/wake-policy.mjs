@@ -59,6 +59,6 @@ export function wakeDelay(unread, role, now, execution = {}) {
   // progress/results share a fixed window anchored to the first unread event.
   const eligible = unread.filter(notice => !notice.suppress && (notice.actionable !== false || notice.silent));
   if (eligible.some(notice => !notice.silent && (!role.seenContextRevision || notice.diagnostic === "stalled-turn" ||
-      /^(dispatch|review|resume|context|answer|patrol-resume|message|question|check-revision-requested):/.test(notice.key)))) return 0;
+      /^(dispatch|review|resume|context|answer|patrol-resume|message|question|check-revision-requested|check-revision-registered):/.test(notice.key)))) return 0;
   return Math.max(0, Math.min(...eligible.map(notice => notice.at)) + ms - now);
 }

@@ -33,7 +33,7 @@ async function capture(name) {
       writeFileSync(path.join(target, name + ".png"), image.toPNG());
       shots.push({ name, size: image.getSize() });
       await wait(140);
-      return;
+      return image;
     } catch (error) {
       // 刚 reload / 改窗口尺寸时合成器偶尔还没出新帧，稍等重试即可。
       lastError = error;
@@ -42,6 +42,55 @@ async function capture(name) {
   }
   screenshotErrors.push(name + ": " + (lastError && lastError.message ? lastError.message : lastError));
   await wait(140);
+}
+
+// 同一张卡跨过黑白分界线，分别采样卡内留白与卡外空隙。只检查最终合成的像素。
+async function sampleReadingContrast(execute) {
+  const points = await execute(`(() => {
+    const { left, right, top } = document.querySelector(".metric-card").getBoundingClientRect();
+    const layer = document.getElementById("window-background");
+    layer.style.backgroundImage = "linear-gradient(90deg, white " + (left + right) / 2 + "px, black 0)";
+    layer.style.opacity = "1";
+    return { left: left + 24, right: right - 24, inside: top + 7, gap: top - 5, width: innerWidth, height: innerHeight };
+  })()`);
+  const samples = {};
+  samples.themes = await execute(`(() => {
+    const appearance = window.__lingflowAppearance;
+    const panel = document.querySelector("#workspace > .section");
+    return appearance.themes.map(theme => {
+      appearance.setTheme(theme);
+      const style = getComputedStyle(panel);
+      return {
+        theme, panel: style.backdropFilter, overlay: getComputedStyle(panel, "::before").backdropFilter,
+        background: style.backgroundImage, reading: getComputedStyle(panel.querySelector(".metric-card")).backdropFilter,
+      };
+    });
+  })()`);
+  for (const [name, theme, transparency, autoContrast = true] of [
+    ["manual", "dark", 90, false], ["dark", "dark", 55], ["light", "white", 55],
+    ["darkFaded", "dark", 90], ["lightFaded", "white", 90],
+    ["opaque", "dark", 0], ["clearDark", "dark", 100], ["clearLight", "white", 100],
+  ]) {
+    await execute(`window.__lingflowAppearance.setTheme("${theme}");
+      window.__lingflowAppearance.setGlass({transparency:${transparency}, autoContrast:${autoContrast}})`);
+    await wait(380);
+    const image = await capture("contrast-" + name);
+    if (!image) throw Error("无法读取文字衬底截图");
+    const { width, height } = image.getSize();
+    const bytes = image.toBitmap();
+    const sample = (x, y) => {
+      const offset = 4 * (Math.floor(y * height / points.height) * width + Math.floor(x * width / points.width));
+      return Math.round((bytes[offset] + bytes[offset + 1] + bytes[offset + 2]) / 3);
+    };
+    samples[name] = {
+      inside: [sample(points.left, points.inside), sample(points.right, points.inside)],
+      gap: [sample(points.left, points.gap), sample(points.right, points.gap)],
+    };
+  }
+  await execute(`window.__lingflowAppearance.setTheme("dark");
+    window.__lingflowAppearance.setWallpaper(window.__lingflowAppearance.wallpaper);
+    window.__lingflowAppearance.setGlass()`);
+  return samples;
 }
 
 // 在渲染进程里用 canvas 生成一张渐变测试图，避免引入任何图片二进制资源。
@@ -195,8 +244,15 @@ else {
       );
       await wait(520);
       await capture("03-wallpaper");
+      const readingContrast = await sampleReadingContrast(execute);
 
-      // 4) 刷新后验证偏好持久化
+      // 4) 模拟旧版保存过默认磨砂和自定义文字通透度的用户。
+      await execute(`(() => {
+        const key = "lingflow.theme.v1";
+        const prefs = JSON.parse(localStorage.getItem(key));
+        prefs.glass = { blur: 10, transparency: 39 };
+        localStorage.setItem(key, JSON.stringify(prefs));
+      })()`);
       window.webContents.reload();
       await new Promise((resolve) => window.webContents.once("did-finish-load", resolve));
       await wait(1100);
@@ -206,6 +262,7 @@ else {
         return {
           theme: document.documentElement.dataset.theme,
           wallpaper: document.documentElement.dataset.wallpaper,
+          glass: window.__lingflowAppearance.glass,
           backgroundSize: style ? style.backgroundSize : "",
           backgroundPosition: style ? style.backgroundPosition : "",
           opacity: style ? Number.parseFloat(style.opacity) : 0,
@@ -227,8 +284,44 @@ else {
           hasRange: dialog.querySelectorAll('input[type="range"]').length,
         } : null;
       })()`);
-      await execute(`document.getElementById("appearance-dialog")?.close()`);
-      await wait(260);
+      const controls = await execute(`(() => {
+        const dialog = document.getElementById("appearance-dialog");
+        const body = dialog.querySelector(".appearance-body");
+        body.scrollTop = body.scrollHeight;
+        const sample = () => ({
+          section: getComputedStyle(document.querySelector(".section")).backgroundColor,
+          text: getComputedStyle(document.querySelector(".metric-card")).backgroundColor,
+          image: getComputedStyle(document.getElementById("window-background")).opacity,
+        });
+        function change(label, value) {
+          const slider = dialog.querySelector('input[aria-label="' + label + '"]');
+          slider.value = String(value);
+          slider.dispatchEvent(new Event("input"));
+        }
+        const initial = sample();
+        const endpoints = [0, 100].map(value => {
+          change("文字衬底通透度", value);
+          return {
+            glass: window.__lingflowAppearance.glass,
+            filters: [".metric-card", ".appearance-preview-panel span"].map(selector =>
+              getComputedStyle(document.querySelector(selector)).backdropFilter),
+          };
+        });
+        change("文字衬底通透度", 23);
+        const text = sample();
+        change("大框通透度", 71);
+        const panel = sample();
+        change("大框磨砂度", 10);
+        dialog.querySelector(".appearance-contrast input").click();
+        return { initial, endpoints, text, panel, manual: sample() };
+      })()`);
+      await execute(`new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))`);
+      await capture("05-reading-controls");
+      window.webContents.reload();
+      await new Promise((resolve) => window.webContents.once("did-finish-load", resolve));
+      controls.reloaded = await execute(`window.__lingflowAppearance.glass`);
+      await execute(`window.__lingflowAppearance.setGlass()`);
+      await wait(500);
 
       // 6) 成员卡背景图 / 底色
       const hasCards = await execute(`!!(window.__lingflowCards && window.__lingflowCards.set)`);
@@ -392,6 +485,21 @@ else {
       const dragStartY = firstBox.nameY;
       const dragEndX = Math.round(thirdBox.right - 18);
       const dragEndY = firstBox.nameY;
+      // sendInputEvent 只负责投递。软件渲染下多次移动可能合帧，先等最后一个坐标到达。
+      await execute(`window.lastDragMove = new Promise(resolve => {
+        const moved = event => {
+          if (Math.abs(event.clientX - ${dragEndX}) <= 1) {
+            window.removeEventListener("pointermove", moved);
+            clearTimeout(timeout);
+            resolve(true);
+          }
+        };
+        const timeout = setTimeout(() => {
+          window.removeEventListener("pointermove", moved);
+          resolve(false);
+        }, 3000);
+        window.addEventListener("pointermove", moved);
+      }); void 0`);
       window.webContents.sendInputEvent({ type: "mouseDown", x: dragStartX, y: dragStartY, button: "left", clickCount: 1 });
       await wait(320);
       for (let step = 1; step <= 4; step += 1) {
@@ -400,6 +508,7 @@ else {
         window.webContents.sendInputEvent({ type: "mouseMove", x: mx, y: my, modifiers: ["leftButtonDown"] });
         await wait(50);
       }
+      if (!await execute("window.lastDragMove")) throw Error("拖动终点未送达");
       const duringRoleDrag = await execute(`({
         bodyReordering: document.body.classList.contains("is-reordering-roles"),
         draggingCount: document.querySelectorAll("#roles article.role.is-dragging").length,
@@ -469,6 +578,8 @@ else {
             screenshotErrors,
             consoleErrors,
             assetCount: windowAsset ? 1 : 0,
+            readingContrast,
+            controls,
             persisted,
             dialogSummary,
             narrow,

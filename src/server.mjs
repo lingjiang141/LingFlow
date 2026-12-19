@@ -63,7 +63,7 @@ export async function startServer({
   uiToken = uiToken ?? config.uiToken;
   const startedAt = Date.now();
   const adapterRetries = legacyAdapterRetries();
-  let runtime, codex, closing;
+  let runtime, codex, closing, tray;
   const staticRoot = fileURLToPath(new URL("../ui/", import.meta.url));
   // Imported appearance images are copied into the project folder, so this
   // library owns the bytes and the index; nothing points back to the source file.
@@ -133,9 +133,17 @@ export async function startServer({
             startedAt,
             authorized: authenticated,
             ...(authenticated && { pid: process.pid }),
+            ...(authenticated && tray?.active && { trayActive: true }),
           }),
         );
         return;
+      }
+      if (req.method === "POST" && route === "/api/service/desktop" && serviceControl) {
+        authorize(req, serviceControl.key);
+        const { trayHost } = await import("./tray-host.mjs");
+        if (closing) { res.writeHead(503); res.end(); return; }
+        tray ??= trayHost(dataDir, serviceControl);
+        return await tray.attach(res);
       }
       if (req.method === "POST" && route === "/api/service/stop" && serviceControl) {
         authorize(req, serviceControl.key);
@@ -219,6 +227,14 @@ export async function startServer({
           return issue ? { ...role, codexDeliveryIssue: issue } : role;
         }),
       }));
+      else if (route === "/api/ui/mode-comparison") result = workflow.workbenchComparison(body?.projectId);
+      else if (route === "/api/ui/pet-progress") result = workflow.petProgress(body ?? {});
+      else if (route === "/api/ui/summary" && body?.compact === true) {
+        const snapshot = await workflow.workbenchSummary(body.projectId, {
+          compact: true, revision: body.revision, diagnostics: codex.diagnostics(),
+        });
+        result = snapshot.unchanged ? snapshot : { ...snapshot, codexAvailable: true };
+      }
       else if (route === "/api/ui/summary") {
         const snapshot = await workflow.workbenchSummary(body?.projectId);
         const roles = snapshot.roles.map(role => {
@@ -329,8 +345,10 @@ export async function startServer({
     port: server.address().port,
     startedAt,
     uiToken,
-    close: () => (closing ??= Promise.all([closeHttp(), codex.close()])
-      .then(() => runtime.close())),
+    close: () => {
+      tray?.close();
+      return closing ??= Promise.all([closeHttp(), codex.close()]).then(() => runtime.close());
+    },
   };
 }
 if (
@@ -353,7 +371,7 @@ if (
   }
   const app = await startServer({
     dataDir,
-    serviceControl: key ? { key, stop } : undefined,
+    serviceControl: key ? { key, stop, owner } : undefined,
     port: Number.isInteger(requestedPort) && requestedPort > 0 ? requestedPort : undefined,
   });
   if (key) {

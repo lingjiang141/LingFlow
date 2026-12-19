@@ -702,6 +702,62 @@ $("controller-settings").onclick = () => {
     button("恢复内置", () => { prompt.value = defaultFor(picker.value); }),
   );
 };
+function currentComparison() {
+  return state.modeComparison?.projectId === projectId ? state.modeComparison :
+    state.modeComparisons?.find(entry => entry.projectId === projectId);
+}
+function canCompare() {
+  return state.comparisonAvailable && state.projectId === projectId || Boolean(currentComparison());
+}
+let savingMode = false;
+$("test-mode").onclick = async () => {
+  const project = state.projects.find(p => p.id === projectId);
+  if (!project || savingMode || !canCompare()) return;
+  savingMode = $("test-mode").disabled = true;
+  try {
+    const enabled = project.testMode !== true;
+    await call("setTestMode", { projectId: project.id, enabled });
+    // A poll already in flight may have started before the change was recorded.
+    await polling;
+    await refresh();
+    if (project.id !== projectId || !canCompare()) return;
+    if ((state.projects.find(p => p.id === project.id)?.testMode === true) !== enabled)
+      throw Error("测试模式状态尚未确认，请查看工作台最新显示。");
+    const message = $("mode-notice");
+    message.dataset.projectId = project.id;
+    message.dataset.enabled = String(enabled);
+    setText(message, enabled
+      ? "新需求将使用测试模式，可修改真实项目。已有需求和补票沿用原模式。"
+      : "新需求将使用默认模式。已有需求和补票沿用原模式，先前改动与记录都会保留。");
+    setHidden(message, false);
+  } catch (error) {
+    showError(error);
+  } finally {
+    savingMode = $("test-mode").disabled = false;
+  }
+};
+$("mode-comparison").onclick = async () => {
+  const project = state.projects.find(p => p.id === projectId);
+  if (!project || !canCompare()) return;
+  $("mode-comparison").disabled = true;
+  try {
+    const [{ comparisonPanel }, comparison] = await Promise.all([
+      import("./mode-comparison.js"), currentComparison() ?? api("mode-comparison", { projectId }),
+    ]);
+    if (project.id !== projectId || $("modal").open) return;
+    $("modal-title").textContent = "效果对比 · " + project.name;
+    $("form-error").textContent = "";
+    $("cancel").textContent = "关闭";
+    $("modal-form").onsubmit = event => event.preventDefault();
+    $("modal-form").querySelector("[type=submit]").hidden = true;
+    $("fields").replaceChildren(comparisonPanel(comparison, project));
+    $("modal").showModal();
+  } catch (error) {
+    showError(error);
+  } finally {
+    $("mode-comparison").disabled = false;
+  }
+};
 $("check-settings").onclick = () => {
   $("modal-title").textContent = "后台检查";
   $("form-error").textContent = "";
@@ -817,6 +873,7 @@ function renderDetail({ task, requirement, checkJobs }) {
   const seconds = ms => (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + " 秒";
   const content = [
     `任务：${task.id}`,
+    canCompare() && `所属需求模式：${task.testMode ? "测试模式" : "默认模式"}`,
     `状态：${taskStatus(task)} / 风险：${riskLabels[task.risk] ?? "未标记风险"}`,
     task.sources?.spec?.file && `冻结规格：${task.sources.spec.file} · ${task.sources.spec.digest?.slice(0, 8) ?? "—"}`,
     `版本：${task.revision}`,
@@ -828,6 +885,10 @@ function renderDetail({ task, requirement, checkJobs }) {
     task.ownerSilentForMs > 0 && `成员静默：${Math.floor(task.ownerSilentForMs / 60000)} 分钟 · 最近心跳 ${task.lastHeartbeatAt ? new Date(task.lastHeartbeatAt).toLocaleTimeString() : "未知"} · 回合 ${task.lastTurnState}`,
     task.supersededBy && `后继票：${task.supersededBy}（历史证据保留）`,
     task.releasedScope && `范围已释放：${task.releasedScope.reason}`,
+    task.scopePending && "等待开发登记具体文件范围",
+    task.scopeWait && `文件占用等待：${task.scopeWait.peerId} · ${[...task.scopeWait.reads, ...task.scopeWait.writes].join("、")}`,
+    task.scopePolicy?.allow?.length && `可申请范围（未登记不占用）：${task.scopePolicy.allow.join("、")}`,
+    task.scopePolicy?.deny?.length && `禁止扩写：${task.scopePolicy.deny.join("、")}`,
     `写入范围：${task.writes.join("、")}`,
     `读取范围：${task.reads.join("、")}`,
     task.contextReads?.length && `背景阅读（不锁写入）：${task.contextReads.join("、")}`,
@@ -1318,6 +1379,15 @@ function render() {
   setHidden($("empty"), !!project);
   for (const id of ["workspace", "delete-project", "project-tools", "controller-settings", "check-settings"])
     setHidden($(id), !project);
+  const canSwitch = !!project && canCompare();
+  setHidden($("mode-controls"), !canSwitch);
+  const testMode = project?.testMode === true;
+  if (!canSwitch || $("mode-notice").dataset.projectId !== projectId ||
+      $("mode-notice").dataset.enabled !== String(testMode)) setHidden($("mode-notice"), true);
+  if (canSwitch) {
+    $("test-mode").setAttribute("aria-checked", String(testMode));
+    setText($("test-mode"), testMode ? "测试模式 · 开" : "测试模式 · 关");
+  }
   setText($("project-title"), project?.name ?? "让协作有始有终。");
   setText($("project-path"), project?.root ?? "连接真实会话，从一次明确的需求开始。");
   $("project-path").classList.toggle("is-path", !!project);
@@ -1441,7 +1511,7 @@ function renderBoard() {
   renderRows(taskList, displayedItems.length ? displayedItems : [{ kind: "empty" }],
     ({ kind, item }) => kind === "planned" ? JSON.stringify([kind, item.requirementId, item.key, item.id]) :
       kind === "task" ? "task:" + item.id : "empty",
-    ({ kind, item }) => kind === "task" ? [item.risk, item.ticketKey, item.title, taskStatus(item),
+    ({ kind, item }) => kind === "task" ? [item.risk, item.ticketKey, item.title, item.testMode, taskStatus(item),
       isHistoricalTicket(item), item.waitReason, item.progress] : item, ticketCard);
   const nextFooter = boardItems.length > pageSize ? `${boardItems.length}:${taskPage}` : "";
   if (footerKey !== nextFooter) {
@@ -1548,7 +1618,7 @@ function ticketCard(entry, previous) {
     const card = node("article", undefined, "task is-planned");
     card.dataset.risk = p.risk ?? "none";
     const depsText = p.dependsOn?.length ? `前置：${p.dependsOn.join("、")}` : "";
-    const badgeText = p.requirementClosed ? "该需求已收口 · 未派发" : "已规划 · 待派发";
+    const badgeText = (p.testMode ? "测试模式 · " : "") + (p.requirementClosed ? "该需求已收口 · 未派发" : "已规划 · 待派发");
     card.title = [p.key, p.title, badgeText, depsText].filter(Boolean).join(" · ");
 
     const left = node("div", undefined, "task-main");
@@ -1579,7 +1649,7 @@ function ticketCard(entry, previous) {
     right.append(node("span", undefined, "task-state-text"), node("span", undefined, "risk-badge"));
     card.append(left, right);
   }
-  const status = taskStatus(t);
+  const status = (t.testMode ? "测试模式 · " : "") + taskStatus(t);
   card.title = [t.ticketKey, t.title, status, t.waitReason, t.progress].filter(Boolean).join(" · ");
   card.classList.toggle("is-historical", isHistoricalTicket(t));
   const key = card.querySelector(".task-key");
@@ -1715,7 +1785,7 @@ function refresh() {
   const requested = projectId;
   if (polling) return polling.then(() => requested === projectId && summaryProject !== requested ? refresh() : undefined);
   const revision = summaryProject === requested ? summaryRevision : undefined;
-  polling = api("summary", { projectId: requested, revision }).catch(async error => {
+  polling = api("summary", { projectId: requested, revision, compact: true }).catch(async error => {
     if (error.message !== "未知接口") throw error;
     return { ...await api("snapshot"), legacySnapshot: true };
   }).then(snapshot => {

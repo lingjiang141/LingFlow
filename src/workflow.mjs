@@ -2,16 +2,46 @@ import { createHash, randomUUID } from "node:crypto";
 import { excerpt, handoffLines, handoffRecord } from "../ui/handoff-card.js";
 import { noticeQualitySummary } from "../ui/quality-summary.js";
 import { roundProgress } from "../ui/spec-board.js";
+import { petProgress } from "../ui/pet-model.js";
 import { roundInputBlockers, roundInterventionBlocker } from "./round-acceptance.mjs";
 import { attachFileOwnership, rememberFileVersions } from "./file-ownership.mjs";
-import { rebindSharedInputs, sharedReadHandoff, verifySharedInputs } from "./shared-inputs.mjs";
+import { rebindSharedInputs, sharedInputReview, sharedReadHandoff, supplementalSharedInputs, verifySharedInputs } from "./shared-inputs.mjs";
 import { committedRedReplay, redReplayReceipt } from "./committed-red-replay.mjs";
 import { bindMemberMessage, belongsToTicket, obsoleteMemberNotice, soleMessageRecipient, stopMessageTaskId } from "./member-notices.mjs";
-import { admissionNoticeKind, controllerPassiveNotice, currentCheckRevisionNotice, inspectedEntities, selectWakeNotices, inspectionMetadata, inspectionCommands, roleHasOpenResponsibility, isSilentNotice, resumeText, silentResumeText } from "./controller-notices.mjs";
+import { admissionNoticeKind, controllerPassiveNotice, currentCheckRevisionNotice, isCheckRevisionNotice, inspectedEntities, selectWakeNotices, inspectionMetadata, inspectionCommands, roleHasOpenResponsibility, isSilentNotice, resumeText, silentResumeText } from "./controller-notices.mjs";
 import { operationIdIssue, commandSignature, summaryRequirements, writeSignatures, summarizeExample, testReviewEvidence } from "./compliance-errors.mjs";
 import { currentSharedInputs, dispatchPlan, dispatchReadOnlyTask, materializePlan, planIntake, prepareDependencyEdit, previewPlan, readsFor, retainDependencyReceipts, verificationMode } from "./dispatch-plan.mjs";
 import { saveTicket } from "./ticket-authoring.mjs";
-import { developerEvidencePlan, developerEvidenceProgress, fullCheckStatus } from "./developer-evidence.mjs";
+import { deliveryRedInstruction, developerEvidencePlan, developerEvidenceProgress, fullCheckStatus } from "./developer-evidence.mjs";
+import { needsFileRegistration } from "./scope-policy.mjs";
+import { createRequire } from "node:module";
+import { modeGuide, modeInstructions, recordControllerAction, setScopeModule, usesTestMode } from "./test-mode-policy.mjs";
+import { knowledgeCommand, knowledgeContext, knowledgeGuide, knowledgeSchemas, knowledgeSummary,
+  assertContractCurrent, validateContractPlan, pendingLessonSummary } from "./project-knowledge.mjs";
+import { readSuspensionGuide, readSuspensionRemedy, resumeSuspendedReads, sharedReadBaseline, suspendedRead, suspendReads, suspensionDiagnosis } from "./read-suspension.mjs";
+import { deliveryLookup, historicalDelivery } from "./verified-deliveries.mjs";
+
+// Workflows also run synchronously inside SQLite transactions. Defer these
+// modules until the ticket or the requested view needs them, never based on
+// the current project toggle (older tickets retain their original mode).
+const require = createRequire(import.meta.url);
+const grants = () => require("./scope-grants.mjs");
+const assistance = () => require("./scope-assistance.mjs");
+const modeComparison = (...args) => require("./mode-comparison.mjs").modeComparison(...args);
+
+function workbenchProject(project) {
+  const {checkPolicy, allowedChecks, proposedChecks, foreignFileVersions, lessons, interfaceContracts, scopeModules, ...visible} = project;
+  return { ...visible, ...knowledgeSummary(project) };
+}
+
+// These are the only delivery blockers shown on ticket cards. Owner telemetry,
+// check history and per-notice diagnostics belong to the full ticket view.
+function ticketDeliveryBlocker(task, role) {
+  if (role?.archivedAt && ["queued", "assigned", "rework", "reviewing", "paused", "blocked"].includes(task.state))
+    return { code: "member-archived", reason: "member-archived", roleId: role.id,
+      detail: `原责任成员「${role.name}」已归档，原票等待主控处理。` };
+  return task.state === "accepted" ? null : bridgeToolsBlocker(role);
+}
 
 const terminalRequirementStates = new Set(["accepted", "abandoned", "superseded"]);
 function plannedTicketsView(s, projectId = null) {
@@ -50,10 +80,12 @@ import { bridgeToolsBlocker, recordBridgeTools } from "./bridge-tools.mjs";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 import { assertPaths, coversPath, fileSha256, fingerprint, fingerprintEntries, fingerprintEol, implementationFingerprint, overlaps, scopePaths, sharedInputBytes } from "./files.mjs";
-import { redEvidence, redFailureObservation, redReceiptValid, redSnapshotSpec, redSnapshotValid } from "./red-evidence.mjs";
-import { rebindResult, resumeTask } from "./recovery.mjs";
+import { redEvidence, redFailureObservation, redReceiptValid, redSnapshotSpec, redSnapshotValid, usesDeliveryRed } from "./red-evidence.mjs";
+import { assertRedDeliveryScope } from "./red-delivery-snapshot.mjs";
+import { scheduleDelivery } from "./red-schedule-delivery.mjs";
+import { rebindResult, resumeTask, revokeCheckRevision, runningMemberCheck, sessionWait } from "./recovery.mjs";
 import { freezeRiskItems, reviewRiskItems, summarizeDimensions, summarizeRisk } from "./review-contract.mjs";
-import { ownerStatus, recoveryHint, updateOwnerSilence, recordOwnerHeartbeat, SILENCE_THRESHOLD_MS } from "./owner-status.mjs";
+import { ownerStatus, recoveryHint, needsOwnerUpdate, updateOwnerSilence, recordOwnerHeartbeat, SILENCE_THRESHOLD_MS } from "./owner-status.mjs";
 import { inspectResponse } from "./inspect-response.mjs";
 import { isDshController, malformedResumeKey, malformedResumePrefix, roleWakeJobBlockReason, staleTurnMs, stalledTurnId, turnInProgress, turnStallMs, wakeCoalesceMs, wakeDelay } from "./wake-policy.mjs";
 import { assessDeliveredReads, assertDeliveryProof, assertRoundDeliveryProof, checkContentMatches, checkInput, checkPaths, checkReference, checkWorktreeObservation, currentReceiptInputs, deliveryCheck,
@@ -234,6 +266,20 @@ function waitTimings(task, checkQueueMs, now) {
 }
 const recoveringFingerprint = task => task.state === "waiting_verification" && !task.candidate && task.fingerprintRecovery;
 const terminalDependency = ["ready", "trial", "accepted"];
+const needsScheduling = task => task.state === "queued" || task.state === "waiting_review" ||
+  task.readSuspension || task.scopeWait || task.intervention?.state === "draining" || task.admissionWait?.current;
+const waitingBatch = batch => batch.state === "waiting";
+function idleHeartbeat(s, provider) {
+  // An empty poll can still be a disconnect, a job draining, or a lost
+  // delivery. Only omit the write transaction when nothing can advance.
+  return !s.roles.some(role => role.enabled || role.patrolStatus ||
+      providerOf(role) === provider && role.sessionId && role.bridgePresent !== false) &&
+    !s.tasks.some(task => needsScheduling(task) || needsOwnerUpdate(task)) &&
+    !s.validationBatches.some(waitingBatch) &&
+    !s.wakes.some(wake => activeWake(wake) || wake.state === "failed" && !wake.consumedAt) &&
+    !s.notices.some(notice => !notice.expiredAt && !notice.workConfirmedAt &&
+      (!notice.readAt || typeof notice.actionable !== "boolean"));
+}
 const reviewNotice = task => `review:${task.id}:${task.revision}` + (task.scheduleVersion ? `:${task.scheduleVersion}` : "");
 const interventionPauseReason = "成员已停写，等待主控调整或释放原票";
 const pausedByIntervention = task => task.state === "paused" && task.waitReason === interventionPauseReason && !task.releasedScope;
@@ -291,10 +337,11 @@ function queuedInputRecovery(task, role, wake, now = Date.now()) {
 }
 const recoveryNotice = notice => !notice.silent && (/^(answer|resume):/.test(notice.key) || notice.resumedDispatch === true);
 
-function memberStall(role, now, execution) {
+function memberStall(s, role, now, execution) {
   if (!teamMessageRole(role) || role.archivedAt || providerOf(role) !== "dsh" || !role.enabled || !connected(role, now) ||
       !["running", "idle"].includes(role.state) || role.jobs !== 0) return null;
-  return stalledTurnId(role.observation, now, execution);
+  const turnId = stalledTurnId(role.observation, now, execution);
+  return turnId && runningMemberCheck(s, role.id) ? null : turnId;
 }
 
 function dispatchAvailability(role, now = Date.now(), allowResume = false, recoveryTurn = null) {
@@ -340,7 +387,10 @@ const requireContract = (task) => verify(task.verification || task.readOnly === 
 function scopeConflict(task, peer, peerRole, remedyFor) {
   if (releasedTaskScope(peer)) return;
   const writes = peer.state === "queued" ? peer.retainedWrites : peer.writes;
-  const reads = peer.state === "queued" ? [] : readsFor(peer);
+  // Keep the reader's locks across the fresh heartbeat required by resumeTask.
+  const restoringReads = peer.state === "queued" && peer.resumePending && peer.testMode &&
+    peer.scheduleHistory?.at(-1)?.readSuspension;
+  const reads = peer.state === "queued" && !restoringReads ? [] : readsFor(peer);
   const details = { taskId: peer.id, ...(peer.ticketKey && { ticketKey: peer.ticketKey }), peerRole, peerState: peer.state };
   const peerLabel = `${peer.ticketKey ? peer.ticketKey + " / " : ""}${peer.id}（${peerRole}，state=${peer.state}）`;
   if (peer.projectId === task.projectId) {
@@ -352,6 +402,7 @@ function scopeConflict(task, peer, peerRole, remedyFor) {
       const pairs = [];
       let total = 0;
       for (const file of new Set(left ?? [])) for (const other of new Set(right ?? [])) {
+        if (kind === "write/read" && suspendedRead(peer, task, file)) continue;
         if (!overlaps([file], [other])) continue;
         if (++total <= 8) pairs.push([file, other]);
       }
@@ -372,7 +423,7 @@ function scopeConflict(task, peer, peerRole, remedyFor) {
       };
     }
   }
-  const resource = occupied(peer) && task.resources.find((item) => peer.resources.includes(item));
+  const resource = (occupied(peer) || restoringReads) && task.resources.find((item) => peer.resources.includes(item));
   if (resource) {
     const remedy = remedyFor("resource");
     return { ...details, kind: "resource", resource, remedy, nextAction: remedy,
@@ -757,7 +808,7 @@ export class Workflow {
     const handedOff = new Set(s.wakes.filter(wake => wake.roleId === role.id && wake.sessionId === role.sessionId &&
       activeWake(wake)).flatMap(wake => wake.noticeIds.filter(id => noticeHandoff(wake, id))));
     const unread = s.notices.filter(notice => notice.roleId === role.id && !notice.readAt && !handedOff.has(notice.id));
-    const turnId = memberStall(role, now, this.execution);
+    const turnId = memberStall(s, role, now, this.execution);
     const canSteer = turnId && !this.wakeBlockReason(s, role, now, turnId);
     const notices = selectWakeNotices(s, role, unread).notices.filter(notice => notice.actionable && !(canSteer && recoveryNotice(notice)));
     if (!notices.length) return;
@@ -766,6 +817,7 @@ export class Workflow {
     const turn = role.observation?.turn;
     const openTurn = turn?.startedAt && turnInProgress(role.observation);
     const threshold = staleTurnMs(this.execution);
+    if (reason === "role-running" && (role.jobs > 0 || runningMemberCheck(s, role.id))) reason = "background-jobs";
     const stale = ["role-running", "controller-turn"].includes(reason) && openTurn &&
       now - turn.startedAt >= threshold && waitedMs >= threshold;
     const previous = role.deliveryBlock;
@@ -781,7 +833,7 @@ export class Workflow {
     return block;
   }
   reportMemberStall(s, member, now) {
-    const turnId = memberStall(member, now, this.execution);
+    const turnId = memberStall(s, member, now, this.execution);
     if (!turnId) return;
     const tasks = s.tasks.filter(t => t.assignee === member.id && activeMemberTicket(t));
     const task = tasks.length === 1 ? tasks[0] : null;
@@ -817,7 +869,7 @@ export class Workflow {
     const failed = s.wakes.some(wake => wake.roleId === role.id && wake.state === "failed" && !wake.consumedAt &&
       wake.closeReason === "delivery-loss-limit" && (wake.failedNoticeIds ?? wake.noticeIds).includes(noticeId)) &&
       !s.wakes.some(wake => wake.roleId === role.id && activeWake(wake) && wake.noticeIds.includes(noticeId));
-    const recoveryTurn = recoveryNotice(notice) && memberStall(role, now, this.execution);
+    const recoveryTurn = recoveryNotice(notice) && memberStall(s, role, now, this.execution);
     const queue = { noticeId, since: notice.at, waitedMs: Math.max(0, now - notice.at),
       ...(role.deliveryBlock?.noticeIds.includes(noticeId) && { blockedHeartbeats: role.deliveryBlock.blockedHeartbeats ?? 0 }) };
     const pendingWake = recoveryTurn && s.wakes.findLast(item => item.roleId === role.id && item.sessionId === role.sessionId &&
@@ -879,7 +931,8 @@ export class Workflow {
       ...workbench,
       plannedTickets: plannedTicketsView(s),
       tasks: s.tasks.map(task => ({ ...task, ...this.taskDelivery(s, task), waitTimings: waitTimings(task, checkWait.get(task.id) ?? 0, now) })),
-      projects: projects.map(({ checkPolicy, allowedChecks, proposedChecks, foreignFileVersions, ...project }) => project),
+      projects: projects.map(workbenchProject),
+      modeComparisons: projects.map(project => modeComparison(s, project.id, now, this.store.scopeActivity?.summary(project.id))),
       controllerPolicyDefault: CONTROLLER_POLICY,
       roleIdentityDefaults: ROLE_IDENTITIES,
       notices: s.notices.slice(-100),
@@ -902,32 +955,73 @@ export class Workflow {
       }),
     };
   }
-  workbenchSummary(projectId) {
+  // Revisions are local to one reader, so a restart or a different database
+  // cannot validate a token issued for another snapshot with the same number.
+  #readerId = randomUUID();
+  #viewRevision(...key) {
+    const revision = this.store.businessRevision?.();
+    if (revision == null) return undefined;
+    return createHash("sha256").update(JSON.stringify([this.#readerId, revision, ...key])).digest("hex");
+  }
+  workbenchComparison(projectId) {
+    const s = this.store.view();
+    find(s.projects, projectId);
+    return modeComparison(s, projectId, Date.now(), this.store.scopeActivity?.summary(projectId));
+  }
+  petProgress({ projectId, specKey, compact = false, revision: previous } = {}) {
+    // No counters or labels shown by the pet depend on heartbeat telemetry.
+    const revision = this.#viewRevision("pet", projectId, specKey, compact);
+    if (revision && previous === revision) return { unchanged: true, revision };
+    const s = this.store.view();
+    const project = s.projects.find(item => item.id === projectId) ?? s.projects[0];
+    const snapshot = { projects: s.projects, tasks: s.tasks,
+      roles: compact ? undefined : s.roles.filter(role => role.projectId === project?.id),
+      plannedTickets: compact ? s.plannedTickets : plannedTicketsView(s, project?.id) };
+    return { ...petProgress(snapshot, { projectId, specKey }, { compact }), revision };
+  }
+  workbenchSummary(projectId, { compact = false, revision: previous, diagnostics } = {}) {
     const s = this.store.view(), now = Date.now();
-    const projects = s.projects.map(({ checkPolicy, allowedChecks, proposedChecks, foreignFileVersions, ...project }) => project);
-    const project = projects.find(item => item.id === projectId) ?? projects[0];
+    const project = s.projects.find(item => item.id === projectId) ?? s.projects[0];
     const roles = s.roles.filter(role => role.projectId === project?.id);
+    const issues = diagnostics && new Map(diagnostics);
+    // Role availability can change on telemetry-only writes, adapter errors
+    // or simply crossing a deadline. Always recompute it inside this snapshot.
+    const cards = roles.map(role => {
+      const { observation, connectedAt, ownerIdleSince, queueIdle, pendingInputIds, deliveryBlock: storedBlock, ...visible } = role;
+      const diagnostic = role.enabled ? this.deliveryDiagnostic(s, role) : null;
+      // Observation times and elapsed wait counters change on every poll.
+      const deliveryDiagnostic = compact && diagnostic ? {
+        reason: diagnostic.reason, detail: diagnostic.detail, nextAction: diagnostic.nextAction,
+      } : diagnostic;
+      const issue = role.provider === "codex" && issues?.get(role.id);
+      return { ...visible, isPrimary: controller(s, role.projectId)?.id === role.id,
+        connected: connected(role, now), ...pendingInputStatus(role), resumeStatus: this.resumeStatus(s, role),
+        deliveryDiagnostic, ...(issue && { codexDeliveryIssue: issue }) };
+    });
+    const revision = compact && this.#viewRevision("summary", project?.id, cards);
+    if (revision && previous === revision) return { unchanged: true, revision };
+    const projects = s.projects.map(workbenchProject);
     const roleIds = new Set(roles.map(role => role.id));
+    const byRole = new Map(s.roles.map(role => [role.id, role]));
     const tasks = s.tasks.filter(task => task.projectId === project?.id);
     const byId = new Map(tasks.map(task => [task.id, task]));
     return {
       projectId: project?.id, projects, controllerPolicyDefault: CONTROLLER_POLICY, roleIdentityDefaults: ROLE_IDENTITIES,
+      ...(compact ? { revision, comparisonAvailable: Boolean(project) } :
+        project && { modeComparison: modeComparison(s, project.id, now, this.store.scopeActivity?.summary(project.id)) }),
       promptPresets: s.promptPresets,
       requests: s.requests.filter(request => roleIds.has(request.roleId)),
-      plannedTickets: plannedTicketsView(s).filter(item => item.projectId === project?.id),
-      roles: roles.map(role => {
-        const { observation, connectedAt, ownerIdleSince, queueIdle, pendingInputIds, deliveryBlock: storedBlock, ...visible } = role;
-        return { ...visible, isPrimary: controller(s, role.projectId)?.id === role.id,
-          connected: connected(role, now), ...pendingInputStatus(role), resumeStatus: this.resumeStatus(s, role),
-          deliveryDiagnostic: role.enabled ? this.deliveryDiagnostic(s, role) : null };
-      }),
+      plannedTickets: project ? plannedTicketsView(s, project.id) : [],
+      roles: cards,
       tasks: tasks.map(task => {
         const { id, projectId, requirementId, ticketKey, title, risk, state, sources, deliveredAt, waitReason, progress,
           scopeReleased, releasedScope, assignee, developerId } = task;
+        const blocker = developerId && !releasedTaskScope(task) && ticketDeliveryBlocker(task, byRole.get(assignee ?? developerId));
         return { id, projectId, requirementId, ticketKey, title, risk, state, sources: { spec: sources?.spec }, deliveredAt, waitReason, progress,
+          ...(task.testMode && {testMode:true}),
           scopeReleased: Boolean(scopeReleased || releasedScope), assignee, developerId,
           brief: excerpt(task.brief || task.description || task.verification?.acceptance?.[0]?.text, 180),
-          blockedBy: this.taskDeliveryStatus(s, task).blockedBy?.map(({ code }) => ({ code })) };
+          blockedBy: blocker ? [{ code: blocker.code }] : undefined };
       }),
       checkJobs: (s.checkJobs ?? []).filter(job => job.projectId === project?.id).slice(-20).map(job => ({
         id: job.id, projectId: job.projectId, taskId: job.taskId, taskIds: job.taskIds, state: job.state, check: { id: job.check?.id },
@@ -1104,11 +1198,20 @@ export class Workflow {
           args: { taskId: task.id, ticketKey: task.ticketKey }, message: developerEvidenceMessage } };
     }
     if (command === "operation") return { ...controllerBoundary, ...this.store.receipt(scope, args.id) };
-    if (command === "guide") return { guide: GUIDE, examples: provider === "codex" ? commandExamples : objectCommandExamples };
+    if (command === "knowledge") {
+      need(role, "请从项目角色会话查询");
+      const knowledge = knowledgeCommand(state, role, command, args);
+      return { ...knowledge, ...(role.kind === "controller" && { scopeModules:find(state.projects,role.projectId).scopeModules ?? [] }) };
+    }
+    if (command === "guide") {
+      const showMode = role && usesTestMode(state, find(state.projects,role.projectId), role);
+      return { guide: showMode ? GUIDE + modeGuide + readSuspensionGuide + knowledgeGuide : GUIDE,
+        examples: provider === "codex" ? commandExamples : objectCommandExamples };
+    }
     if (command === "roundAcceptance") {
       const requirement = find(state.requirements, args.requirementId);
       need(!role || isController(role, requirement), "仅工作台或本项目主控可读取整轮验收");
-      return this.roundAcceptance(state, requirement);
+      return { ...this.roundAcceptance(state, requirement), ...pendingLessonSummary(state, role, requirement.id) };
     }
     if (command === "context") {
       need(role, "请从角色会话读取上下文");
@@ -1180,7 +1283,8 @@ export class Workflow {
       const output = bytes.toString("utf8");
       const currentDiagnosis = job.state === "failed" && job.classification === "evidence-missing" && job.check?.stage === "full" && job.receipt.truncated
         ? fullTimeoutDiagnosis(job, job.receipt, checkEvidenceFacts(job.check, job.receipt, output)) : undefined;
-      return { ...job, ...(currentDiagnosis && { currentDiagnosis }), log: output.slice(0, 24000) };
+      const review = sharedInputReview(state, state.tasks.find(task => task.id === job.taskId), job);
+      return { ...job, ...(currentDiagnosis && { currentDiagnosis }), ...(review && { sharedInputReview: review }), log: output.slice(0, 24000) };
     }
     if (command === "messages") {
       need(["controller", "supervisor"].includes(role?.kind) || teamMessageRole(role), "该角色没有独立频道");
@@ -1244,7 +1348,23 @@ export class Workflow {
         return commandSignature(name, task);
       }
       const signature = commandSignature(name);
-      if (name === "saveTicket") return { ...signature, ...ticketAuthoringSchema };
+      if (["question","answer"].includes(name) && role && usesTestMode(state,find(state.projects,role.projectId),role)) {
+        const field = name==="answer" ? "approveScope" : "scopeRequest";
+        return {...signature,optional:{...signature.optional,[field]:name==="answer" ?
+          "按选定方案批准文件。校验失败时答复和登记均不生效" : "随原票问题提交所需文件，仅预检"},
+          [field]:{writes:["src/exam/query.ts"]},
+          guide:"仅测试轮预授权票。开发在 question.scopeRequest 提交所需新增文件，主控用 answer.approveScope 明确选择具体文件。支持 registerScope 的路径字段。批准时重新核验，文字答复不改变范围。"};
+      }
+      if (Object.hasOwn(knowledgeSchemas, name)) return { ...signature, ...knowledgeSchemas[name] };
+      if (name === "registerScope" || name === "setScopeModule") return { ...signature,
+        optional:name === "registerScope" ? ["reads","writes","testWrites","regressionWrites"] : ["deny","expectedVersion"], guide:modeGuide };
+      const testPlanning = ["saveTicket","previewPlan","dispatchPlan"].includes(name) && role?.kind === "controller" &&
+        (args.requirementId ? state.requirements.some(item => item.id === args.requirementId &&
+          item.projectId === role.projectId && item.testMode) : usesTestMode(state,find(state.projects,role.projectId),role));
+      if (name === "saveTicket") return { ...signature, ...ticketAuthoringSchema, ...(testPlanning && {
+        optionalContractFields: { ...ticketAuthoringSchema.optionalContractFields,
+          scopePolicy: "仅测试轮。填写 {module:项目模块名} 或 {allow:[模块路径],deny:[例外路径]}。配合 developerChecks:true 时可先留空 requiredTestWrites。" },
+        modeGuide }) };
       if (name === "dispatchPlan" && ["requirementId", "spec", "ticketsDir", "tickets", "attempts"].some(field => args[field] !== undefined)) {
         try {
           const sources = Object.fromEntries(["spec", "ticketsDir", "tickets", "attempts"]
@@ -1299,10 +1419,11 @@ export class Workflow {
       if (name === "registerChecks") return { ...signature, role: "developer", optional: ["browserE2E", "resources", "replace", "reason"],
         check: planSchema.tickets[0].verification.checks[0],
         preconditions: ["原票选择 developerChecks:true 且已准入", "保持原实现基线", "冻结 AC、testWrites、主控探针和已批准范围保持有效"] };
+      if (name === "suspendReads") return { ...signature, role: "controller", optional: ["retry", "cancel"], guide: readSuspensionGuide };
       if (Object.hasOwn(taskScopeSchemas, name)) return { ...signature, ...taskScopeSchemas[name] };
       if (name === "planIntake") return { ...signature, sources: planSchema.sources, optional: ["tickets", "remove"],
         validationScope: "structure", receipt: "登记计划票及其摘要。新票先用 saveTicket 校验语义并保存，派发前仍核对计划。" };
-      if (["previewPlan","dispatchPlan"].includes(name)) return { ...signature, ...planSchema };
+      if (["previewPlan","dispatchPlan"].includes(name)) return { ...signature, ...planSchema, ...(testPlanning && {modeGuide}) };
       return signature;
     }
     if (command === "previewPlan") {
@@ -1339,6 +1460,10 @@ export class Workflow {
       const recovery = this.recoveryPlan(state, task, diagnosis, lead);
       if (recovery.candidate || diagnosis.recovery)
         diagnosis.recovery = { ...diagnosis.recovery, ...recovery };
+      if (diagnosis.classification === "session-recovery-needed" && !recovery.executable) {
+        diagnosis.nextAction = null;
+        diagnosis.reason = recovery.remainingBlockers.join("。");
+      }
       if (diagnosis.nextAction?.command === "supersede" && !recovery.executable) {
         diagnosis.actionRequired = diagnosis.nextAction;
         diagnosis.nextAction = null;
@@ -1405,7 +1530,11 @@ export class Workflow {
         if (notice) this.inspectionContext = { ...this.inspectionContext,
           workNotice: { taskId: task.id, roleId: role.id, id: notice.id } };
       }
-      return { ...controllerBoundary, ...response };
+      const scopeGuide = role && (role.kind==="controller" || role.id===task.developerId) && task.testMode && assistance().taskScopeGuide(task);
+      return { ...controllerBoundary, ...response,
+        ...(scopeGuide && (!args.section || args.section==="full") && {scopeGuide,
+          ...(task.scopePending && !needsFileRegistration(task) && {scopePending:false})}),
+        ...(role && task.testMode && !args.section && {projectKnowledge:knowledgeContext(state,role,task)}) };
     }
     if (command === "deliveryEvidence") {
       const task = find(state.tasks, args.taskId);
@@ -1435,7 +1564,7 @@ export class Workflow {
         delete s.controllerReads[current.id];
         const notices = s.notices.filter(
           (n) => n.roleId === role.id && !n.readAt && !n.expiredAt &&
-            (!n.key.startsWith("check-revision-requested:") || currentCheckRevisionNotice(s.tasks.find(task => task.id === n.taskId), n)),
+            (!isCheckRevisionNotice(n) || currentCheckRevisionNotice(s.tasks.find(task => task.id === n.taskId), n)),
         );
         const resuming = current.sessionRecoveryPending || notices.some((n) => n.key.startsWith("resume:") && !n.silent);
         delete current.sessionRecoveryPending;
@@ -1452,8 +1581,13 @@ export class Workflow {
             consumeWake(wake,Date.now());
         const messageIds = new Set(notices.filter((n) => n.key.startsWith("message:")).map((n) => n.key.slice(8)));
         const admissions = new Set();
+        const projectKnowledge = !context && role.kind === "controller" && knowledgeContext(s,current);
+        const scopeGuide = current.kind === "controller" && s.tasks.some(t => t.projectId === current.projectId && t.testMode) &&
+          assistance().controllerScopeGuide(s,current);
         return {
           ...controllerBoundary,
+          ...(scopeGuide && {scopeGuide}),
+          ...(projectKnowledge && {projectKnowledge}),
           notices: notices.filter(notice => {
             const kind = admissionNoticeKind(notice.key);
             if (!kind || !notice.taskId) return true;
@@ -1470,13 +1604,16 @@ export class Workflow {
               ["assigned", "reviewing", "rework"].includes(t.state),
           ).map(task => current.kind === "developer" && task.verification ? {
             ...task, evidencePlan: developerEvidencePlan(task), evidenceProgress: developerEvidenceProgress(s, task),
+            ...(task.testMode && {modeInstructions:modeInstructions(find(s.projects,task.projectId),current),
+              ...(task.scopePolicy && {scopeGuide:assistance().taskScopeGuide(task),scopePending:needsFileRegistration(task)}),
+              projectKnowledge:knowledgeContext(s,current,task)}),
           } : task),
           ...(context ? { context } : {}),
         };
       });
     const receipt = this.store.operation(scope, operationId, { command, args }, (s) => {
       const currentRole = role ? this.actor(s, sessionId, provider) : null;
-      if (["check", "registerChecks", "reviseSchedule", "confirmForeignDirty", "rework", "resumeTask", "redeliver", "insertSchedule"].includes(command) ||
+      if (["check", "registerChecks", "registerScope", "ackContract", "reviseSchedule", "confirmForeignDirty", "rework", "resumeTask", "redeliver", "insertSchedule"].includes(command) ||
           command === "report" && args.outcome !== "blocked") {
         const task = s.tasks.find(task => task.id === args.taskId && task.projectId === currentRole?.projectId);
         if (activeTaskIntervention(task)?.mode === "stop") {
@@ -1485,7 +1622,7 @@ export class Workflow {
             { verificationCode: "contract-invalid", nextAction });
         }
       }
-      const workNotice = ["check", "registerChecks", "progress", "report", "review", "yieldForSchedule"].includes(command)
+      const workNotice = ["check", "registerChecks", "registerScope", "progress", "report", "review", "yieldForSchedule"].includes(command)
         ? this.responsibilityNotice(s, currentRole, args.taskId) : null;
       const ui = () => need(!currentRole, "仅用户工作台可执行");
       const lead = (projectId) =>
@@ -1495,8 +1632,41 @@ export class Workflow {
               currentRole.projectId === projectId),
           "仅本项目主控可执行",
         );
+      const previousWrites = command === "reviseSchedule" && s.tasks.find(t => t.id === args.taskId)?.writes;
+      const subject = args.taskId && s.tasks.find(t => t.id === args.taskId && t.projectId === currentRole?.projectId);
+      if (args.taskId && ["registerChecks", "rebindCommittedWork", "reviseSchedule", "confirmForeignDirty", "rework",
+        "resumeTask", "redeliver", "releaseSchedule", "supersede", "abandonTask", "insertSchedule"].includes(command))
+        need(!s.tasks.find(task => task.id === args.taskId)?.readSuspension, "原票已临时让出读取，请先用 diagnoseTask 核对补票交付或撤销让出");
+      if (subject?.testMode && (["check","review","summarize"].includes(command) || command === "report" && args.outcome !== "blocked"))
+        assertContractCurrent(s, subject);
       let result;
       switch (command) {
+        case "setTestMode": {
+          ui();
+          const project = find(s.projects, args.projectId);
+          need(typeof args.enabled === "boolean", "测试模式须为布尔值");
+          if ((project.testMode === true) !== args.enabled) {
+            project.testMode = args.enabled;
+            for (const member of s.roles.filter(r => r.projectId === project.id && !r.archivedAt && r.kind === "controller"))
+              member.contextRevision = contextRevision(member) + 1;
+          }
+          return { enabled: project.testMode === true, effective:"next-requirement" };
+        }
+        case "setScopeModule":
+          return setScopeModule(s, currentRole, args);
+        case "remember":
+        case "reviewLesson":
+        case "ackContract":
+        case "publishContract": {
+          result = knowledgeCommand(s, currentRole, command, args);
+          for (const taskId of result.notifyTaskIds ?? []) {
+            const task = find(s.tasks,taskId);
+            if (["assigned","rework"].includes(task.state))
+              this.notice(s,task.developerId,`contract:${task.id}:${result.contract.key}:${result.contract.version}`,
+                "接口契约已更新，先用 knowledge 核对当前票，再 ackContract 确认版本。",task.id);
+          }
+          return result;
+        }
         case "createProject": {
           ui();
           const directory = text(args.root, "项目目录");
@@ -1783,6 +1953,7 @@ export class Workflow {
           const requirement = {
             id: id(),
             projectId,
+            ...(find(s.projects,projectId).testMode === true && {testMode:true}),
             text: text(args.text, "需求及验收条件"),
             source: text(args.source, "用户确认的对话摘录或引用"),
             recordedBy: currentRole.id,
@@ -1798,7 +1969,7 @@ export class Workflow {
               "协同主控已登记需求：" + requirement.text,
             );
           }
-          result = requirement;
+          result = requirement.testMode ? {...requirement, modeGuide, projectKnowledge:knowledgeContext(s,currentRole)} : requirement;
           break;
         }
         case "confirmBinding": {
@@ -2012,8 +2183,12 @@ export class Workflow {
           if (queued) return queued;
           const diagnosis = this.diagnoseTask(s, task);
           const recovery = this.recoveryPlan(s, task, diagnosis, currentRole, reason);
+          if (diagnosis.classification === "session-waiting")
+            return { state: "waiting", taskId: task.id, chosen: null, waitingFor: diagnosis.waitingFor,
+              remainingBlockers: recovery.remainingBlockers, nextAction: diagnosis.nextAction };
           if (!recovery.executable) return { state: "blocked", taskId: task.id, chosen: recovery.candidate,
-            remainingBlockers: recovery.remainingBlockers, nextAction: recovery.candidate ?? diagnosis.nextAction ??
+            remainingBlockers: recovery.remainingBlockers, nextAction: diagnosis.classification === "session-recovery-needed" ? null :
+              recovery.candidate ?? diagnosis.nextAction ??
               diagnosis.reference?.returnToOwner ?? diagnosis.actionRequired ?? { command: "inspect", args: { taskId: task.id } } };
           const chosen = recovery.candidate;
           if (recovery.requiresConfirmation) return { state: "confirmation-required", taskId: task.id, chosen,
@@ -2128,6 +2303,9 @@ export class Workflow {
           result = this.taskIntervention(s, task, currentRole, command, args);
           break;
         }
+        case "suspendReads":
+          result = suspendReads(this, s, currentRole, args);
+          break;
         case "yieldForSchedule": {
           const task = find(s.tasks, args.taskId);
           if (currentRole && currentRole.id === task.assignee && task.state === "paused")
@@ -2301,9 +2479,20 @@ export class Workflow {
           break;
         }
         case "confirmForeignDirty":
+        case "registerScope":
         case "reviseSchedule": {
           const task = find(s.tasks, args.taskId);
-          need(currentRole?.kind === "controller" && currentRole.projectId === task.projectId, "仅本项目 DSH 主控可调整调度");
+          let automaticGrant;
+          if (command === "registerScope") {
+            const request = grants().prepareScopeGrant(this,s,currentRole,args);
+            if (request.result) {
+              result = request.result;
+              break;
+            }
+            // Only a validated additive change enters the existing evidence-preserving path.
+            automaticGrant = request.grant;
+            args = request.args;
+          } else need(currentRole?.kind === "controller" && currentRole.projectId === task.projectId, "仅本项目 DSH 主控可调整调度");
           if (command === "reviseSchedule" && args.reviseLeadCheck !== undefined) {
             result = this.reviseLeadCheck(s, task, args, currentRole);
             break;
@@ -2346,12 +2535,12 @@ export class Workflow {
               nextAction = proposal.registration;
             }
             for (const notice of s.notices)
-              if (notice.taskId === task.id && notice.key.startsWith("check-revision-requested:")) notice.readAt ??= approval.at;
+              if (notice.taskId === task.id && isCheckRevisionNotice(notice)) notice.readAt ??= approval.at;
             task.checkRevisionApproval = approval;
             const notice = this.notice(s, task.developerId, `check-revision-requested:${task.id}:${approval.id}`,
               `版本 ${approval.scheduleVersion} 已授权。请在 paused 状态执行 registerChecks ${JSON.stringify(registration)}，补齐 reason 和全套开发 checks。` +
                 (approval.preparationJobId ? "先用 diagnoseTask 核对批准的预算参数。" : "") +
-                "登记前不要执行 resumeTask，该命令会撤销授权。", task.id);
+                "登记前不要执行 resumeTask，该命令会撤销授权。主控修订依据：" + reason, task.id);
             this.store.event("checks.revision-approved", { taskId: task.id, ...approval, noticeId: notice.id });
             result = { state: "stored", taskId: task.id, checkRevisionApproval: approval, noticeId: notice.id, nextAction };
             break;
@@ -2423,6 +2612,9 @@ export class Workflow {
           const root = find(s.projects, task.projectId).root;
           const reason = text(args.reason, "调整原因");
           const nextReads = args.reads === undefined ? task.reads : scopePaths(args.reads);
+          const keepPaused = task.state === "paused" && task.baseline && task.verification && !task.pausedFrom &&
+            !task.candidate && args.reads !== undefined && Object.keys(args).every(key => ["taskId", "reason", "reads"].includes(key));
+          if (keepPaused) assertStoppedTask(s, task);
           const nextContextReads = args.contextReads === undefined ? task.contextReads ?? [] : scopePaths(args.contextReads);
           const nextWrites = args.writes === undefined ? task.writes : scopePaths(args.writes);
           const addedWrites = nextWrites.filter(file => !task.writes.includes(file));
@@ -2450,6 +2642,7 @@ export class Workflow {
             ["assigned", "rework"].includes(task.state) && member?.id === task.developerId &&
             ((member?.state === "running" && connected(member)) || ownerStatus(s, task).silent);
           const recovered = widening ? null : silentOwner;
+          need(!automaticGrant || widening, "自动扩写要求活动责任开发，其他情况请主控处理");
           if (recovered) need((args.after !== undefined || args.reads !== undefined) &&
             Object.keys(args).every(key => ["taskId", "reason", "after", "reads"].includes(key)),
             recoveryHint(s, task) + " 静默恢复调整 after 或 reads 时不得改写集；纯扩写集请单独执行。");
@@ -2497,7 +2690,7 @@ export class Workflow {
               overlaps(readsFor(nextTask), peer.writes)), "实际写入与同批候选冲突，请主控重新安排累计验证");
           }
           assertTicketContract({ ...task, writes: nextWrites });
-          let rebind, redBaselineResult, prunedOutside;
+          let rebind, redBaselineResult, prunedOutside, addedInputs = [];
           const invalidatedChecks = [];
           const retainedChecks = [];
           if (args.refreshBaseline === true) verify(task.verification && task.baseline, "contract-invalid", "尚无可重绑的冻结基线；请用 diagnoseTask 核对原票");
@@ -2506,7 +2699,17 @@ export class Workflow {
             if (task.baseline) {
               const modeChanged = task.baseline.fingerprintEol !== fingerprintEol;
               if (modeChanged && !args.refreshBaseline) assertFingerprintMode(task);
-              const git = grantGit ?? this.ownershipGit(s, { ...task, reads: nextReads, contextReads: nextContextReads, writes: nextWrites });
+              const targetScope = { ...task, reads: nextReads, contextReads: nextContextReads, writes: nextWrites };
+              const git = grantGit ?? this.ownershipGit(s, targetScope);
+              if (args.reads !== undefined) {
+                addedInputs = supplementalSharedInputs(s, task, targetScope, root, git);
+                if (addedInputs.length) previous.sharedInputs = task.sharedInputs ?? [];
+                if (keepPaused && !addedInputs.length && JSON.stringify(task.reads) === JSON.stringify(nextReads)) {
+                  result = { state: "unchanged", taskId: task.id, taskState: "paused", scheduleVersion: task.scheduleVersion ?? 0,
+                    sharedInputs: currentSharedInputs(task).map(input => input.file) };
+                  break;
+                }
+              }
               if (pureWiden && !modeChanged && git.head !== task.baseline.head)
                 this.verifyScope(s, task, currentRole, true, git);
               const previousBaseline = structuredClone(task.baseline);
@@ -2521,7 +2724,7 @@ export class Workflow {
               need(expanded.every((file) => nextOwnedDirty.includes(file)), "新增写入包含已有改动，需先核实用户授权与归属");
               task.retainedWrites = [...new Set([...touched, ...expanded])];
               const sameWrites = JSON.stringify(scopePaths(task.writes)) === JSON.stringify(scopePaths(nextWrites));
-              const readsChanged = JSON.stringify(scopePaths(task.reads)) !== JSON.stringify(scopePaths(nextReads));
+              const readsChanged = addedInputs.length > 0 || JSON.stringify(scopePaths(task.reads)) !== JSON.stringify(scopePaths(nextReads));
               const reference = task.redBaseline ?? previousBaseline;
               const needsRedRepair = task.redBaselinePending || !implementationScopeMatches(task, reference);
               const scopeEdited = !sameWrites || readsChanged;
@@ -2536,8 +2739,18 @@ export class Workflow {
                 } else if (!modeChanged && (!sameWrites || needsRedRepair)) {
                   const confirmedAdditions = expanded.filter(file => nextOwnedDirty.includes(file) &&
                     !git.fileOwners(file).length && !Object.hasOwn(task.baseline.confirmedForeignDirty ?? {}, file));
-                  projected = projectImplementationBaseline(root, task, nextWrites, reference, confirmedAdditions);
-                  if (!projected && !reference.replay && args.refreshBaseline === true && args.expectedHead !== undefined) {
+                  const inherited = wideningScopeOnly && task.testMode && args.ownedDirty !== undefined && !disposition &&
+                    task.state === "paused" && expanded.length && !needsRedRepair && member?.jobs === 0 &&
+                    !s.tasks.some(peer => peer.id !== task.id && activeScope(peer) && this.scopeConflict(s, target, peer)) &&
+                    !s.checkJobs.some(job => job.projectId === task.projectId && activeCheck(job) && overlaps(addedWrites, job.files ?? []))
+                    ? scheduleDelivery(this, s, task, root, git, { target, added: addedWrites, dirty: expanded, owned: nextOwnedDirty }) : null;
+                  if (inherited) {
+                    previous.deliveryInputs = task.deliveryInputs;
+                    task.deliveryInputs = inherited.deliveryInputs;
+                    nextOwnedDirty = inherited.ownedDirty;
+                  }
+                  projected = inherited?.projected ?? projectImplementationBaseline(root, task, nextWrites, reference, confirmedAdditions);
+                  if (!projected && !reference.replay && !usesDeliveryRed(task) && args.refreshBaseline === true && args.expectedHead !== undefined) {
                     assertCommitReference(args.expectedHead, git.head, "expectedHead");
                     const proof = implementationSnapshotAtCommit(root, target, git.head);
                     if (proof) projected = { head: git.head, writes: [...nextWrites], ...proof, ...(reference.isolated && { isolated: true }) };
@@ -2554,6 +2767,7 @@ export class Workflow {
                     const rerunRed = task.verification.checks.filter(check => check.stage === "red").map(check => check.id);
                     redBaselineResult = { redBaselineRealigned: true, redBaselineHead: projected.head,
                       previousSources: reference.sources, newSources: projected.sources, rerunRed,
+                      ...(usesDeliveryRed(task) && { isolatedRed: true, instruction: deliveryRedInstruction }),
                       invalidatedBy: expanded.length ? "scope-overlap" : readsChanged ? "read-drift" : "red-baseline-behind" };
                   }
                 } else if (!sameWrites || needsRedRepair) {
@@ -2567,7 +2781,9 @@ export class Workflow {
                   const checkIds = task.verification.checks.filter(check =>
                     check.stage !== "red" || !pureWiden || projected?.sources !== reference.sources).map(check => check.id);
                   const before = { ...task, baseline: previousBaseline, redBaseline: previous.redBaseline };
-                  const after = { ...task, writes: nextWrites, reads: nextReads };
+                  const after = { ...task, writes: nextWrites, reads: nextReads,
+                    ...(addedInputs.length && {sharedInputs:[...previous.sharedInputs.filter(old =>
+                      !addedInputs.some(input => input.file === old.file)), ...addedInputs]}) };
                   const cleanGrant = wideningScopeOnly && projected && !needsRedRepair && !modeChanged && git.indexClean &&
                     git.branch === previousBaseline.branch && git.head === previousBaseline.head &&
                     addedWrites.every(file => coversPath(before.writes, file) ||
@@ -2576,7 +2792,9 @@ export class Workflow {
                     if (job.taskId !== task.id || job.state !== "passed" || job.invalidated || !checkIds.includes(job.check.id)) continue;
                     const check = task.verification.checks.find(item => item.id === job.check.id);
                     const entry = { checkId: check.id, jobId: job.id };
-                    if (cleanGrant && (pureWiden || check.stage === "red") && retainWidenedCheck(s, before, after, check, job, git, addedWrites)) {
+                    if (task.testMode && sameWrites && readsChanged && !needsRedRepair && !modeChanged &&
+                        !args.refreshBaseline && !args.redBaselineHead && validCheck(s,after,check,job.id) ||
+                        cleanGrant && (pureWiden || check.stage === "red") && retainWidenedCheck(s, before, after, check, job, git, addedWrites)) {
                       retainedChecks.push(entry);
                       continue;
                     }
@@ -2660,7 +2878,7 @@ export class Workflow {
                 const refreshed = scopeBaseline(root, { ...task, writes: nextWrites, ownedDirty: nextOwnedDirty }, this.foreignWrites(s, task), git);
                 const redBaseline = task.redBaseline ?? previousBaseline;
                 const rerunRed = task.verification.checks.filter(check => check.stage === "red").map(check => check.id);
-                const proof = !redBaselineResult && !modeChanged && sameWrites && rerunRed.length && redBaseline.head === previousBaseline.head
+                const proof = !redBaselineResult && !modeChanged && !usesDeliveryRed(task) && sameWrites && rerunRed.length && redBaseline.head === previousBaseline.head
                   ? implementationAtCommit(root, task, previousBaseline.head) : null;
                 const realigned = proof && proof.sources === refreshed.sources;
                 const sourceChanged = realigned && (sources !== proof.sources || redBaseline.sources !== proof.sources);
@@ -2690,6 +2908,8 @@ export class Workflow {
               }
             }
           }
+          if (task.testMode && task.baseline && addedInputs.length)
+            task.baseline = sharedReadBaseline(root,task.baseline,addedInputs);
           if (task.baseline && !args.refreshBaseline && JSON.stringify(task.writes) !== JSON.stringify(nextWrites))
             task.baseline.admissionWrites ??= [...task.writes];
           if (disposition === "confirmed") {
@@ -2697,8 +2917,9 @@ export class Workflow {
               verify(fileSha256(root, file) === sha256, "contract-invalid", "核对期间文件 SHA-256 已变，须重新提报：" + file);
           }
           if (args.after !== undefined) retainDependencyReceipts(task, next);
-          const resumed = task.state === "paused";
+          const resumed = task.state === "paused" && !keepPaused;
           const now = Date.now();
+          const checkRevisionRevoked = revokeCheckRevision(task, "reviseSchedule", now);
           if (recovered || resumed)
             Object.assign(previous, { state: task.state, deliveredAt: task.deliveredAt });
           if (recovered || resumed && !ownerStatus(s, task, now).silent)
@@ -2707,22 +2928,34 @@ export class Workflow {
             reads: nextReads, contextReads: nextContextReads, writes: nextWrites, resources: nextResources, ownedDirty: nextOwnedDirty,
             ...(task.readOnly && (args.reads !== undefined || nextContextReads.length > 0) && { readScopeKnown: true }),
             dependencies: nextDependencies, dependencyStages: nextStages,
-            ...(!widening ? { state: "queued", waitReason: null, deliveredAt: null } : {}),
+            ...(addedInputs.length && { sharedInputs: [...previous.sharedInputs.filter(old =>
+              !addedInputs.some(input => input.file === old.file)), ...addedInputs] }),
+            ...(!widening && !keepPaused ? { state: "queued", waitReason: null, deliveredAt: null } : {}),
             ...(task.pausedFrom && { candidate: null, controllerEvidence: null, reportedAt: null, pausedFrom: null, resumeState: "rework" }),
             scheduleVersion: (task.scheduleVersion ?? 0) + 1,
           });
           (task.scheduleHistory ??= []).push({ previous, reason, by: currentRole.id, at: now, ...recovered,
+            ...(checkRevisionRevoked && { revokedApproval: { ...task.checkRevisionApproval } }),
+            ...(addedInputs.length && { addedSharedInputs: addedInputs.map(input => input.file) }),
             ...(resumed && { resumed }), ...(rebind && { rebind }) });
           if (!widening) this.retire(s, task.id);
           if (pureWiden) {
+            if (automaticGrant) (task.scopeGrants ??= []).push(automaticGrant);
             this.store.event("schedule.writes-widened", { taskId: task.id, added: addedWrites, by: currentRole.id, reason, scheduleVersion: task.scheduleVersion,
               ...(invalidatedChecks.length && { invalidatedChecks }), ...(retainedChecks.length && { retainedChecks }) });
-            this.notice(s, task.developerId, `schedule:${task.id}:${task.scheduleVersion}`,
+            if (!automaticGrant) this.notice(s, task.developerId, `schedule:${task.id}:${task.scheduleVersion}`,
               "写集已扩：" + summarizePaths(addedWrites) + "。" + (redBaselineResult?.rerunRed?.length ?
                 "须重取红：" + redBaselineResult.rerunRed.join("、") : redBaselineResult?.redBaselineReason ?? "继续原责任。"), task.id);
           }
-          result = { state: redBaselineResult?.redBaselineRealigned || wideningScopeOnly && redBaselineResult?.redBaselineReused ? "applied" : "stored",
+          result = { state: automaticGrant || redBaselineResult?.redBaselineRealigned || wideningScopeOnly && redBaselineResult?.redBaselineReused ? "applied" : "stored",
+            ...(automaticGrant && {automatic:true}),
             taskId: task.id, scheduleVersion: task.scheduleVersion,
+            ...(args.reads !== undefined && task.baseline && { sharedInputs: currentSharedInputs(task).map(input => input.file) }),
+            ...(addedInputs.length && { addedSharedInputs: addedInputs.map(input => input.file) }),
+            ...(checkRevisionRevoked && { checkRevisionRevoked, revokedApprovalVersion: task.checkRevisionApproval.scheduleVersion }),
+            ...(keepPaused && { taskState: "paused", resumed: false, nextAction: checkRevisionRevoked
+              ? { command: "reviseSchedule", args: { taskId: task.id, allowCheckRevision: true }, requiredParameters: ["reason"] }
+              : { command: "resumeTask", args: { taskId: task.id }, requiredParameters: ["reason"] } }),
             ...(addedWrites.length > 0 && { addedWrites }),
             ...(retainedChecks.length && { retainedChecks }),
             ...(invalidatedChecks.length && { invalidatedChecks }),
@@ -2733,6 +2966,8 @@ export class Workflow {
         }
         case "registerChecks": {
           const task = find(s.tasks, args.taskId);
+          need(!needsFileRegistration(task), "先用 registerScope 登记本票实际读写与测试文件，再登记检查");
+          need(!task.scopeWait,"新增范围仍在等待，先等待占用解除并重新登记");
           const replacing = args.replace === true;
           const initial = Boolean(task.developerChecksPending);
           const approval = task.checkRevisionApproval;
@@ -2766,6 +3001,9 @@ export class Workflow {
           const root = find(s.projects, task.projectId).root;
           const { git, requiresRebind } = replacing ? this.checkRevisionScope(s, task, currentRole, root) :
             { git: this.verifyScope(s, task, currentRole, true) };
+          if (initial && task.testMode && task.scopePolicy)
+            need(task.baseline.tests === fingerprint(root,task.verification.testWrites,[],undefined,{eol:"raw"}),
+              "首次登记检查前须保持原测试不变，保留现场并请主控核对");
           const warnings = [];
           const probes = frozen.checks.filter(leadCheck).map(check => {
             const { expectedOutput, ...recipe } = check;
@@ -2821,18 +3059,21 @@ export class Workflow {
           }
           task.verification = verification;
           delete task.developerChecksPending;
+          delete task.scopePending;
           task.checksRegisteredAt = Date.now();
           const checkIds = verification.checks.filter(check => !leadCheck(check)).map(check => check.id);
-          const nextAction = task.state === "paused"
-            ? this.revisedChecksNextAction(s, task, git, requiresRebind, "检查修订已登记，沿原票恢复调度")
-            : { command: "check", args: { taskId: task.id, checkId: verification.checks.find(check => check.stage === "red").id } };
+          const followUp = replacing
+            ? this.finishCheckRevision(s, task, git, requiresRebind, "检查修订已登记")
+            : { nextAction: { command: "check", args: { taskId: task.id, checkId: verification.checks.find(check => check.stage === "red").id } } };
           this.store.event("checks.registered", { taskId: task.id, by: currentRole.id, checkIds, at: task.checksRegisteredAt });
-          result = { state: "stored", taskId: task.id, checkIds, nextAction, warnings };
+          result = { state: "stored", taskId: task.id, checkIds, ...followUp, warnings,
+            ...(usesDeliveryRed(task) && {isolatedRed:true,instruction:deliveryRedInstruction}) };
           break;
         }
         case "check": {
           const task = find(s.tasks, args.taskId);
           need(task.verification && currentRole?.projectId === task.projectId, "只有本项目责任成员可以提交冻结检查");
+          verify(!task.scopePending, "contract-invalid", "先用 registerScope 登记本票实际读写与测试文件");
           verify(!task.developerChecksPending, "contract-invalid", "责任开发须先用 registerChecks 冻结检查");
           const check = find(task.verification.checks, args.checkId);
           this.checkResponsibility(task, check, currentRole);
@@ -2931,6 +3172,7 @@ export class Workflow {
               ...(sourceNotes.length && { sourceNotes, ...planning }), ...(notices.length && { notices }) };
             break;
           }
+          verify(!task.scopePending, "contract-invalid", "先用 registerScope 登记本票实际读写与测试文件");
           verify(!task.developerChecksPending, "contract-invalid", "责任开发须先用 registerChecks 冻结检查并取得真实检查回执");
           need(!handoff.openItems?.some((item) => item.blocking), "有阻塞项请用 report outcome=blocked，不能作为成功交付");
           this.assertQuestionsAnswered(s, task, "developer");
@@ -3275,6 +3517,7 @@ export class Workflow {
         }
         case "closeRound": {
           result = this.closeRound(s, currentRole, args, operationId);
+          Object.assign(result, pendingLessonSummary(s, currentRole, result.requirementId));
           break;
         }
         case "question": {
@@ -3298,11 +3541,16 @@ export class Workflow {
             id: id(), from: currentRole.id, text: questionText, answer: null,
             blocking: args.blocking === true, scope: currentRole.kind, at: Date.now(),
           };
+          const scopeCheck = (task.testMode || args.scopeRequest !== undefined) &&
+            assistance().previewQuestionScope(this,s,task,question,args.scopeRequest);
+          if (scopeCheck) question.scopeCheck = scopeCheck;
           task.questions.push(question);
           const target = isController(currentRole, task) ? task.assignee ?? task.developerId : controller(s, task.projectId).id;
           this.notice(s, target, "question:" + question.id,
-            (question.blocking ? "任务阻塞：" : "任务提问：") + question.text, task.id);
-          result = { state: "stored", questionId: question.id, blocking: question.blocking, scope: question.scope };
+            (question.blocking ? "任务阻塞：" : "任务提问：") + question.text +
+            (scopeCheck ? "\n"+assistance().scopeHint(scopeCheck) : ""), task.id);
+          result = { state: "stored", questionId: question.id, blocking: question.blocking, scope: question.scope,
+            ...(scopeCheck && {scopeCheck, instruction:"等主控裁决。预检通过不授予写入权限。"}) };
           break;
         }
         case "answer": {
@@ -3316,6 +3564,24 @@ export class Workflow {
           q.answer = text(args.text, "答复");
           q.answeredBy = currentRole.id;
           const receipt = { state: "stored" };
+          let scopeNote = "";
+          if (args.approveScope !== undefined) {
+            need(isController(currentRole,task),"仅主控可明确批准文件");
+            const grant = assistance().applyAnswerScope(this,s,task,q,currentRole,args.approveScope);
+            validateContractPlan(s,task.requirementId);
+            receipt.scopeGrant = grant;
+            q.approvedScope = {at:grant.at,addedWrites:grant.addedWrites,addedReads:grant.addedReads};
+            scopeNote = "\n已核验登记，请按 inbox 最新范围和检查回执继续。新增写入 " +
+              (summarizePaths(grant.addedWrites) || "无") + (usesDeliveryRed(task) ? "。"+deliveryRedInstruction : "");
+          } else if (isController(currentRole,task) && q.from===task.developerId) {
+            const check = task.testMode && assistance().previewQuestionScope(this,s,task,q,q.scopeCheck?.source==="developer" ? q.scopeCheck.request : undefined);
+            if (check) {
+              receipt.scopeCheck = check;
+              scopeNote = "\n本次答复没有新增写权限。" + (check.state==="eligible" ?
+                "若裁决要求修改且符合票面授权，请先用 registerScope " + JSON.stringify({taskId:task.id,...check.request,reason:"按主控裁决申请新增范围"}) +
+                "，收到 applied 后才写。" : assistance().scopeHint(check));
+            }
+          }
           const blocked = args.resume === false ? "resume-disabled" : !isController(currentRole, task) ? "answerer-not-controller" :
             this.questionScope(s, task, q) !== "developer" ? "question-not-developer" : !q.blocking ? "question-not-blocking" :
             task.state !== "paused" ? "task-not-paused" : this.blockingQuestions(s, task, "developer").length ? "other-blocking-questions" : null;
@@ -3329,7 +3595,7 @@ export class Workflow {
           }
           if (q.from !== currentRole.id) {
             const recipient = s.roles.find(role => role.id === q.from);
-            const notice = this.notice(s, q.from, "answer:" + q.id, "问题已答复：" + q.answer, task.id);
+            const notice = this.notice(s, q.from, "answer:" + q.id, "问题已答复：" + q.answer + scopeNote, task.id);
             if (recipient) this.updateDeliveryBlock(s, recipient);
             receipt.delivery = this.messageDelivery(s, { to: q.from }, notice);
           }
@@ -3388,6 +3654,10 @@ export class Workflow {
         default:
           throw Error("未知命令");
       }
+      if (["planIntake", "dispatchPlan"].includes(command)) validateContractPlan(s, args.requirementId);
+      if (subject?.testMode && ["registerScope","registerChecks","insertSchedule","reviseSchedule",
+          "supersede","releaseSchedule","abandonTask"].includes(command)) validateContractPlan(s, subject.requirementId);
+      recordControllerAction(s,currentRole,command,args,result,previousWrites);
       if (workNotice) this.confirmResponsibility(s, currentRole, workNotice, command);
       // Round acceptance preserves frozen baselines. Scheduling runs on its own loop.
       if (!["unbindRole", "closeRound"].includes(command) && (command !== "check" || !args.async)) this.schedule(s);
@@ -3397,6 +3667,7 @@ export class Workflow {
         result.round = round;
         result.state = round.state === "ready" ? "awaiting_user" : "waiting_round";
         if (round.state === "ready") result.nextAction = { command: "roundAcceptance", args: { requirementId } };
+        Object.assign(result, pendingLessonSummary(s, currentRole, requirementId, round.state === "ready" ? undefined : args.taskId));
         for (const item of round.pending) {
           if (!item.taskId) continue;
           const reader = find(s.tasks, item.taskId);
@@ -3452,6 +3723,7 @@ export class Workflow {
     return hashCandidate(s, task);
   }
   verifyAcceptance(s, task, adopt, git) {
+    if (adopt && task.testMode) assertContractCurrent(s,task,true);
     let historicalCommit;
     if (task.verification) {
       historicalCommit = this.verifyScope(s, task, undefined, adopt, git).drift?.historicalCommit;
@@ -3492,6 +3764,7 @@ export class Workflow {
         checkedTickets: steps.length + skipped.length, totalTickets: tickets.length, scannedFiles: 0 });
       let git;
       try {
+        if (task.testMode) assertContractCurrent(s,task,true);
         verify(!task.acceptance, "contract-invalid", "票据已有验收记录");
         const job = s.checkJobs.find(row => jobIncludes(row, task.id) && activeCheck(row));
         if (job) {
@@ -3701,6 +3974,7 @@ export class Workflow {
   }
   resumeSilentTask(s, task, role, reason) {
     need(isController(role, task), "仅本项目主控可 resumeTask");
+    need(!task.readSuspension, "原票已临时让出读取，请先核对补票交付或撤销让出");
     need(activeTaskIntervention(task)?.mode !== "stop", "停写请求正在收口，请先用 diagnoseTask 核对");
     need(!s.checkJobs.some(job => jobIncludes(job, task.id) && activeCheck(job)), "原票仍有未完成检查，请等检查收口");
     const stage = task.pausedFrom ?? task.state;
@@ -3714,7 +3988,7 @@ export class Workflow {
     if (["assigned", "paused", "rework"].includes(stage))
       this.assertQuestionsAnswered(s, task, "developer");
     const member = s.roles.find(item => item.id === task.assignee);
-    const turnId = member && memberStall(member, Date.now(), this.execution);
+    const turnId = member && memberStall(s, member, Date.now(), this.execution);
     if (turnId && !releasedTaskScope(task) && ["assigned", "rework", "reviewing"].includes(task.state)) {
       const notice = this.notice(s, member.id, `resume:${task.id}:${task.scheduleVersion ?? 0}:${turnId}`,
         "主控要求沿原票续接：" + reason, task.id);
@@ -3724,7 +3998,7 @@ export class Workflow {
     if (task.pausedFrom === "reviewing") task.pausedFrom = "waiting_review";
     const result = resumeTask(s, task, role, reason);
     for (const notice of s.notices)
-      if (notice.taskId === task.id && /^(dispatch|review|check|check-revision-requested|owner-silent|delivery-blocked):/.test(notice.key))
+      if (notice.taskId === task.id && (isCheckRevisionNotice(notice) || /^(dispatch|review|check|owner-silent|delivery-blocked):/.test(notice.key)))
         notice.readAt ??= Date.now();
     if (task.state === "waiting_verification") {
       const member = recoveringFingerprint(task) ? task.developerId : role.id;
@@ -4098,7 +4372,7 @@ export class Workflow {
     (task.scheduleHistory ??= []).push(audit);
     this.store.event("checks.budget-revised", { taskId: task.id, ...audit });
     return { state: "stored", taskId: task.id, budgetChangedChecks: changed,
-      nextAction: this.revisedChecksNextAction(s, task, git, requiresRebind, "预算已修订，沿原票恢复检查") };
+      ...this.finishCheckRevision(s, task, git, requiresRebind, "检查预算修订已登记") };
   }
   deliveredScheduleError(task, message) {
     const nextAction = { command: "rework", args: { taskId: task.id, adjustScope: true, reason: "重新核对调度与冻结证据" } };
@@ -4217,15 +4491,21 @@ export class Workflow {
     }
     return { git: this.verifyScope(s, task, role, adopt, git) };
   }
-  revisedChecksNextAction(s, task, git, requiresRebind, reason) {
-    const refresh = { command: "reviseSchedule", args: { taskId: task.id, reason } };
-    if (!requiresRebind) return refresh;
-    const diagnosis = this.diagnoseTask(s, task, git);
-    if (diagnosis.historyAdvance?.historyAdvance) {
-      Object.assign(refresh.args, { refreshBaseline: true, expectedHead: git.head });
-      return refresh;
+  finishCheckRevision(s, task, git, requiresRebind, summary) {
+    const args = { taskId: task.id, reason: summary + "，沿原票恢复调度" };
+    // Keep the developer's schedule handoff compatible. Only the controller can resume.
+    let nextAction = { command: "reviseSchedule", args };
+    if (requiresRebind) {
+      const diagnosis = this.diagnoseTask(s, task, git);
+      if (diagnosis.historyAdvance?.historyAdvance)
+        Object.assign(args, { refreshBaseline: true, expectedHead: git.head });
+      else nextAction = diagnosis.nextAction ?? { command: "diagnoseTask", args: { taskId: task.id } };
     }
-    return diagnosis.nextAction;
+    const action = requiresRebind ? nextAction : { ownerRole: "controller", command: "resumeTask", args };
+    const notice = this.notice(s, controller(s, task.projectId).id, `check-revision-registered:${task.id}:${task.scheduleVersion}`,
+      `${summary}，原票仍暂停。请主控核对后执行 ${action.command}。`, task.id);
+    notice.nextAction = action;
+    return { nextAction, controllerNoticeId: notice.id };
   }
   confirmCommit(s, task, args, role, operationId) {
     if (args.confirmReadDrift !== undefined) {
@@ -4345,6 +4625,20 @@ export class Workflow {
     const holders = projectTasks.filter(peer => peer.id !== task.id && !releasedTaskScope(peer) &&
       (activeScope(peer) || ["queued", "trial", "ready"].includes(peer.state)));
     attachFileOwnership(git, project, task, holders, () => this.legacyFileVersions(s, task.projectId));
+    if (task.testMode && task.baseline && git.indexClean && git.branch === task.baseline.branch && git.head === task.baseline.head) {
+      const ordinary = git.matchesFileVersion;
+      const history = deliveryLookup(s,task,git);
+      git.matchesFileVersion = file => {
+        if (overlaps([file],git.protectedInputs)) return false;
+        if (ordinary(file)) return true;
+        if (!git.hasFileVersion(file)) return false;
+        try { return Boolean(history.lookup(file)); }
+        catch (error) {
+          if (error.verificationCode === "ownership-timeout") throw error;
+          return false;
+        }
+      };
+    }
     const peerOwners = Object.entries(task.baseline?.confirmedForeignOwners ?? {});
     if (peerOwners.length) {
       const peers = new Map(s.tasks.filter(peer => peer.id !== task.id && peer.projectId === task.projectId && activeScope(peer))
@@ -4614,7 +4908,9 @@ export class Workflow {
     }
   }
   recoveryPlan(s, task, diagnosis, role, reason) {
-    if (pausedByIntervention(task) || diagnosis.classification === "task-stop-requested")
+    if (task.readSuspension || diagnosis.nextAction?.command === "suspendReads")
+      return { candidate: null, executable: false, remainingBlockers: [diagnosis.reason] };
+    if (pausedByIntervention(task) || ["task-stop-requested", "session-waiting"].includes(diagnosis.classification))
       return { candidate: null, executable: false, remainingBlockers: [diagnosis.reason] };
     const make = (command, args = {}) => ({ command, args: { taskId: task.id, reason: reason ?? "按原票诊断恢复", ...args } });
     const suggestion = diagnosis.nextAction;
@@ -4651,6 +4947,7 @@ export class Workflow {
     return { ...this.tryRecovery(s, role, candidate), ...(explicit && { requiresConfirmation: true }) };
   }
   diagnoseTask(s, task, knownGit) {
+    if (task.readSuspension) return suspensionDiagnosis(s, task);
     const action = (command, fields = {}) => ({ command, args: { taskId: task.id, ...fields } });
     const interventionPause = pausedByIntervention(task);
     const stopChoices = interventionPause ? { intervention: task.intervention, stopRemedies: [
@@ -4739,9 +5036,11 @@ export class Workflow {
         actionRequired: { ...action("reviseSchedule"), requiredParameters: ["after", "reason"], ownerRole: "controller" },
       });
     const deliveryIssue = task.deliveryIssue && ["assigned", "rework", "paused"].includes(task.state) && task.deliveryIssue;
-    const sessionIssue = () => result("session-recovery-needed", deliveryIssue.detail,
+    const wait = sessionWait(s, task);
+    const sessionIssue = () => wait ? result("session-waiting", wait.reason, wait.nextAction,
+      { waitingFor: wait.waitingFor, recovery: {} }) : result("session-recovery-needed", deliveryIssue.detail,
       action("resumeTask", { reason: "宿主会话已恢复，沿原票重新准入与投递" }), { deliveryIssue });
-    if (deliveryIssue && !task.baseline) return sessionIssue();
+    if ((deliveryIssue || wait) && !task.baseline) return sessionIssue();
     const scopeConflictResult = () => {
       const peer = s.tasks.find(item => item.id === task.scopeConflict.taskId);
       const shared = task.scopeConflict.sharedInput || task.scopeConflict.pendingCommit;
@@ -4789,6 +5088,20 @@ export class Workflow {
       scannedGit = git;
       assertFrozenTicket(root, task, git, s.plans.find(plan => plan.id === task.planId));
       ownershipIgnoreDetails = git.ownershipIgnoreDetails;
+      if (task.testMode && task.state === "trial" && this.hash(s,task) !== task.candidate) {
+        const history = historicalDelivery(s,task,git);
+        if (history?.pending) {
+          const attention = s.tasks.find(peer => history.pending.includes(peer.id) &&
+            ["changes_requested","blocked","paused","ready"].includes(peer.state));
+          return result("waiting-successor", attention ? "请先核对后继票 " + attention.ticketKey + " 的待处理事项，保留原交付。" :
+            "后继票尚在处理共享写入，等其汇总后重新核对。",
+            attention ? {command:"diagnoseTask",args:{taskId:attention.id}} : null,
+            {waitingFor:attention?.id ?? history.pending[0],pendingTasks:history.pending});
+        }
+        if (history) return result("verified-history",
+          "原票交付和后继版本均已核对。保留原回执，整轮验收仍须核对当前版本。",
+          { command:"roundAcceptance", args:{requirementId:task.requirementId} }, { deliveryChain:history.paths });
+      }
       if (task.state === "paused" && !task.candidate) {
         const job = s.checkJobs.findLast(item => preparationRevision(s, task, item));
         if (job) {
@@ -5023,7 +5336,7 @@ export class Workflow {
       if (suggested) return result("write-scope-review", task.waitReason, suggested.nextAction,
         { suggestedTests: suggested.suggestedTests, actionRequired: { ...suggested.nextAction, requiredParameters: ["reason"] } });
       if (task.state === "queued" && task.scopeConflict) return scopeConflictResult();
-      if (deliveryIssue) return sessionIssue();
+      if (deliveryIssue || wait) return sessionIssue();
       if (redScopeUnverified) {
         const pending = s.checkJobs.some(job => jobIncludes(job, task.id) && activeCheck(job));
         return result("red-baseline-unverified", "无法证明原取红快照覆盖当前写集。核对未实现版本的历史提交后，单独续接取红快照。",
@@ -5031,9 +5344,17 @@ export class Workflow {
           { actionRequired: { ...action("reviseSchedule", { realignRedBaseline: true, expectedHead: git.head }),
             requiredParameters: ["redBaselineHead", "reason"], ownerRole: "controller" } });
       }
+      if (task.scopeWait) return result("scope-waiting",
+        "新增文件仍被占用，收到变更通知后由原责任开发用新操作编号重新登记。", null, {peerId:task.scopeWait.peerId});
+      if (needsFileRegistration(task)) return result("scope-not-registered",
+        "责任开发须先只读定位，再用 registerScope 登记预授权内的具体文件和理由。",
+        { ...action("registerScope"), ownerRole:"developer", ownerId:task.developerId, requiredParameters:["reason"] },
+        { scopePending:true });
       if (task.developerChecksPending) return result("checks-not-registered",
         "责任开发应在保持原取红实现的情况下用 registerChecks 冻结检查；原票的验收、资源与读写边界已冻结",
-        { ...action("inspect", { section: "full" }), ownerRole: "developer", ownerId: task.developerId },
+        { ...(task.testMode && task.scopePolicy
+          ? { ...action("registerChecks"), requiredParameters:["checks"] }
+          : action("inspect", { section: "full" })), ownerRole:"developer", ownerId:task.developerId },
         { developerChecksPending: true });
       if (task.candidate && !historicalCommit && this.hash(s, task) !== task.candidate) return result("contract-invalid",
         "候选输入已变化，须按原票重新交付", action("rework", { reason: "已核对候选输入变化，按原票重新交付" }));
@@ -5068,16 +5389,19 @@ export class Workflow {
           return result("checks-invalidated", expired, next, { ...blocker, actionRequired: next,
             evidence: { command: "checkEvidence", args: { jobId: job.id } } });
         }
+        const review = sharedInputReview(s, task, job);
         return result(job?.classification ?? "evidence-missing", `检查 ${check.id}：${job?.error ?? "缺少有效回执"}`,
           inactiveDeveloper && suggestion.returnToOwner ? { ...suggestion.returnToOwner, ownerRole: "controller" } : suggestion, { message:suggestion.message,blocker: "checks-missing", checkId: check.id,
               ...(job?.receipt?.redProofDiagnostics && { redProofDiagnostics: job.receipt.redProofDiagnostics }),
+              ...(review && { sharedInputReview: review }),
               ...(leadCheck(check) && (!job || failedProbe) &&
                 !s.checkJobs.some(item => jobIncludes(item, task.id) && activeCheck(item)) &&
                 { actionRequired: this.leadCheckRevisionAction(task, check) }),
               ...(inactiveDeveloper && { reference: evidenceNextAction(task, check, controller(s, task.projectId)?.id) }),
               ...(job&&{evidence:{command:activeCheck(job)?'checkStatus':'checkEvidence',args:activeCheck(job)?{taskId:task.id}:{jobId:job.id}}}),
           ...(job?.environmentFailure && { environmentFailure: true, environmentFailureReason: job.environmentFailureReason,
-            hint: suggestion.message??job.hint, membersCanRetry: job.membersCanRetry }),
+            hint: job.receipt?.redProofDiagnostics?.verdict === "preparation-failed" ? job.hint : suggestion.message ?? job.hint,
+            membersCanRetry: job.membersCanRetry }),
           ...(job?.classification==='preparation-timeout' && preparationTiming(job.check,job.receipt)) });
       };
       if (task.state === "changes_requested") {
@@ -5258,6 +5582,14 @@ export class Workflow {
     catch (error) {
       if (error.verificationCode === "ownership-timeout") throw error;
       verify(false, "contract-invalid", "redBaselineHead 须为当前 HEAD 或其祖先");
+    }
+    // The recorded Git commit is only the base layer of a verified handoff.
+    // A redundant request from an older controller must not discard overlays.
+    if (usesDeliveryRed(task) && head === task.redBaseline.head) {
+      assertRedDeliveryScope(task);
+      const projected = projectImplementationBaseline(root, task, task.writes, task.redBaseline);
+      verify(projected, "contract-invalid", "无法核对原交付副本，请保留现场，核对承接记录");
+      return projected;
     }
     const proof = implementationSnapshotAtCommit(root, task, head);
     verify(proof, "contract-invalid", "无法从 redBaselineHead 读取当前写集的实现");
@@ -5540,7 +5872,7 @@ export class Workflow {
       try { if (output) recordedOutput = readFileSync(output, "utf8"); } catch {}
       receipt = { ...receipt, ...detectEnvironmentFailure(receipt, recordedOutput, receipt.startedAt ?? job.startedAt, job.check) };
       receipt = {...receipt,...checkEvidenceFacts(job.check,receipt,recordedOutput)};
-      if (receipt.environmentFailure) Object.assign(receipt, { failureOutputSeen: false, classification: "environment-failed", ...environmentRetry(job) });
+      if (receipt.environmentFailure) Object.assign(receipt, { failureOutputSeen: false, classification: "environment-failed", ...environmentRetry(job, receipt) });
     if (receipt.timedOut && !receipt.redProofDiagnostics) receipt = { ...receipt, uncertain: true };
       if (job.check.stage === "red") receipt = { ...receipt,
         redProofScope: job.redProofScope ?? job.files.filter(file => !job.check.inputs.includes(file)),
@@ -5613,7 +5945,7 @@ export class Workflow {
       return;
     }
     if (["failed", "uncertain"].includes(result.state) && result.environmentFailure) {
-      Object.assign(result, { classification: "environment-failed", error: environment.reason, ...environmentRetry(job) });
+      Object.assign(result, { classification: "environment-failed", error: environment.reason, ...environmentRetry(job, receipt) });
       return;
     }
     if (job.check.stage === "red" && result.state === "failed" && intactOutput(result) &&
@@ -5660,6 +5992,8 @@ export class Workflow {
       !receipt.timedOut && !receipt.truncated && Number.isInteger(receipt.exitCode) && intactOutput(result)) {
       result.error ??= `检查 ${job.check.id} 实测退出码 ${receipt.exitCode}，预期 ${job.check.expectedExit}` +
         (receipt.expectedOutputSeen ? "" : "；缺少预期输出标记");
+      if (receipt.exitCode === 0 && !receipt.expectedOutputSeen && job.check.expectedOutput && result.evidenceKind === "compile")
+        result.error += "。静默编译成功时可在授权修订中省略 expectedOutput 或填空串，当前配方仍要求匹配输出";
       if (job.check.stage !== "red" && receipt.exitCode !== job.check.expectedExit &&
         (job.check.failureOutput && receipt.failureOutputSeen || result.evidenceKind === 'probe' && receipt.exitCode !== 0 && result.errorStackSeen || result.evidenceKind === 'compile' && receipt.exitCode !== 0 && result.compileErrorSeen)) {
         result.classification ??= "quality-failed";
@@ -5720,7 +6054,7 @@ export class Workflow {
     if (receiver) this.notice(s, receiver, `batch:${job.id}:${job.state}`, `累计验证 ${batch.check.id} ${job.state}`, batch.taskIds[0]);
   }
   scheduleBatches(s) {
-    for (const batch of s.validationBatches.filter((entry) => entry.state === "waiting")) {
+    for (const batch of s.validationBatches.filter(waitingBatch)) {
       const tasks = batch.taskIds.map((id) => find(s.tasks, id));
       if (!tasks.every((task) => task.state === "waiting_batch")) continue;
       const files = this.batchFiles(s, batch);
@@ -5750,7 +6084,8 @@ export class Workflow {
   view(s, role) {
     return {
       roleDuplicateDiagnostics: (s.roleDuplicateDiagnostics ?? []).filter(item => !role || s.roles.find(member => member.id === item.roleId)?.projectId === role.projectId),
-      projects: s.projects.filter((p) => !role || p.id === role.projectId),
+      projects: s.projects.filter((p) => !role || p.id === role.projectId)
+        .map(({lessons,interfaceContracts,scopeModules,...visible}) => visible),
       roles: s.roles
         .filter(
           (r) => !r.archivedAt && (!role || r.projectId === role.projectId),
@@ -5778,6 +6113,7 @@ export class Workflow {
         .filter((t) => !role || t.projectId === role.projectId)
         .map((task) => ({
           id: task.id, ticketKey: task.ticketKey, planId: task.planId, requirementId: task.requirementId, dependencies: task.dependencies,
+          ...(task.testMode && {testMode:true}),
           title: task.title, state: task.state, assignee: task.assignee, risk: task.risk,
           ...ownerStatus(s,task),
           ...supersessionHint(s,task),
@@ -5798,19 +6134,15 @@ export class Workflow {
     if (releasedTaskScope(task)) return { deliveryState: ['superseded','abandoned'].includes(task.state) ? task.state : "scope-released" };
     if (!task.developerId) return {};
     const role = s.roles.find((item) => item.id === (task.assignee ?? task.developerId));
-    if (role && task.assignee === role.id && activeMemberTicket(task) && memberStall(role, Date.now(), this.execution)) {
+    if (role && task.assignee === role.id && activeMemberTicket(task) && memberStall(s, role, Date.now(), this.execution)) {
       owner.ownerState = "stalled-turn";
       owner.blockers = owner.blockers.filter(item => item.code !== "running-turn");
       owner.blockers.push({ code: "stalled-turn", detail: "原回合持续无活动，主控可核对提问并向原票答复或续接。" });
       owner.silent = false;
     }
-    if (role?.archivedAt && ["queued", "assigned", "rework", "reviewing", "paused", "blocked"].includes(task.state)) {
-      const issue = { code: "member-archived", reason: "member-archived", roleId: role.id,
-        detail: `原责任成员「${role.name}」已归档，原票等待主控处理。` };
-      return { ...owner, deliveryState: "blocked", blockedBy: [issue], deliveryIssue: issue };
-    }
-    const blocker = task.state === "accepted" ? null : bridgeToolsBlocker(role);
-    if (blocker) return { deliveryState: "blocked", blockedBy: [blocker], deliveryIssue: blocker };
+    const blocker = ticketDeliveryBlocker(task, role);
+    if (blocker) return { ...(blocker.code === "member-archived" && owner),
+      deliveryState: "blocked", blockedBy: [blocker], deliveryIssue: blocker };
     const block = role && ["assigned", "rework", "reviewing", "paused"].includes(task.state) && this.deliveryBlock(s, role);
     const recipient = block && soleMessageRecipient(s.tasks, task);
     if (block && s.notices.some(notice => block.noticeIds.includes(notice.id) && belongsToTicket(notice, task.id, recipient))) {
@@ -5848,8 +6180,8 @@ export class Workflow {
   }
   scopeConflict(s, task, peer) {
     const peerRole = s.roles.find((role) => role.id === (peer.assignee ?? peer.developerId))?.kind ?? "unknown";
-    const remedyFor = kind => scopeConflictRemedy(s, task, peer, kind,
-      after => prepareDependencyEdit(s, task, after));
+    const remedyFor = kind => (kind === "write/read" && readSuspensionRemedy(s, peer, task)) ||
+      scopeConflictRemedy(s, task, peer, kind, after => prepareDependencyEdit(s, task, after));
     return scopeConflict(task, peer, peerRole, remedyFor);
   }
   checkBlocksAdmission(s, task) {
@@ -5861,13 +6193,25 @@ export class Workflow {
   }
   dependencyProof(s, task, predecessor, now, record = () => {}) {
     const dep = predecessor.id;
+    if (predecessor.testMode && terminalDependency.includes(predecessor.state)) assertContractCurrent(s,predecessor);
     if (predecessor.state === "trial" && predecessor.verification && predecessor.baseline?.fingerprintEol !== fingerprintEol)
       return false;
     if (task.dependencyStages?.[dep] === "accepted") return predecessor.state === "accepted";
     if (!terminalDependency.includes(predecessor.state) || verificationMode(predecessor) === "missing-contract") return false;
     const historical = task.dependencyReceipts?.[dep] ?? recoverAdmittedDependency(task, predecessor, s.checkJobs, intactOutput);
-    if (historical) record(historical);
-    if (dependencyReceiptValid(historical, predecessor, s.checkJobs, intactOutput)) return true;
+    if (historical && (!predecessor.testMode || task.admittedAt)) record(historical);
+    if (dependencyReceiptValid(historical, predecessor, s.checkJobs, intactOutput) &&
+        (!predecessor.testMode || task.admittedAt &&
+          historical.jobs.every(p => !s.checkJobs.find(job => job.id === p.id)?.invalidated))) return true;
+    if (task.testMode && predecessor.testMode && task.requirementId === predecessor.requirementId &&
+        predecessor.state === "trial" && this.hash(s,predecessor) !== predecessor.candidate) {
+      const history = historicalDelivery(s,predecessor,this.ownershipGit(s,predecessor));
+      if (history?.pending) return false;
+      if (history) {
+        record({...dependencyReceipt(predecessor,history.jobs,now),deliveryChain:history.paths});
+        return true;
+      }
+    }
     const scope = predecessor.verification && (predecessor.state !== "accepted" || predecessor.candidateScope === 2)
       ? this.verifyScope(s, predecessor) : undefined;
     const historicalCommit = scope?.drift?.historicalCommit;
@@ -5927,25 +6271,90 @@ export class Workflow {
     }
     return warnings;
   }
-  schedule(s, now = Date.now()) {
+  admissionBlocker(s, task, conflicts, now) {
+    let conflict = null;
+    for (const peer of conflicts) {
+      conflict = this.scopeConflict(s, task, peer) ?? null;
+      if (conflict) break;
+    }
+    if (conflicts.some(t => t.assignee === task.developerId && !["paused", "queued"].includes(t.state)))
+      return { conflict, kind: "member", reason: "开发者已有责任" };
+    if (conflict) return { conflict, kind: "resource", reason: conflict.message };
+    const target = s.roles.find(role => role.id === task.developerId);
+    if (target?.resumeTaskAfter)
+      return { kind: "member", reason: "等待成员恢复后的新心跳，再重新准入" };
+    const unavailable = target && dispatchAvailability(target);
+    if (["offline", "unbound", "disabled", "jobs-unknown"].includes(unavailable))
+      return { kind: "member", reason: deliveryLabels[unavailable] };
+    if (this.checkBlocksAdmission(s, task))
+      return { kind: "resource", reason: "等待检查作业释放输入或共享资源" };
+    const oldFailure = task.preflightFailure;
+    if (task.verification && oldFailure?.version === (task.scheduleVersion ?? 0) &&
+        now - (oldFailure.checkedAt ?? 0) < 30000)
+      return { kind: null, reason: oldFailure.reason };
+    return { kind: null, reason: null };
+  }
+  schedule(s, now = Date.now(), { heartbeat = false } = {}) {
+    for (const task of s.tasks) if (task.readSuspension)
+      resumeSuspendedReads(this, s, task, controller(s, task.projectId), now);
+    if (s.tasks.some(t => t.scopeWait)) grants().resumeScopeRequests(this,s);
     for (const task of s.tasks) this.finishTaskStop(s, task, now);
     this.scheduleBatches(s);
+    // Reuse proofs only during this synchronous pass and only until the next
+    // assignment. Granting a writer changes which versions may be consumed.
+    const freshProofs = new Map();
+    let activeScopes;
+    const blockerFor = task => {
+      activeScopes ??= s.tasks.filter(activeScope);
+      return this.admissionBlocker(s, task, activeScopes.filter(peer => peer.id !== task.id), now);
+    };
     for (const task of s.tasks) {
       if (task.state !== "queued") recordAdmissionWait(task, null, now);
       if (task.state === "queued") {
-        const conflicts = s.tasks.filter((peer) => peer.id !== task.id && activeScope(peer));
         const previousFailures = task.dependencyWaitFailures ?? {};
         const failures = {}, fingerprintBlocked = new Set();
-        const blockers = task.dependencies.filter((dep) => {
+        const fresh = task.testMode && !task.admittedAt;
+        // A previous pass already reached a member/resource gate. Check the
+        // gate first on polling ticks only. No proof survives a gate opening:
+        // admission below still replays the live dependency and Git checks.
+        const priorWait = task.admissionWait?.current?.kind;
+        const recheckGate = heartbeat && task.dependencies.length && !task.dependencyWaitFailures &&
+          (priorWait === "member" || priorWait === "resource" || !priorWait && task.preflightFailure);
+        const pending = (fresh || recheckGate) && task.dependencies.filter(dep => {
+          const peer = find(s.tasks,dep);
+          return task.dependencyStages?.[dep] === "accepted" ? peer.state !== "accepted" :
+            !terminalDependency.includes(peer.state);
+        });
+        if (recheckGate && !pending.length) {
+          const gate = blockerFor(task);
+          if (gate.reason) {
+            task.scopeConflict = gate.conflict ?? null;
+            task.waitReason = gate.reason;
+            recordAdmissionWait(task, gate.kind, now);
+            continue;
+          }
+        }
+        // Do not replay every frozen log and Git check on every heartbeat
+        // while a different required predecessor is still in progress.
+        const dependencies = fresh && pending.length ? pending : task.dependencies;
+        const blockers = dependencies.filter((dep) => {
           const predecessor = find(s.tasks, dep);
           if (predecessor.state === "trial" && predecessor.verification && predecessor.baseline?.fingerprintEol !== fingerprintEol) {
             fingerprintBlocked.add(dep);
             return true;
           }
           try {
-            return !this.dependencyProof(s, task, predecessor, now, receipt => {
+            const reusable = fresh && predecessor.testMode && task.requirementId === predecessor.requirementId &&
+              task.dependencyStages?.[dep] !== "accepted";
+            if (reusable && freshProofs.has(dep)) {
+              (task.dependencyReceipts ??= {})[dep] = freshProofs.get(dep);
+              return false;
+            }
+            const passed = this.dependencyProof(s, task, predecessor, now, receipt => {
               (task.dependencyReceipts ??= {})[dep] = receipt;
             });
+            if (passed && reusable) freshProofs.set(dep,task.dependencyReceipts[dep]);
+            return !passed;
           } catch (error) {
             const failure = failures[dep] = {
               since: previousFailures[dep] && previousFailures[dep].code !== "contract-invalid" ? previousFailures[dep].since : now,
@@ -5976,38 +6385,16 @@ export class Workflow {
         if (Object.keys(failures).length) task.dependencyWaitFailures = failures;
         else delete task.dependencyWaitFailures;
         const blocked = blockers[0];
-        const conflict = !blocked && conflicts.map((peer) => this.scopeConflict(s, task, peer)).find(Boolean);
-        const memberBusy = !blocked && conflicts.some((t) => t.assignee === task.developerId && !["paused", "queued"].includes(t.state));
-        task.scopeConflict = conflict || null;
-        let waitKind = blocked ? "dependency" : memberBusy ? "member" : conflict ? "resource" : null;
+        // A long verification can cross a heartbeat freshness deadline.
+        const wait = blocked ? null : blockerFor(task);
+        task.scopeConflict = wait?.conflict ?? null;
+        const waitKind = blocked ? "dependency" : wait.kind;
         const blockedTicket = blocked && (find(s.tasks, blocked).ticketKey ?? blocked);
         let reason = blocked
           ? fingerprintBlocked.has(blocked) ? `前置 ${blockedTicket} 待口径续接`
           : "等待前置：" + blockedTicket + " · " + (task.dependencyStages?.[blocked] === "accepted" ? "用户验收" : "有效验证") +
             (failures[blocked] ? " · " + failures[blocked].reason : "")
-          : memberBusy
-            ? "开发者已有责任"
-            : conflict
-              ? conflict.message
-              : null;
-        const target = s.roles.find((role) => role.id === task.developerId);
-        const unavailable = target && dispatchAvailability(target);
-        if (!reason && target?.resumeTaskAfter) {
-          reason = "等待成员恢复后的新心跳，再重新准入";
-          waitKind = "member";
-        }
-        if (!reason && ["offline", "unbound", "disabled", "jobs-unknown"].includes(unavailable)) {
-          reason = deliveryLabels[unavailable];
-          waitKind = "member";
-        }
-        if (!reason && this.checkBlocksAdmission(s, task)) {
-          reason = "等待检查作业释放输入或共享资源";
-          waitKind = "resource";
-        }
-        const oldFailure = task.preflightFailure;
-        if (!reason && task.verification && oldFailure?.version === (task.scheduleVersion ?? 0) &&
-            now - (oldFailure.checkedAt ?? 0) < 30000)
-          reason = oldFailure.reason;
+          : wait.reason;
         let admissionInputs;
         if (!reason && (task.verification || task.reads?.length)) {
           try {
@@ -6030,13 +6417,17 @@ export class Workflow {
             if (!task.baseline && task.verification) {
               const git = getGit();
               assertFrozenTicket(project.root, task, git, s.plans.find(plan => plan.id === task.planId));
-              const baseline = scopeBaseline(project.root, task, this.foreignWrites(s, task), git);
+              const inheritedScope = task.testMode && task.scopePolicy &&
+                grants().admissionHandoff(this,s,task,git,project.root);
+              const baseline = scopeBaseline(project.root, inheritedScope ? {...task,ownedDirty:inheritedScope.ownedDirty} : task,
+                this.foreignWrites(s, task), git);
               for (const input of admissionInputs ?? []) sharedInputBytes(project.root, input);
+              if (inheritedScope) grants().bindAdmission(task,baseline,inheritedScope,project.root);
               task.baseline = baseline;
               const inheritedImplementation = task.baseline.admissionOwnedDirty.filter(file =>
                 !coversPath(task.verification.testWrites, file));
               if (inheritedImplementation.length) task.redInheritedWrites = inheritedImplementation;
-              if (inheritedImplementation.length && (task.developerChecksPending ||
+              if (!task.redBaseline && inheritedImplementation.length && (task.developerChecksPending ||
                   task.verification.checks.some(check => check.stage === "red"))) {
                 const inherited = this.inheritedRedBaseline(s, task, project.root, git);
                 const headFallback = task.upstreamRedTaskId || s.tasks.some(peer => peer.supersededBy === task.id) ||
@@ -6068,6 +6459,7 @@ export class Workflow {
         task.waitReason = reason;
         if (!reason) {
           if (admissionInputs?.length) task.sharedInputs = admissionInputs;
+          if (task.scopePending && !needsFileRegistration(task)) delete task.scopePending;
           if (task.preflightFailure) {
             const lead = controller(s, task.projectId);
             if (lead) this.notice(s, lead.id, `preflight-ready:${task.id}`,
@@ -6075,6 +6467,8 @@ export class Workflow {
           }
           delete task.preflightFailure;
           delete task.waitedForDependency;
+          freshProofs.clear();
+          activeScopes = undefined;
           task.state = task.resumeState ?? (task.revision > 1 ? "rework" : "assigned");
           const resumed = task.resumePending === true;
           delete task.resumeState; delete task.resumePending; delete task.deliveryIssue;
@@ -6085,10 +6479,12 @@ export class Workflow {
             s,
             task.assignee,
             dispatchNotice(task),
-            "开发任务：" + task.title + (task.redBaseline?.head && task.redBaseline.sources !== task.baseline?.sources
+            "开发任务：" + task.title + (usesDeliveryRed(task) ? "。"+deliveryRedInstruction :
+              task.redBaseline?.head && task.redBaseline.sources !== task.baseline?.sources
               ? `。已选定取红提交 ${task.redBaseline.head}。需要登记检查或重新取红时，先保存在途实现和测试，再使用该提交的实现快照。` : "") +
               (task.verification ? "。inbox 含本票取证步骤，先核对 AC、准备测试数据并取红。" : "") +
-              (task.developerChecksPending ? "先用 registerChecks 冻结检查。" : "") +
+              (task.scopePending ? "先只读定位并 registerScope，获准后 registerChecks，再取红。" :
+                task.developerChecksPending ? "先用 registerChecks 冻结检查。" : "") +
               (task.baseline?.excludedPeerDirty?.length ? "。基线中已排除他人写集：" + summarizePaths(task.baseline.excludedPeerDirty) : ""),
             task.id,
           );
@@ -6114,6 +6510,7 @@ export class Workflow {
         if (!reviewer && !s.roles.some((r) => r.kind === "reviewer" && r.projectId === task.projectId && r.enabled && !r.archivedAt))
           this.notice(s, controller(s, task.projectId).id, `review-blocked:${task.id}:${task.revision}`, "高风险票缺少已开启的独立审查者：" + task.title, task.id);
         if (reviewer) {
+          activeScopes = undefined;
           task.state = "reviewing";
           task.assignee = reviewer.id;
           this.notice(
@@ -6197,7 +6594,8 @@ export class Workflow {
   }
   patrol(s, now, liveIds = new Set(), provider = "dsh") {
     for(const task of s.tasks) {
-      const status=updateOwnerSilence(s,task,now);
+      if (!needsOwnerUpdate(task)) continue;
+      updateOwnerSilence(s,task,now);
       if(task.ownerState==="silent"&&!task.ownerSilentNotified) {
         task.ownerSilentNotified=now;
         task.deliveryIssue={reason:"member-silent",at:now,detail:"成员空闲超过 10 分钟，原责任未收口；主控可 resumeTask 恢复"};
@@ -6212,6 +6610,7 @@ export class Workflow {
         s, role, project, lead: controller(s, project.id), now,
         live: providerOf(role) === provider && liveIds.has(role.sessionId),
         notify: (...args) => this.notice(s, ...args),
+        expire: (notice, reason) => this.expireNotice(notice, reason),
       });
     }
   }
@@ -6237,6 +6636,8 @@ export class Workflow {
   }
   heartbeat(sessions, now = Date.now(), provider = "dsh") {
     need(Array.isArray(sessions) && (provider !== "dsh" || sessions.length <= 100), "sessions 无效");
+    if (!sessions.length && idleHeartbeat(this.store.view(), provider))
+      return { deliveries: [], toolHealthChecks: [] };
     return this.store.change((s) => {
       for (const session of sessions) {
         const role = s.roles.find((r) => !r.archivedAt && r.enabled && providerOf(r) === provider && r.sessionId === session.id) ??
@@ -6285,7 +6686,7 @@ export class Workflow {
         if (session.pending === 0) delete role.queueDrainWakeId;
         recordObservation(role, session, now);
         if (role.resumeTaskAfter && now >= role.resumeTaskAfter && session.pending === 0 && session.jobs === 0 &&
-            (session.state === "idle" || memberStall(role, now, this.execution) &&
+            (session.state === "idle" || memberStall(s, role, now, this.execution) &&
               s.tasks.some(t => t.developerId === role.id && t.resumePending))) delete role.resumeTaskAfter;
         const intervention = s.tasks.find(task => task.assignee === role.id && activeTaskIntervention(task))?.intervention;
         const interventionDelivery = intervention && Array.isArray(session.deliveryResults) &&
@@ -6331,7 +6732,8 @@ export class Workflow {
       }
       const liveIds = new Set(sessions.map((session) => session.id));
       for (const role of s.roles) if (providerOf(role) === provider && role.sessionId && !liveIds.has(role.sessionId)) role.bridgePresent = false;
-      this.schedule(s, now);
+      if (s.tasks.some(needsScheduling) || s.validationBatches.some(waitingBatch))
+        this.schedule(s, now, { heartbeat: true });
       if (provider === "dsh") for (const role of s.roles) {
         if (!role.archivedAt && liveIds.has(role.sessionId)) this.reportMemberStall(s, role, now);
       }
@@ -6379,7 +6781,7 @@ export class Workflow {
         const protectedController = isDshController(role);
         const controllerTurn = protectedController ? role.observation?.turn : null;
         const queueFingerprint = queueFingerprintForDelivery(role);
-        const turnId = memberStall(role, now, this.execution);
+        const turnId = memberStall(s, role, now, this.execution);
         const recoveryTurn = turnId && s.notices.some(n => n.roleId === role.id && !n.readAt && !n.workConfirmedAt && recoveryNotice(n)) ? turnId : null;
         const blocked = this.wakeBlockReason(s, role, now, recoveryTurn);
         if (blocked) {
@@ -6589,7 +6991,7 @@ export class Workflow {
     const unread = s.notices.filter(n => n.roleId === role.id && !n.readAt);
     const payload = wake.payloadNoticeIds ?? wake.noticeIds;
     const selection = selectWakeNotices(s, role, unread.filter(n => payload.includes(n.id)));
-    const recovering = wake.stalledTurnId && wake.stalledTurnId === memberStall(role, Date.now(), this.execution) &&
+    const recovering = wake.stalledTurnId && wake.stalledTurnId === memberStall(s, role, Date.now(), this.execution) &&
       !this.wakeBlockReason(s, role, Date.now(), wake.stalledTurnId) && selection.notices.some(recoveryNotice) &&
       selection.notices.every(recoveryNotice);
     return {
@@ -6737,14 +7139,16 @@ rebindCommittedWork {taskId,expectedBase,expectedHead,confirmPaths,expectedDeliv
 逐票提交后两票改过同一个文件时，redReplay 记录本票实现提交、别票报告、目标提交和补丁摘要。责任开发执行回执中的 check，程序在临时副本只撤去本票实现，并逐文件验证别票改动。按 redProofDiagnostics 核对执行结果。无法分开的补丁或不匹配的断言留在原票处理。实时加票与 insertSchedule 继续按既有规则执行。
 仅取红基线错位时，主控用 reviseSchedule {taskId,realignRedBaseline:true,expectedHead,redBaselineHead,reason} 单独续接。在途检查须先完成或对账。保留候选和检查历史。已暂停的开发票以新调度版本排队，原成员空闲后按 rework 投递。红检查退出码 0 时，先按 diagnoseTask 核对未实现的取红提交及用例选择。
 无法自动定位取红快照时，diagnoseTask 的待确认动作列出当前 HEAD 和准入 HEAD 供核对。主控确认所选提交包含必要前置、且缺少本票目标行为后，填写 redBaselineHead 和 reason，再由开发用冻结用例取得目标断言失败。
-仅写测试的票自动在冻结 Git 提交的隔离副本上取红，并使用当前冻结测试。其他票可在显式 red 检查声明 redMode:"auto-revert"。隔离基线通过时，核对该提交是否已有目标行为。checkStatus、inspect 和 diagnoseTask 可查看 redProofDiagnostics。
+仅写测试的票自动在冻结 Git 提交的隔离副本上取红，并使用当前冻结测试。其他票按本票取红指引执行，需要显式隔离时可在 red 检查声明 redMode:"auto-revert"。隔离基线通过时，核对该提交是否已有目标行为。checkStatus、inspect 和 diagnoseTask 可查看 redProofDiagnostics。
+隔离取红按本次检查 inputs 所在的工作区、包依赖和可识别的静态导入安排构建。动态依赖或路径别名用配对红绿的 preSteps 明确声明。自动构建等待提供依赖的显式步骤，显式步骤保持登记顺序。请勿移动本机 dist 或把忽略的产物列入 reads。直接执行 tsc 等静默成功检查时，省略 expectedOutput 或传空串。红检查仍须填写真实失败标记和非零退出码。
+上游交付未提交时，把实际依赖的源码与配置列入完整 reads，核对 sharedInputs。已准入的开发票停写后单独 reviseSchedule {taskId,reads,reason} 会按交付凭证补齐可验证文件，回执列出 addedSharedInputs，开发保持 paused。若 checkRevisionRevoked 为真，旧授权已失效。仍需改配方时再单独 allowCheckRevision，在 reason 写清改动并保留原隔离模式。无需修订时主控 resumeTask。
 同项目的票可复用主控已确认或成员已交付的票外文件版本。平台核对原分支、提交祖先关系、唯一归属及文件的原始 SHA-256。diagnoseTask 的 outsideOwnership.files 一次列出最多 20 个待核实文件和候选责任票，hasMore 表示还有后续项。主控核对后可用返回的参数合并确认。
 refreshBaseline 按冻结的 fingerprintEol 对照工作区和提交中的实现内容。normalize 接受仅 CRLF/LF 的差异，raw 要求原始字节一致。修复失效基线后按 nextAction 重跑红检查；再次核对相同实现会保留有效的红回执。
 归属扫描默认忽略未跟踪的 .scratch/、logs/、**/dist.bak-*/；需要核对此类路径时，在票的 writes 或 sources 中显式声明。项目显式配置 ownershipIgnores 数组时整体替换默认规则，不追加；已跟踪文件不受此过滤影响。
 interveneTask {taskId,mode:"guide"|"stop",reason}：主控向当前责任开发发按票纠偏或停写指令。成员运行中在下一执行步骤收到；stop 立即阻拦新检查和旧口径交付。成员核对当前请求后执行 ackTaskIntervention {taskId,requestId,reason}。停写回执登记后，现有检查可独立收口，全部结束后自动暂停原票。
 resolveTaskIntervention {taskId,requestId,decision:"retry"|"withdraw"|"confirm-stopped",reason,evidence?}：主控重投或撤回未确认的请求，或凭实际证据确认失联成员的原会话及写入进程已停止。仍有检查时沿 diagnoseTask 对账。停写后可调整、释放原票或登记后继票。
 yieldForSchedule {taskId,reason}：责任人停写并结束本票后台检查后交回调度。已暂停时再次确认返回 noop:true。有 stop 请求时可先登记停写，检查随后独立收口。reviseSchedule {taskId,reason,writes?,reads?,resources?,ownedDirty?,after?:[{taskId,stage}],refreshBaseline?}：主控调整未开工或已交回的原票。暂停票重新排队时回执与历史记录均含 resumed:true。发现实际写入和原票不一致时先停写。只有核实 Git 状态和已有改动归属后才 refreshBaseline。同分支安全前移且执行范围不变时，原检查仍按输入指纹和日志复核，不必仅因 HEAD 改变而重跑。
-扩写集用 reviseSchedule 提交 taskId、reason 和包含全部原路径的 writes。冻结范围已有提交漂移时，程序返回 rebind-required 和 nextAction，按回执确认归属并 rebindCommittedWork 后再执行 retry。无关提交可自动前移。新增文件在原红检查时可证与取红版本一致时保留原作业；之后实施票可以编辑这个文件。retainedChecks 列出保留的回执，invalidatedChecks 记录失效原因，rerunRed 列出需重跑的红检查。局部绿、构建和全量检查继续按各自的实际输入核验。
+需要主控手动扩写集时用 reviseSchedule 提交 taskId、reason 和包含全部原路径的 writes。冻结范围已有提交漂移时，程序返回 rebind-required 和 nextAction，按回执确认归属并 rebindCommittedWork 后再执行 retry。无关提交可自动前移。新增文件在原红检查时可证与取红版本一致时保留原作业；之后实施票可以编辑这个文件。retainedChecks 列出保留的回执，invalidatedChecks 记录失效原因，rerunRed 列出需重跑的红检查。局部绿、构建和全量检查继续按各自的实际输入核验。
 同一工作树上，一票写入、另一票读取同一文件时自动错开准入。前票汇总后按交付报告的精确字节冻结后票的只读输入，隔离取红也使用该版本。共享文件已变或来源有歧义时，按 scopeConflict 核对点名的路径和前票。两票都只读该文件时可同时执行。
 confirmForeignDirty {taskId,expectedHead,reason,confirmForeignDirty?,confirmByOwnership?,byTask?}：主控确认票外文件。严格模式按文件填写 {taskId,sha256}，确无活动写入责任时可填 taskId:null。责任方仍在写时用 confirmByOwnership:{路径:{taskId}}，或用 byTask:{责任票ID:true} 批量确认。逐文件返回 confirmed 和 rejected，已通过的项目当次入库。核对原分支、暂存区与冻结路径。
 票外指纹清理：已备案的票外路径确已缺失、Git 未跟踪且无冻结范围或在途写入责任时，自动排除旧指纹，持久化清理记为 baseline-other-auto-pruned。主控可用 reviseSchedule {taskId,pruneOutside:true,reason} 核对并清理；满足刷新条件时可与 refreshBaseline 合用。prunedOutside 列出实际移除的路径。需要明确备案时，在 confirmForeignDirty 逐路径值中传 {taskId:null,deleted:true}，由程序复验当前缺失状态。
@@ -6759,7 +7163,7 @@ releaseSchedule {taskId,reason}：主控释放已停写收尾票的调度范围�
 previewPlan 的 violations[].repair 给出可复制的 path/value；如果缺真实用例、AC 或路径而不能安全生成替代值，则标记 requiresInput，不把形状示例当成可执行检查。
 后台检查以已授权原票冻结的 argv 为准。责任角色按 checkId 提交后由后台运行，已登记的累计检查达到条件时自动排队。检查在项目根目录运行；测试数据用 LINGFLOW_TEST_DATA_ROOT。
 技术依赖用 after.stage=verified。只有用户明确要求逐票试用确认后才能继续时才选 accepted；后续票已登记时，主控核对原约定后可用 reviseSchedule 调整原票依赖。
-registerChecks {taskId,checks,browserE2E?,resources?,replace?,reason?}：仅已准入的责任开发可为 developerChecksPending 原票登记检查。保持原实现，在批准的读写范围和资源内登记红绿、full 与适用回归。修订时先停写。主控 reviseSchedule {taskId,allowCheckRevision:true,reason} 授权后，LingFlow 自动通知责任开发。开发在 paused 状态提交 replace:true、reason 和完整的开发检查配方。登记后按回执恢复原票。resumeTask 会撤销未消费的授权。变更红配方须回到原取红状态。已有可重绑的收口提交时，先登记检查修订，再由主控按回执重绑基线。原验收与主控探针保留。
+registerChecks {taskId,checks,browserE2E?,resources?,replace?,reason?}：仅已准入的责任开发可为 developerChecksPending 原票登记检查。保持原实现，在批准的读写范围和资源内登记红绿、full 与适用回归。修订时先停写。主控 reviseSchedule {taskId,allowCheckRevision:true,reason} 授权后，LingFlow 自动通知责任开发。开发在 paused 状态提交 replace:true、reason 和完整的开发检查配方。检查或预算修订登记成功后仍保持暂停，回执给出 controllerNoticeId。主控收到通知后核对 nextAction，按提示 resumeTask 或先处理基线漂移。resumeTask 会撤销未消费的授权。变更红配方须回到原取红状态。原验收与主控探针保留。
 check {taskId,checkId,async?}：责任开发提交红、绿或完整检查；主控提交独立验收或冻结的短探针。async:true 先返回作业号，归属和检查在后台完成。checkStatus {jobId} 查看结果；reused 时沿 reusedJobId 读取有效作业。票内 E2E 由开发承担，累计验证由程序后台跑。checkStatus {taskId} 默认看本票紧凑作业摘要，receipt含exitCode/failureOutputSeen/testCountSeen/environmentFailure/elapsedMs；完整作业传 detail:"full"，可配 limit/offset；checkEvidence {jobId} 读取日志。结果不明用原 operationId 对账。
 
 开发接票的 inbox 提供 evidencePlan，按 AC 准备测试数据、断言并取红。检查完成通知会提示下一步；inbox 或 checkStatus {jobId} 的 evidenceProgress 提供当前可执行的 nextAction。交付前仅用 checkStatus {taskId,fullOnly:true} 核对所有 full 回执是否有效。

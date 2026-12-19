@@ -1,6 +1,6 @@
 export const defaultTimeouts = Object.freeze({ lightMs: 5000, evidenceMs: 60000, writeMs: 300000 });
 
-const light = new Set(["list", "messages", "inbox", "context", "guide", "schema", "operation", "scopePreview"]);
+const light = new Set(["list", "messages", "inbox", "context", "guide", "schema", "operation", "scopePreview", "knowledge"]);
 const evidence = new Set(["inspect", "inspectPlan", "diagnoseTask", "describeDrift", "deliveryEvidence", "rebindCommittedWork", "checkStatus", "checkEvidence", "previewPlan", "governance", "roundAcceptance"]);
 
 export function executionPolicy(config = {}, projectId) {

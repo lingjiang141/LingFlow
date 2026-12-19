@@ -20,6 +20,7 @@ test("legacy state survives migration and repeated host telemetry leaves the bus
   old.close();
 
   const legacyReader = new Store(file, { readOnly: true });
+  assert.equal(legacyReader.businessRevision(), null);
   assert.deepEqual(legacyReader.read().roles, [role]);
   legacyReader.close();
   const store = new Store(file);

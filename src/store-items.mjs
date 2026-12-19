@@ -7,10 +7,16 @@ const collections = new Set(["projects", "requirements", "tasks", "plannedTicket
 
 export class StoreItems {
   constructor(db, readOnly) {
-    // Cold readers cross the SQLite/JS boundary once per collection.
-    this.all = db.prepare(`SELECT collection, min(position) AS first, max(position) AS last,
-      group_concat(data, ',' ORDER BY position) AS data FROM state_items GROUP BY collection`);
-    this.delta = db.prepare("SELECT collection,position,data FROM state_items WHERE revision>?");
+    // The primary key already orders each collection. Parse rows separately:
+    // no temporary sort, and a retained string cannot pin a whole JSON batch.
+    this.slots = db.prepare(`SELECT collection, min(position) AS first, max(position) AS last,
+      count(*) AS size FROM state_items GROUP BY collection`);
+    this.collection = db.prepare("SELECT position,data FROM state_items WHERE collection=? ORDER BY position");
+    // Keep checking slot positions even for collections a reader has never
+    // visited, but leave their payloads in SQLite until first access.
+    this.delta = db.prepare(`SELECT collection,position,
+      CASE WHEN collection NOT IN (SELECT value FROM json_each(?)) THEN data END AS data
+      FROM state_items WHERE revision>?`);
     if (!readOnly) {
       this.upsert = db.prepare(`INSERT INTO state_items(collection,position,revision,data) VALUES(?,?,?,?)
         ON CONFLICT(collection,position) DO UPDATE SET revision=excluded.revision,data=excluded.data`);
@@ -20,32 +26,60 @@ export class StoreItems {
 
   // The caller holds a single SQLite snapshot across header and row reads.
   // The latest value per slot suffices even when a worker skipped revisions.
-  read(header, revision, previous) {
+  read(header, revision, previous, inSnapshot) {
     const business = { ...header }, views = new Map();
     const reuse = previous?.revision != null && previous.revision < revision;
-    const lengths = new Map();
+    const lengths = new Map(), deferred = new Set();
     for (const key of collections) {
       const size = header[key]?.$rows;
       if (size === undefined) continue; // Inline legacy array.
       if (!Number.isSafeInteger(size) || size < 0) throw Error("无效的 LingFlow 集合长度");
       lengths.set(key, size);
-      const base = reuse && previous.header[key]?.$rows !== undefined ? previous.business[key] : [];
+      if (!size) {
+        business[key] = [];
+        continue;
+      }
+      if (!reuse || previous.deferred?.has(key) || inSnapshot && !previous.header[key]?.$rows) {
+        const load = () => {
+          if (inSnapshot && !inSnapshot(revision)) throw Error("请在原读取快照内访问 LingFlow 集合：" + key);
+          const rows = this.collection.all(key).map(({ position, data }, index) => {
+            if (position !== index) throw Error("LingFlow 集合记录不完整：" + key);
+            return JSON.parse(data);
+          });
+          if (rows.length !== size) throw Error("LingFlow 集合记录不完整：" + key);
+          Object.defineProperty(business, key, { value: rows, enumerable: true, writable: true, configurable: true });
+          deferred.delete(key);
+          return rows;
+        };
+        if (inSnapshot) {
+          deferred.add(key);
+          Object.defineProperty(business, key, { get: load, enumerable: true, configurable: true });
+        } else load();
+        continue;
+      }
+      const base = previous.header[key]?.$rows !== undefined ? previous.business[key] : [];
       business[key] = base.length === size ? base : base.slice(0, size);
     }
     if (lengths.size && !reuse) {
-      for (const { collection, first, last, data } of this.all.iterate()) {
-        if (first !== 0 || last + 1 !== lengths.get(collection)) throw Error("LingFlow 集合记录不完整：" + collection);
-        business[collection] = JSON.parse("[" + data + "]");
+      const expected = new Map(lengths);
+      for (const { collection, first, last, size } of this.slots.iterate()) {
+        if (first !== 0 || last + 1 !== size || size !== expected.get(collection))
+          throw Error("LingFlow 集合记录不完整：" + collection);
+        expected.delete(collection);
       }
+      for (const [key, size] of expected) if (size) throw Error("LingFlow 集合记录不完整：" + key);
     } else if (lengths.size) {
-      for (const { collection, position, data } of this.delta.iterate(previous.revision)) {
+      const skip = deferred.size ? JSON.stringify([...deferred]) : null;
+      for (const { collection, position, data } of this.delta.iterate(skip, previous.revision)) {
         const size = lengths.get(collection);
         if (size === undefined || position < 0 || position >= size) throw Error("LingFlow 记录位置与集合不匹配");
+        if (data === null || previous.deferred?.has(collection)) continue;
         if (business[collection] === previous.business[collection]) business[collection] = business[collection].slice();
         business[collection][position] = JSON.parse(data);
       }
     }
     for (const [key, size] of lengths) {
+      if (deferred.has(key) || previous?.deferred?.has(key)) continue;
       const items = business[key];
       if (items === previous?.business[key]) {
         if (previous.views.has(key)) views.set(key, previous.views.get(key));
@@ -53,7 +87,7 @@ export class StoreItems {
         throw Error("LingFlow 集合记录不完整：" + key);
       }
     }
-    return { header, business, views, revision };
+    return { header, business, views, revision, deferred };
   }
 
   write(previous, business, revision) {

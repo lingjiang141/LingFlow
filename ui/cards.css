@@ -111,12 +111,6 @@ html:not([data-theme="dark"]):not([data-theme="crimson"]) .role.has-media {
 html:not([data-theme="dark"]):not([data-theme="crimson"]) .role.has-media {
   box-shadow: 0 10px 24px rgba(28, 45, 74, 0.12);
 }
-html[data-wallpaper="1"] .column h3,
-html[data-wallpaper="1"] .task-list > .muted {
-  background: color-mix(in srgb, var(--lf-panel) 84%, transparent);
-  border-radius: 5px;
-  padding: 4px 6px;
-}
 .role.has-media > p,
 .role.has-media > small,
 .role.has-media .role-name,
@@ -129,4 +123,26 @@ html[data-wallpaper="1"] .task-list > .muted {
 .role.has-media .role-dot[data-status="unbound"] {
   color: var(--role-image-ink);
 }
+
+/* 自定义成员图或底色单独铺满，衬底只落在有内容的行上。 */
+html[data-wallpaper="1"] .role.has-media::before {
+  content: none;
+}
+html[data-wallpaper="1"] .role:is(.has-media, .has-color) > :is(.role-head, p, small) {
+  background: var(--lf-reading-bg);
+  backdrop-filter: var(--lf-reading-filter);
+  border-radius: 6px;
+}
+html[data-wallpaper="1"] .role:is(.has-media, .has-color) > :is(p, small) {
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px 6px;
+}
+html[data-wallpaper="1"] .role:is(.has-media, .has-color) > .role-head {
+  padding: 3px 6px;
+  margin-right: 22px;
+}
+html[data-wallpaper="1"] .role.has-media :is(.role-name, .role-dot) {
+  background: transparent;
+  padding-inline: 2px;
 }

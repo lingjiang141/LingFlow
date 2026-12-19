@@ -1,5 +1,5 @@
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
-const { installDesktopLifecycle } = require("./lifecycle.cjs");
+const { installDesktopLifecycle, desktopStartup } = require("./lifecycle.cjs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { existsSync, mkdirSync, writeFileSync } = require("node:fs");
@@ -27,8 +27,14 @@ async function captureSmokePage(window, file, errors) {
 }
 if (!locked) app.quit();
 else {
-  app.on("second-instance", () => {
-    lifecycle?.openWorkbench();
+  const desktopReady = desktopStartup();
+  const pendingActions = [];
+  function desktopCommand(action) {
+    if (lifecycle) lifecycle.command(action);
+    else pendingActions.push(action);
+  }
+  app.on("second-instance", (_event, argv) => {
+    desktopCommand(argv.includes("--lingflow-pet-only") ? "pet" : "open");
   });
   app
     .whenReady()
@@ -47,7 +53,7 @@ else {
         const { ensureService } = await import(
           pathToFileURL(path.join(__dirname, "../src/instance.mjs"))
         );
-        runtime = await ensureService({ dataDir, owner: "desktop" });
+        runtime = await ensureService({ dataDir, owner: "desktop", beforeStart: desktopReady });
       }
       ipcMain.handle("lingflow-desktop:directory", event => { workbenchRequest(event); return pickProjectDirectory(); });
       ipcMain.handle("lingflow-desktop:selection", event => { workbenchRequest(event); return lifecycle.pet.selection; });
@@ -78,7 +84,11 @@ else {
         ready.catch(error => { if (!opening.isDestroyed()) console.error("LingFlow 工作台加载失败", error.message); });
         return mainWindow;
       }
-      lifecycle = installDesktopLifecycle(createWorkbench, runtime);
+      const nativeDisconnect = await runtime.connectDesktop?.(desktopCommand);
+      lifecycle = installDesktopLifecycle(createWorkbench, runtime, {
+        nativeDisconnect, petOnly:process.argv.includes("--lingflow-pet-only"),
+      });
+      for (const action of pendingActions.splice(0)) desktopCommand(action);
       await ready;
       if (process.env.LINGFLOW_SMOKE_DIR) {
         const target = process.env.LINGFLOW_SMOKE_DIR;

@@ -9,8 +9,30 @@
     <link rel="stylesheet" href="/cards.css" />
   </head>
   <body>
+    <!-- 在文字下按实际像素亮度生成遮罩。暗色主题只压亮部，浅色主题只提暗部。 -->
+    <svg class="reading-filters" width="0" height="0" aria-hidden="true" focusable="false">
+      <defs>
+        <filter id="reading-dark" color-interpolation-filters="sRGB">
+          <feColorMatrix type="luminanceToAlpha" />
+          <feComponentTransfer result="mask">
+            <feFuncA type="table" tableValues="0 0 .06 .25 .44 .54 .62 .67 .72" />
+          </feComponentTransfer>
+          <feFlood flood-color="black" flood-opacity="var(--lf-reading-strength, 1)" />
+          <feComposite in2="mask" operator="in" />
+          <feComposite in2="SourceGraphic" operator="over" />
+        </filter>
+        <filter id="reading-light" color-interpolation-filters="sRGB">
+          <feColorMatrix type="luminanceToAlpha" />
+          <feComponentTransfer result="mask">
+            <feFuncA type="table" tableValues=".8 .77 .73 .68 .6 .46 .2 0 0" />
+          </feComponentTransfer>
+          <feFlood flood-color="white" flood-opacity="var(--lf-reading-strength, 1)" />
+          <feComposite in2="mask" operator="in" />
+          <feComposite in2="SourceGraphic" operator="over" />
+        </filter>
+      </defs>
+    </svg>
     <div id="window-background" aria-hidden="true"></div>
-    <div id="window-scrim" aria-hidden="true"></div>
     <aside>
       <div class="brand" aria-label="LingFlowAgent 多 Agent 协同工作流">
         <svg class="brand-wordmark-svg" viewBox="0 0 224 56" role="img" aria-label="LingFlowAgent">
@@ -95,11 +117,17 @@
           <div class="project-actions">
             <button id="desktop-pet" hidden>桌宠模式</button>
             <button id="controller-settings" hidden>主控提示词</button>
+            <div class="mode-controls" id="mode-controls" hidden>
+              <button id="test-mode" type="button" role="switch" aria-checked="false" aria-label="新需求使用测试模式"
+                title="仅影响本项目之后登记的新需求，已有需求和补票保持原模式。测试模式仍会修改真实项目。">测试模式 · 关</button>
+              <button id="mode-comparison" type="button" title="按任务所属模式比较本项目的历史数据">效果对比</button>
+            </div>
             <button id="check-settings" hidden>后台检查</button>
             <button id="delete-project" class="danger" hidden>删除项目</button>
           </div>
         </div>
       </header>
+      <div id="mode-notice" role="status" hidden></div>
       <div id="error" role="alert" hidden></div>
       <section id="empty">
         <div class="empty-symbol">◈</div>

@@ -1,8 +1,11 @@
-import { sessionIssue } from "./recovery.mjs";
+import { runningMemberCheck, sessionIssue } from "./recovery.mjs";
 import { activeWake, consumeWake } from './wake-state.mjs';
 import { malformedResumeKey, malformedResumePrefix, terminalTurn } from "./wake-policy.mjs";
 const FRESH_MS = 15000;
 const IDLE_GRACE_MS = 90000;
+// A busy bridge can skip several samples. Only delay the controller alarm,
+// never extend the heartbeat used for dispatch, stopping or reassignment.
+const BUSY_HEARTBEAT_GRACE_MS = 90000;
 const RUNNING_GRACE_MS = 10 * 60 * 1000;
 const COOLDOWNS = [30000, 120000];
 const taskStates = new Set(["assigned", "rework", "reviewing"]);
@@ -97,7 +100,7 @@ function outstanding(s, role, isLead) {
   };
 }
 
-export function inspectRole({ s, role, project, lead, now, live, notify }) {
+export function inspectRole({ s, role, project, lead, now, live, notify, expire }) {
   const set = (state, label) => {
     role.patrolStatus = { state, label };
   };
@@ -118,7 +121,8 @@ export function inspectRole({ s, role, project, lead, now, live, notify }) {
   const alert = (kind, label) => {
     set(kind, label);
     if (["offline", "retry-limit"].includes(kind)) for (const item of work.tasks)
-      sessionIssue(item, kind === "retry-limit" ? "continuation-limit" : "session-not-connected", label, now, episode.attempts);
+      if (item.assignee === role.id && (kind !== "offline" || !item.deliveryIssue || item.deliveryIssue.reason === "session-not-connected"))
+        sessionIssue(item, kind === "retry-limit" ? "continuation-limit" : "session-not-connected", label, now, episode.attempts);
     if (
       task &&
       lead?.id !== role.id &&
@@ -128,7 +132,7 @@ export function inspectRole({ s, role, project, lead, now, live, notify }) {
       episode.alerts.push(kind);
       notify(
         lead.id,
-        `patrol-alert:${role.id}:${episode.startedAt}:${scope}:${kind}`,
+        `patrol-alert:${role.id}:${kind === "offline" ? now : episode.startedAt}:${scope}:${kind}`,
         `${role.name}：${label}`,
         task.id,
       );
@@ -137,10 +141,28 @@ export function inspectRole({ s, role, project, lead, now, live, notify }) {
   if (role.toolsMissing?.length) return set("bridge-tools-missing", "bridge-tools-missing：成员工具未恢复，暂停自动续接");
   const seen = role.observation;
   if (!role.connectedAt || now - role.connectedAt >= FRESH_MS) {
+    const busy = role.connectedAt && role.bridgePresent !== false && ["running", "idle"].includes(role.state) &&
+      (role.jobs > 0 || runningMemberCheck(s, role.id));
+    if (busy && now - role.connectedAt < BUSY_HEARTBEAT_GRACE_MS)
+      return set("waiting-heartbeat", "后台作业期间心跳延迟，等待原会话新心跳，暂不续接");
     if (now - Math.max(role.connectedAt || 0, role.enabledAt || 0) >= FRESH_MS)
       alert("offline", "DSH 会话未响应，巡检暂停续接");
     else set("connecting", "等待 DSH 实时状态");
     return;
+  }
+  if (live && ["idle", "running"].includes(role.state)) {
+    let recovered = episode.alerts.includes("offline");
+    for (const item of work.tasks) {
+      if (item.assignee !== role.id || item.deliveryIssue?.reason !== "session-not-connected") continue;
+      delete item.deliveryIssue;
+      recovered = true;
+    }
+    if (recovered) {
+      episode.alerts = episode.alerts.filter(kind => kind !== "offline");
+      for (const notice of s.notices)
+        if (notice.key.startsWith(`patrol-alert:${role.id}:`) && notice.key.endsWith(":offline"))
+          expire?.(notice, "session-reconnected");
+    }
   }
   if (!seen) return set("unobserved", "等待新版 DSH 巡检遥测");
   const elapsed = now - Math.max(seen.since, seen.activityAt);

@@ -50,7 +50,7 @@ export function sameBoardTasks(previous, tasks) {
   return previous === tasks || previous.length === tasks.length && tasks.every((task, i) => {
     const prior = previous[i];
     return task.id === prior.id && task.projectId === prior.projectId && task.requirementId === prior.requirementId &&
-      task.state === prior.state && task.risk === prior.risk && task.ticketKey === prior.ticketKey &&
+      task.state === prior.state && task.risk === prior.risk && task.ticketKey === prior.ticketKey && task.testMode === prior.testMode &&
       task.title === prior.title && task.progress === prior.progress && task.waitReason === prior.waitReason &&
       Boolean(task.deliveredAt) === Boolean(prior.deliveredAt) && isHistoricalTicket(task) === isHistoricalTicket(prior) &&
       task.sources?.spec?.file === prior.sources?.spec?.file && task.sources?.spec?.digest === prior.sources?.spec?.digest &&

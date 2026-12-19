@@ -1,5 +1,9 @@
 import { deliveryCheck, leadCheck } from "./check-receipts.mjs";
 import { activeTaskIntervention } from "./task-intervention.mjs";
+import { needsFileRegistration } from "./scope-policy.mjs";
+import { usesDeliveryRed } from "./red-evidence.mjs";
+
+export const deliveryRedInstruction = "保持工作树原样，直接执行 check。LingFlow 在隔离副本中使用已核实的交付实现和当前测试。重新取红也无需手动还原文件或切换 HEAD。";
 
 const stages = ["red", "green", "full", "regression"];
 const activeJobs = new Set(["queued", "launching", "uncertain"]);
@@ -10,13 +14,14 @@ export function developerEvidencePlan(task) {
   return {
     testWrites: task.verification.testWrites,
     ...(task.ticketContract?.checkResources?.length && { checkResources: task.ticketContract.checkResources }),
-    ...(task.developerChecksPending && { registerFirst: action(task, "registerChecks") }),
+    ...(task.developerChecksPending && { registerFirst: action(task, needsFileRegistration(task) ? "registerScope" : "registerChecks") }),
     steps: stages.flatMap(stage => {
       const checks = task.verification.checks.filter(check => check.stage === stage)
         .map(({ id, covers }) => ({ checkId: id, covers }));
       return checks.length ? [{ stage, checks }] : [];
     }),
-    instruction: "按 AC 准备实际测试数据和断言，保持原实现取红。红证据齐备后改实现，依次取得绿、完整检查和适用回归。缺必要输入时沿原票 question。",
+    instruction: "按 AC 准备实际测试数据和断言，" + (usesDeliveryRed(task) ? deliveryRedInstruction : "保持原实现取红。") +
+      "红证据齐备后改实现，依次取得绿、完整检查和适用回归。缺必要输入时沿原票 question。",
   };
 }
 
@@ -31,6 +36,10 @@ function evidenceProgress(state, task, completed) {
   if (!task.verification || !["assigned", "rework"].includes(task.state) || activeTaskIntervention(task)?.mode === "stop") return;
   if (task.redBaselinePending || task.scopeConflict)
     return { stage: "blocked", nextAction: action(task, "diagnoseTask"), message: "沿原票核对写入范围和取红基线。" };
+  if (task.scopeWait) return { stage:"waiting", peerId:task.scopeWait.peerId,
+    message:"新增文件仍被占用，获准前不可写。收到通知后用新 operationId 重新登记。" };
+  if (needsFileRegistration(task)) return { stage: "scope", nextAction: action(task, "registerScope"),
+    message: "先只读定位，一次登记预授权内新增的 reads、writes、testWrites 和 reason。收到 applied 后登记检查，再动文件。" };
   if (task.developerChecksPending) return { stage: "register", nextAction: action(task, "registerChecks"),
     message: "保持原实现，先登记真实红绿、完整检查和适用回归。" };
 
@@ -51,7 +60,7 @@ function evidenceProgress(state, task, completed) {
       if (previous?.state === "failed") return { stage, nextAction: previous.nextAction ?? { command: "checkEvidence", args: { jobId: previous.id } },
         message: `${check.id} 上次失败，核对回执并处理原因后沿原检查重试。` };
       const rerun = previous && ["passed", "reused", "stale"].includes(previous.state);
-      const message = stage === "red" ? "保持冻结的取红实现，准备实际测试数据和断言。" :
+      const message = stage === "red" ? (usesDeliveryRed(task) ? deliveryRedInstruction : "保持冻结的取红实现，准备实际测试数据和断言。") :
         stage === "green" ? "红证据有效，按原票完成或核对实现后运行绿检查。" : "在当前候选上完成冻结检查。";
       const nextAction = action(task, "check", { checkId: check.id });
       return { stage, nextAction: { ...nextAction, message },

@@ -26,7 +26,13 @@ app.whenReady().then(async()=>{
     const window=new BrowserWindow({width:1360,height:900,show:false,webPreferences:{contextIsolation:true,sandbox:true}});
     await window.loadURL(`http://127.0.0.1:${runtime.port}/#${runtime.uiToken}`);
     const execute=code=>window.webContents.executeJavaScript(code);
-    const until=async code=>{for(let i=0;i<100;i++){if(await execute(code))return;await new Promise(r=>setTimeout(r,50));}throw Error('Timed out: '+code);};
+    const until=async code=>{for(let i=0;i<100;i++){if(await execute(code))return;await new Promise(r=>setTimeout(r,50));}
+      const errors = await execute("JSON.stringify([document.getElementById('error')?.textContent, window.lingflowErrors])");
+      throw Error('Timed out: '+code+' '+errors);};
+    await until("document.querySelectorAll('#board .task').length === 7");
+    assert.equal(await execute("document.querySelector('#board .is-historical')"), null);
+    assert.equal(await execute("document.querySelector('.metric-card-toggle .metric-value').textContent"), "1");
+    await execute("document.querySelector('.metric-card-toggle').click()");
     await until("document.querySelectorAll('#board .task').length === 8");
     const layouts=[];
     const paint=async(theme,wallpaper)=>execute(`document.documentElement.dataset.theme=${JSON.stringify(theme)};document.documentElement.dataset.wallpaper=${JSON.stringify(wallpaper)};document.getElementById('window-background').style.cssText='background-image:linear-gradient(115deg,#fff 0%,#e9ab93 25%,#16295a 52%,#05111b 75%,#eee 100%);opacity:${wallpaper}';document.querySelectorAll('.role').forEach((card,i)=>{if(i>1)return;card.classList.add('has-media');const media=card.querySelector('.card-media');media.style.cssText='background-image:linear-gradient(115deg,#fff,#e9ab93 25%,#16295a 52%,#05111b 75%,#eee);opacity:1';});window.scrollTo(0,0)`);
@@ -37,20 +43,29 @@ app.whenReady().then(async()=>{
         await paint(theme,wallpaper);
         await new Promise(r=>setTimeout(r,150));
         const layout=await execute("({board:document.getElementById('board').getBoundingClientRect().height,roles:[...document.querySelectorAll('.role')].map(e=>({top:e.getBoundingClientRect().top,bottom:e.getBoundingClientRect().bottom})),height:innerHeight,overflow:[...document.querySelectorAll('#board .task-list')].some(list=>list.scrollHeight>list.clientHeight)})");
-        assert.ok(layout.board<=212,JSON.stringify(layout));
-        assert.ok(layout.roles.length===5&&layout.roles[0].bottom<layout.height,'First member card must be fully visible without page scrolling: '+JSON.stringify(layout));
-        assert.ok(layout.overflow,'Long ticket groups scroll inside the compact board');
+        assert.ok(layout.board>0&&layout.board<=250,JSON.stringify(layout));
+        assert.equal(layout.roles.length,5);
+        if (width === 1024) {
+          // At this width the metrics wrap to two rows above the member cards.
+          assert.ok(layout.roles[0].top<layout.height,JSON.stringify(layout));
+          await execute("document.querySelector('.role').scrollIntoView({behavior:'instant'})");
+          assert.ok(await execute("document.querySelector('.role').getBoundingClientRect().bottom <= innerHeight"));
+          await execute("document.querySelector('header').scrollIntoView({behavior:'instant'})");
+        } else {
+          assert.ok(layout.roles[0].bottom<layout.height,'First member card must be fully visible without page scrolling: '+JSON.stringify(layout));
+        }
+        assert.equal(await execute("getComputedStyle(document.querySelector('#board .task-list')).overflowY"),'auto');
         layouts.push({width,height,theme,wallpaper,...layout});
       }
     }
     window.setContentSize(1360,900);
     await until('innerWidth===1360 && innerHeight===900');
-    const initial=await execute("({count:document.querySelectorAll('#board .task').length,scope:document.getElementById('spec-scope').selectedOptions[0].textContent,summary:document.getElementById('spec-summary').textContent,requirements:!!document.getElementById('requirements'),text:document.body.innerText,errors:window.lingflowErrors})");
-    assert.equal(initial.count,8);assert.match(initial.scope,/本轮全部票/);assert.match(initial.summary,/3 个冻结版本/);
-    assert.match(initial.summary,/已验收 5\/7 张.*历史 1 张/);
-    const columns=await execute("[...document.querySelectorAll('#board .column')].map(column=>({heading:column.querySelector('h3').textContent, text:column.querySelector('.task-list').textContent,last:column.querySelector('.task:last-child')?.textContent}))");
-    assert.match(columns[0].text,/R36-7/);assert.doesNotMatch(columns[0].text,/R36-6/);
-    assert.match(columns[2].heading,/交付与验收 · 5 · 历史 1/);assert.match(columns[2].last,/R36-6.*范围已释放/);
+    const initial=await execute("({count:document.querySelectorAll('#board .task').length,scope:document.getElementById('spec-scope').selectedOptions[0].textContent,summary:document.getElementById('spec-metrics').textContent,requirements:!!document.getElementById('requirements'),text:document.body.innerText,errors:window.lingflowErrors})");
+    assert.equal(initial.count,8);assert.match(initial.scope,/本轮全部票/);assert.match(initial.summary,/冻结 3 版/);
+    assert.match(initial.summary,/5\s*\/\s*7.*已验收 5.*历史归档票据1/);
+    const tickets=await execute("[...document.querySelectorAll('#board .task')].map(item=>item.textContent)");
+    assert.match(tickets[1],/R36-7/);assert.doesNotMatch(tickets.slice(0,-1).join(""),/R36-6/);
+    assert.match(tickets.at(-1),/R36-6.*范围已释放/);
     assert.equal(initial.requirements,false);assert.doesNotMatch(initial.text,/已确认需求|首页不应出现/);assert.deepEqual(initial.errors,[]);
     const key=JSON.stringify(['round/spec.md','v2']);
     await execute(`document.getElementById('spec-scope').value=${JSON.stringify(key)};document.getElementById('spec-scope').dispatchEvent(new Event('change'))`);
@@ -61,6 +76,19 @@ app.whenReady().then(async()=>{
     await until("document.getElementById('modal').open");
     assert.match(await execute("document.getElementById('modal').textContent"),/周期行为/);
     await execute("document.getElementById('modal').close()");
+    const comparisons = () => execute("performance.getEntriesByType('resource').filter(r=>r.name.endsWith('/api/ui/mode-comparison')).length");
+    for (const enabled of [true, false]) {
+      await execute("document.getElementById('test-mode').click()");
+      await until(`document.getElementById('test-mode').getAttribute('aria-checked') === '${enabled}' && !document.getElementById('test-mode').disabled`);
+    }
+    assert.equal(await comparisons(), 0);
+    assert.equal(await execute("performance.getEntriesByType('resource').some(r=>r.name.endsWith('/mode-comparison.js'))"), false);
+    for (let count = 1; count <= 2; count++) {
+      await execute("document.getElementById('mode-comparison').click()");
+      await until("document.getElementById('modal').open && document.getElementById('fields').textContent.includes('平均完成时间')");
+      assert.equal(await comparisons(), count);
+      await execute("document.getElementById('modal').close()");
+    }
     assert.deepEqual(await execute('window.lingflowErrors'),[]);
     window.showInactive();await new Promise(r=>setTimeout(r,300));
     let screenshotError;

@@ -54,6 +54,13 @@ test('B/D: missing packages remain environment failures, test startup/no-match s
 });
 test('C: compile errors classify as quality while compile dependencies remain environment failures',async t=>{
   const f=await fixture(t),check={id:'compile',stage:'green',argv:['node','node_modules/typescript/bin/tsc'],inputs:[],expectedExit:0};
+  const quiet = path.join(f.dir, 'quiet.txt');
+  writeFileSync(quiet, '');
+  const silent = {id:'silent',exitCode:0,expectedOutputSeen:false,outputHash:createHash('sha256').update('').digest('hex')};
+  const missing = {state:'failed',receipt:silent,output:quiet};
+  f.wf.classifyCheck({id:silent.id,taskId:f.taskId,check:{...check,expectedOutput:'tsc'}},missing);
+  assert.equal(missing.classification,'evidence-missing');
+  assert.match(missing.error,/省略 expectedOutput/);
   for(const [output,wanted]of [['src/a.ts(1,1): error TS2345: incompatible types','quality-failed'],['SyntaxError: Unexpected token','quality-failed'],["Error: Cannot find module 'typescript'",'environment-failed']]){
     const file=path.join(f.dir,'compile.txt');writeFileSync(file,output);
     const receipt={id:'compile-job',exitCode:2,startedAt:1000,finishedAt:1155,outputHash:createHash('sha256').update(output).digest('hex')};

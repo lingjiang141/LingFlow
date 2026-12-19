@@ -132,6 +132,15 @@ async function probe(mode) {
     }
     if (mode?.startsWith("check")) {
       await heartbeat();
+      // The heartbeat response can precede the admission commit when the
+      // initial Git scan exceeds its budget. Delay only the check under test.
+      let ticket;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        ticket = (await app.workflow.snapshot()).tasks.find(task => task.id === "ticket");
+        if (ticket?.state === "assigned") break;
+        await delay(25);
+      }
+      assert.equal(ticket?.state, "assigned", "the normal heartbeat must admit the fixture before check");
       const toolsModule = path.join(dataDir, "define-tool.mjs");
       writeFileSync(toolsModule, "export const defineTool = (tool) => tool");
       writeFileSync(config.path, JSON.stringify({ ...config, port: app.port }));

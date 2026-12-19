@@ -92,6 +92,8 @@ app.whenReady().then(async () => {
   await until(`document.getElementById('sprite').dataset.animation !== ${JSON.stringify(idle)}`, 29000);
   result.idleChangedAfterMs = Date.now() - started;
   assert.ok(result.idleChangedAfterMs >= 18000, "Must play two complete ten-second cycles before switching");
+  assert.equal(await evaluate("document.querySelectorAll('.ticket').length"), 0);
+  assert.equal(await evaluate("document.getElementById('caption').textContent"), "27% · 3/11 票");
   await evaluate("document.getElementById('pet').click()");
   await until("document.getElementById('pet').getAttribute('aria-expanded') === 'true' && document.getElementById('sprite').dataset.animation === '写代码'");
   await wait(500);
@@ -128,12 +130,16 @@ app.whenReady().then(async () => {
   assert.equal(await evaluate("document.getElementById('caption').textContent"), "27% · 3/11 票");
   await wait(350);
   await capture("overview-pomodoro");
+  await evaluate("document.querySelector('#active details').open = true");
   await evaluate("document.getElementById('close').click()");
   await until("document.getElementById('pet').getAttribute('aria-expanded') === 'false'");
+  await until("document.querySelectorAll('.ticket').length === 0");
   await wait(350);
   await capture("pet-pomodoro-collapsed");
   await evaluate("document.getElementById('pet').click()");
   await until("document.getElementById('pet').getAttribute('aria-expanded') === 'true'");
+  await until("document.querySelector('#active details')?.open === true");
+  result.foldedTicketsReleasedAndRestored = true;
   await evaluate("document.getElementById('pomo-reset').click()");
   await until("document.getElementById('pomo-badge').textContent === '就绪' && document.getElementById('pomo-pill').hidden");
   await evaluate("document.querySelector('.pomo-presets [data-focus=\"25\"]').click()");

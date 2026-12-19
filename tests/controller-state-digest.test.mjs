@@ -48,7 +48,7 @@ test("digest excludes ownership hashes, file confirmations, and URLs", () => {
 
 test("only the controller receives state and the controller policy revs independently", () => {
   assert.ok(roleContext(project, lead, true, state()).stateDigest);
-  for (const [role, expected] of [[lead, 19], [dev, 12], [{ kind: "reviewer" }, 5], [{ kind: "supervisor" }, 1]]) {
+  for (const [role, expected] of [[lead, 20], [dev, 13], [{ kind: "reviewer" }, 5], [{ kind: "supervisor" }, 1]]) {
     assert.equal(policyVersion(role), expected);
     if (role !== lead) assert.equal(roleContext(project, { id: "member", ...role }, false, state()).stateDigest, "");
   }

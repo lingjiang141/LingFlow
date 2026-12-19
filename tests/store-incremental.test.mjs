@@ -95,6 +95,74 @@ test("one ticket edit and a new notice update only two records, and readers may 
   assert.equal(old.tasks[4].title, "item-4");
 });
 
+test("lazy worker reads skip unused collections, catch up across revisions and keep telemetry fresh", t => {
+  const { writer, reader, revision } = fixture(t);
+  const loads = t.mock.method(reader.items.collection, "all");
+  const opened = () => loads.mock.calls.map(call => call.arguments[0]);
+  const snapshot = fn => reader.withSnapshot(() => fn(reader.view()), { lazy: true });
+  const first = revision();
+  assert.equal(snapshot(s => s.roles[0].sessionId), "old");
+  assert.deepEqual(opened(), []);
+  writer.change(s => { s.roles[0].connectedAt = 123; });
+  assert.equal(snapshot(s => s.roles[0].connectedAt), 123);
+  assert.equal(reader.businessRevision(), first);
+  snapshot(s => {
+    writer.change(next => {
+      next.tasks.reverse();
+      next.checkJobs[0].receipt.output = "new";
+      next.notices.length = 0;
+    });
+    assert.equal(reader.businessRevision(), first);
+    assert.equal(s.tasks[0].id, "t0");
+    assert.equal(reader.read({ lazy: true }).tasks[0].lastHeartbeatAt, 0);
+  });
+  assert.deepEqual(opened(), ["tasks"]);
+  writer.change(s => {
+    s.tasks.length = 1;
+    s.checkJobs.unshift({ id: "first" });
+    s.notices.push({ id: "next" });
+  });
+  snapshot(s => {
+    assert.equal(reader.businessRevision(), first + 2);
+    assert.deepEqual(s.tasks.map(task => [task.id, task.lastHeartbeatAt]), [["t79", 79]]);
+    assert.deepEqual(s.checkJobs.map(job => job.id), ["first", "j"]);
+    assert.equal(s.checkJobs[1].receipt.output, "new");
+  });
+  assert.deepEqual(opened(), ["tasks", "checkJobs"]);
+  assert.deepEqual(reader.read(), writer.read());
+  assert.deepEqual(opened(), ["tasks", "checkJobs", "notices"]);
+});
+
+test("deferred collections never read from a newer WAL snapshot or hide missing slots", t => {
+  const { writer, reader } = fixture(t);
+  const old = reader.withSnapshot(() => reader.view(), { lazy: true });
+  writer.change(s => { s.tasks[0].title = "changed"; });
+  assert.throws(() => old.tasks, /原读取快照/);
+  reader.withSnapshot(() => {
+    assert.throws(() => old.tasks, /原读取快照/);
+    assert.equal(reader.view().tasks[0].title, "changed");
+  }, { lazy: true });
+  const cold = new Store(path.join(writer.directory, "workflow.sqlite"), { readOnly: true });
+  t.after(() => cold.close());
+  writer.db.exec("DELETE FROM state_items WHERE collection='tasks' AND position=12");
+  assert.throws(() => cold.withSnapshot(() => cold.view().roles, { lazy: true }), /集合记录不完整/);
+});
+
+test("a cold reader after cache expiry still opens only requested collections", t => {
+  const { writer, reader } = fixture(t);
+  const loads = t.mock.method(reader.items.collection, "all");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const snapshot = fn => reader.withSnapshot(() => fn(reader.view()), { lazy: true });
+  assert.equal(snapshot(s => s.tasks.length), 80);
+  t.mock.timers.tick(30_000);
+  assert.equal(snapshot(s => s.roles[0].id), "dev");
+  writer.change(s => { s.wakes = [{ id: "first" }]; });
+  assert.equal(snapshot(s => s.tasks.length), 80);
+  assert.deepEqual(loads.mock.calls.map(call => call.arguments[0]), ["tasks", "tasks"]);
+  assert.equal(snapshot(s => s.wakes[0].id), "first");
+  assert.deepEqual(loads.mock.calls.map(call => call.arguments[0]), ["tasks", "tasks", "wakes"]);
+});
+
 test("a WAL reader sees one generation while roles, order, activity and nested evidence change together", t => {
   const { writer, reader } = fixture(t);
   reader.withSnapshot(() => {

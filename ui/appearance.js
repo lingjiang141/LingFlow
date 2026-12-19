@@ -10,7 +10,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 export const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_OPACITY = 100;
-export const DEFAULT_GLASS = { blur: 10, transparency: 55 };
+export const DEFAULT_GLASS = { blur: 0, panelTransparency: 100, transparency: 55, autoContrast: true };
 
 export const PREF = { theme: THEME_KEY, cards: CARDS_KEY };
 
@@ -123,7 +123,9 @@ export function normalizeGlass(value) {
   if (!value || typeof value !== "object") return { ...DEFAULT_GLASS };
   return {
     blur: clamp(numeric(value.blur, DEFAULT_GLASS.blur), 0, 24),
-    transparency: clamp(numeric(value.transparency, DEFAULT_GLASS.transparency), 0, 90),
+    panelTransparency: clamp(numeric(value.panelTransparency, DEFAULT_GLASS.panelTransparency), 0, 100),
+    transparency: clamp(numeric(value.transparency, DEFAULT_GLASS.transparency), 0, 100),
+    autoContrast: typeof value.autoContrast === "boolean" ? value.autoContrast : DEFAULT_GLASS.autoContrast,
   };
 }
 
@@ -319,6 +321,7 @@ function rangeRow(labelText, value, { min = 0, max = 100, unit = "%" } = {}) {
   const label = element("label", "appearance-range-label", labelText);
   const input = element("input");
   input.type = "range";
+  input.setAttribute("aria-label", labelText);
   input.min = String(min);
   input.max = String(max);
   input.step = "1";
@@ -430,15 +433,26 @@ export function openAppearanceDialog(spec = {}) {
   const sliders = element("div", "appearance-sliders");
   const horizontal = rangeRow("水平位置", state.image?.x ?? 50);
   const vertical = rangeRow("垂直位置", state.image?.y ?? 50);
-  const opacity = rangeRow("不透明度", state.image?.opacity ?? initialOpacity);
+  const opacity = rangeRow(glassEnabled ? "背景图不透明度" : "不透明度", state.image?.opacity ?? initialOpacity);
   sliders.append(horizontal.row, vertical.row, opacity.row);
 
-  let panelBlur = null;
-  let capsuleTransparency = null;
+  const glassRows = new Map();
+  let autoContrast;
   if (glassEnabled) {
-    panelBlur = rangeRow("大框磨砂度", state.glass.blur, { min: 0, max: 24, unit: "px" });
-    capsuleTransparency = rangeRow("文字胶囊通透度", state.glass.transparency, { min: 0, max: 90, unit: "%" });
-    sliders.append(panelBlur.row, capsuleTransparency.row);
+    const sample = element("div", "appearance-preview-panel");
+    sample.append(element("span", undefined, "团队会话 · 执行中"));
+    preview.append(sample);
+    glassRows.set("panelTransparency", rangeRow("大框通透度", state.glass.panelTransparency));
+    glassRows.set("blur", rangeRow("大框磨砂度", state.glass.blur, { max: 24, unit: "px" }));
+    glassRows.set("transparency", rangeRow("文字衬底通透度", state.glass.transparency));
+    for (const { row } of glassRows.values()) sliders.append(row);
+
+    const toggle = element("label", "appearance-contrast");
+    autoContrast = element("input");
+    autoContrast.type = "checkbox";
+    toggle.append(autoContrast, "自动调节对比度");
+    sliders.append(toggle);
+    previewWrap.append(element("span", "appearance-hint", "文字衬底在 0% 时完全不透明，100% 时完全透明。想看清原图，可将大框通透度也调到 100%、磨砂度调到 0。"));
   }
 
   let colorInput = null;
@@ -536,12 +550,11 @@ export function openAppearanceDialog(spec = {}) {
       vertical.output.textContent = Math.round(state.image.y) + "%";
       opacity.output.textContent = Math.round(state.image.opacity) + "%";
     }
-    if (glassEnabled) {
-      panelBlur.input.value = String(Math.round(state.glass.blur));
-      panelBlur.output.textContent = Math.round(state.glass.blur) + "px";
-      capsuleTransparency.input.value = String(Math.round(state.glass.transparency));
-      capsuleTransparency.output.textContent = Math.round(state.glass.transparency) + "%";
+    for (const [key, row] of glassRows) {
+      row.input.value = String(Math.round(state.glass[key]));
+      row.output.textContent = row.input.value + row.unit;
     }
+    if (autoContrast) autoContrast.checked = state.glass.autoContrast;
     clearButton.disabled = !state.image;
     dialog.dispatchEvent(new Event("appearance-sync"));
   }
@@ -635,18 +648,16 @@ export function openAppearanceDialog(spec = {}) {
     });
   }
 
-  if (glassEnabled) {
-    for (const [row, key] of [
-      [panelBlur, "blur"],
-      [capsuleTransparency, "transparency"],
-    ]) {
-      row.input.addEventListener("input", () => {
-        state.glass[key] = Number(row.input.value);
-        row.output.textContent = row.input.value + row.unit;
-        notify("glass");
-      });
-    }
+  for (const [key, row] of glassRows) {
+    row.input.addEventListener("input", () => {
+      state.glass[key] = Number(row.input.value);
+      notify("glass");
+    });
   }
+  autoContrast?.addEventListener("change", () => {
+    state.glass.autoContrast = autoContrast.checked;
+    notify("glass");
+  });
 
   importButton.addEventListener("click", () => {
     clearError();

@@ -4,13 +4,19 @@
 
 你在主控会话里提需求，主控把工作拆成任务票，LingFlow 按依赖和可用成员派发。独立的票可以并行推进，中途也能加票、调顺序、改范围。打开工作台就能看到谁在做、哪张票在等什么，以及每次交付对应的代码、测试日志和审查结论。
 
-[**下载 Windows x64 安装版**](https://github.com/lingjiang141/LingFlow/releases/download/v0.4.0/LingFlow-0.4.0-win-x64-Setup.exe) · [便携版](https://github.com/lingjiang141/LingFlow/releases/download/v0.4.0/LingFlow-0.4.0-win-x64.zip) · [配套技能包](https://github.com/lingjiang141/LingFlow/releases/download/v0.4.0/LingFlow-0.4.0-skills.zip) · [发行说明与校验清单](https://github.com/lingjiang141/LingFlow/releases/tag/v0.4.0)
+[**下载 v0.5.0 Windows x64 便携版**](https://github.com/lingjiang141/LingFlow/releases/download/v0.5.0/LingFlow-0.5.0-win-x64.zip) · [SHA-256 校验清单](https://github.com/lingjiang141/LingFlow/releases/download/v0.5.0/SHA256SUMS.txt) · [发行说明](https://github.com/lingjiang141/LingFlow/releases/tag/v0.5.0) · [旧版安装包与技能包](https://github.com/lingjiang141/LingFlow/releases/tag/v0.4.0)
 
-安装版双击运行。便携版请完整解压后运行 `Start-LingFlow.cmd`。两种桌面包均已包含运行时，未做代码签名。源码安装和接入脚本需要 Node.js 24+。团队成员使用各自宿主的本机模型和供应商配置。
+请完整解压后运行 `Start-LingFlow.cmd`。便携版已包含 Electron 和原生托盘，未做代码签名。源码安装和接入脚本需要 Node.js 24+。团队成员使用各自宿主的本机模型和供应商配置。
 
-> **从旧版升级**　请先等检查结束，从托盘退出 LingFlow，停止仍在托管服务的侧边栏或命令行进程，再[备份实际数据目录](docs/data-storage.md)。v0.4.0 首次写入会转换数据库格式。回退到旧版时需要升级前的备份。
+> **从旧版升级**　等待在途检查结束，退出桌面端，停止仍在托管服务的侧边栏或命令行进程，再[备份实际数据目录](docs/data-storage.md)。首次启动会整理历史记录，回退时请使用升级前的备份。
 
 [安装与 GitHub 发布](docs/deployment.md) · [配套技能与分轮规划](docs/planning-workflow.md) · [数据位置与迁移](docs/data-storage.md) · [桌宠说明](docs/desktop-pet.md) · [MIT 代码许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+
+## v0.5.0 更新
+
+- **原生托盘**　最小化或关闭工作台后，桌宠也关闭时，桌面端退出，桥接继续派单、处理心跳、运行检查并接管番茄钟。单击托盘重开工作台，右键可单独打开桌宠。编辑表单未关闭时，最小化会保留草稿。
+- **项目测试模式**　默认关闭。新需求可以按责任范围登记具体文件，记录接口约定和项目经验。已冻结的票沿用原模式，工作台可按需查看效果对比。参见[调度和恢复示例](docs/r38-scheduling.md)。
+- **减少重复工作**　按需读取历史数据，空闲后释放证据查询线程。成员不可用时减少重复 Git 检查，实际派发前仍核验前置交付。桌宠收起时只获取进度摘要。
 
 ## v0.4.0 更新
 

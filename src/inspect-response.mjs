@@ -40,6 +40,7 @@ export function inspectResponse(value, args = {}) {
   }
   if (args.section !== undefined) return fullResponse(value, args);
   const allowed = ['id','ticketKey','projectId','state','risk','readOnly','candidate','revision','scheduleVersion','assignee','developerId',
+    'testMode','scopePolicy','scopePending','scopeWait','requirementId',
     'elapsedSinceDeliveryMs','elapsedSinceLastCheckMs','blockedOnContractMs','ownedDirtyProposal','waitTimings','developerChecksPending','checksRegisteredAt','intervention',
     'admittedAt','deliveredAt','reportedAt','acceptedAt','summarizedAt','reworkEvidence','reworkEvidenceDetails','verificationMode','deliveryState','deliveryIssue','deliveryBlock','blockedBy','ownerState','wakeHealth',
     'risk','riskReason','riskItems','riskContractVersion',

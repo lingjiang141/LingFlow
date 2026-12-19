@@ -24,7 +24,7 @@ export const planSchema = {
     verification: {
       acceptance: [{ id: "AC-1", text: "Observable criterion" }], testWrites: ["test/example.test.cjs"],
       browserE2E: [{ file: "e2e/example.spec.ts", title: "literal title", reason: "why a real browser is needed", covers: ["AC-1"] }],
-      checks: [{ ...checkShape, resources: [], timeoutMs: 15000, expectedExit: 0, expectedOutput: "optional success marker", redMode: "红检查可选 auto-revert",
+      checks: [{ ...checkShape, resources: [], timeoutMs: 15000, expectedExit: 0, expectedOutput: "红检查必须提供真实失败标记。其他检查静默成功时可省略或填空串", redMode: "红检查可选 auto-revert",
         failureOutput: "optional assertion marker", deriveRed: false, redExpectedExit: 1, redExpectedOutput: "optional real red marker" }],
     },
   }],

@@ -4,7 +4,7 @@
 
 ## 安装宿主技能
 
-1. 从仓库取 [skill-pack](../skill-pack/)，或下载 [Releases](https://github.com/lingjiang141/LingFlow/releases/latest) 里的技能 ZIP。Windows 程序目录也有 `resources/app/skill-pack/`。
+1. 从仓库取 [skill-pack](../skill-pack/)，也可在解压后的 `resources/app/skill-pack/` 目录找到。随包技能沿用原有规划方式，开启项目测试模式时请同时遵循当前票的范围登记指引和[调度示例](r38-scheduling.md)。
 2. 把六个同名技能目录连同 `domain-modeling` 复制到 DSH 的用户技能目录，默认是 `%USERPROFILE%\.dsh\skills`。如需从 Codex 调用，把相同目录复制到 `%USERPROFILE%\.codex\skills`。各目录应直接包含其 `SKILL.md`。
 3. 把包中 `implement/references/harness-runtime.md` 放到同一宿主技能目录内的对应相对位置。`domain-modeling` 供 `grill-with-docs` 调用。`implement` 下随包提供的是运行约定文件。已有同名技能时，先保留旧副本并核对差异。
 4. 刷新宿主技能或重新打开会话，确认能调用下表的技能。DSH 主控绑定后可登记和派单，成员通过 LingFlow 收到责任。

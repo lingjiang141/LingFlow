@@ -240,6 +240,19 @@ test("Codex App binds an existing project chat and coordinates DSH and Codex mem
   await waitFor(() => deliveries.find(delivery => delivery.id === developerChat.id));
   const codexInbox = await team(developerChat, "inbox");
   assert.equal(codexInbox.tasks[0].developerId, developer.id);
+  // The workbench can opt in while both providers are still working on an older requirement.
+  await ui("setTestMode", { projectId: project.id, enabled: true });
+  assert.match((await team(controllerChat, "context")).rules, /测试模式/);
+  const experiment = await team(controllerChat, "approve", { text: "另一轮核对", source: "测试新需求" });
+  assert.equal(experiment.testMode, true);
+  assert.equal((await team(controllerChat, "setScopeModule", {
+    requirementId: experiment.id, name: "查询", allow: ["src/query"],
+  })).module.version, 1);
+  assert.notEqual((await team(developerChat, "inbox")).tasks[0].testMode, true);
+  assert.notEqual((await dsh("call", { sessionId: "dsh-member", command: "inbox" })).tasks[0].testMode, true);
+  await ui("setTestMode", { projectId: project.id, enabled: false });
+  const knowledge = await team(controllerChat, "knowledge", { requirementId: experiment.id });
+  assert.deepEqual(knowledge.scopeModules[0].allow, ["src/query"]);
   assert.equal((await team(controllerChat, "message", { roleId: dshMember.id, text: "请回复核对结果" })).state, "stored");
   const messageInbox = await dsh("call", { sessionId: "dsh-member", command: "inbox" });
   await dsh("call", { sessionId: "dsh-member", command: "message", operationId: randomUUID(),

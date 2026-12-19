@@ -17,7 +17,11 @@ export async function fixture(t, marker = "AssertionError", options = {}) {
   const dir = mkdtempSync(path.resolve(".validation/red-evidence-"));
   const root = path.join(dir, "project");
   mkdirSync(root); mkdirSync(path.join(root, "e2e"));
-  const put = (file, text) => writeFileSync(path.join(root, file), text);
+  const put = (file, text) => {
+    const target = path.join(root, file);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, text);
+  };
   const sources = { spec: "spec.md", tickets: "tickets.md", attempts: "attempts.md" };
   for (const file of Object.values(sources)) put(file, "approved");
   put(sources.spec, versionedSpec());

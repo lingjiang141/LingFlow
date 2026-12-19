@@ -37,7 +37,7 @@ parentPort.on("message", ({ id, method, args, trackProgress, timeoutMs }) => {
         () => workflow[method](...args), timeoutMs);
       parentPort.postMessage({ id, result, inspection: result?.[inspectionMetadata] });
     };
-    if (readOnly) store.withSnapshot(respond);
+    if (readOnly) store.withSnapshot(respond, { lazy: true });
     else respond();
   } catch (error) {
     parentPort.postMessage({ id, error: error.message, verificationCode: error.verificationCode, violations: error.violations,

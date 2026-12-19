@@ -4,25 +4,45 @@ import { isDeepStrictEqual } from "node:util";
 import { coversPath, fingerprint, overlaps } from "./files.mjs";
 import { executionFacts } from './evidence-facts.mjs';
 import { currentSharedInputs } from "./dispatch-plan.mjs";
+import { assertRedDeliveryScope } from "./red-delivery-snapshot.mjs";
 
-export function redSnapshotSpec(task, check) {
+export function usesDeliveryRed(task) {
+  return task?.testMode === true && Boolean(task.redBaseline?.deliveries?.length);
+}
+
+export function redSnapshotSpec(task, check, priorJob) {
   if (check.stage !== "red" || !task.baseline) return null;
   const basis = task.redBaseline ?? task.baseline;
   const replay = basis.replay;
-  if (!replay && !basis.isolated && check.redMode !== "auto-revert" && task.writes.some(file => !coversPath(task.verification.testWrites, file))) return null;
+  // The execution choice belongs to the job. Do not change the frozen recipe
+  // or retroactively require an isolated observation from an old worktree red.
+  const legacy = priorJob && !priorJob.redDeliveryIsolation && !priorJob.redSnapshot && !priorJob.receipt?.redProofDiagnostics;
+  const automatic = usesDeliveryRed(task) && !legacy;
+  if (!automatic && !replay && !basis.isolated && !basis.isolatedChecks?.includes(check.id) && check.redMode !== "auto-revert" &&
+      task.writes.some(file => !coversPath(task.verification.testWrites, file))) return null;
+  if (automatic) assertRedDeliveryScope(task);
   const sharedInputs = currentSharedInputs(task).map(({ file, sha256 }) => ({ file, sha256 }));
+  const deliveries = task.testMode === true ? basis.deliveries : undefined;
   const witness = replay?.witnesses?.[check.id];
   return { head: basis.sourcesHead ?? basis.head, sources: basis.sources, writes: task.writes,
+    ...(deliveries?.length && { deliveries }),
     ...(sharedInputs.length && { sharedInputs }), ...(replay && { replay: { ...replay, witnesses: witness ? { [check.id]: witness } : {} } }) };
 }
 
 export function redSnapshotValid(job, receipt, spec = job.redSnapshot, dependencies) {
+  if (job.redDeliveryIsolation && !job.redSnapshot?.deliveries?.length) return false;
   const diagnostics = receipt?.redProofDiagnostics;
   const recorded = job.redSnapshot?.sharedInputs ?? [];
   const relevant = ({ file }) => !dependencies || overlaps([file], dependencies);
   const observed = recorded.filter(relevant);
   const inputs = (spec?.sharedInputs ?? []).filter(relevant);
   if (!isDeepStrictEqual(job.redSnapshot?.replay, spec?.replay)) return false;
+  // Unlike read-only inputs, every delivery belongs to the frozen implementation,
+  // including files outside this particular check's input list.
+  const deliveries = job.redSnapshot?.deliveries ?? [];
+  if (!isDeepStrictEqual(deliveries, spec?.deliveries ?? []) || !Array.isArray(deliveries) ||
+      deliveries.some(({ file, sha256 }) => !/^[a-f0-9]{64}$/.test(sha256) ||
+        diagnostics?.redObservedImplementation?.[file] !== sha256)) return false;
   const replay = spec?.replay;
   const proof = diagnostics?.replay;
   const witness = replay?.witnesses?.[job.check.id];
@@ -82,6 +102,7 @@ export function redEvidence(root, task, check, implementationBaseline = task.bas
   version ??= task.baseline.tests === redTestProof || !excludedTestWrites.length ? 1 : 2;
   return {
     redProofVersion: version,
+    ...(usesDeliveryRed(task) && { redDeliveryIsolation: true }),
     redImplementationBaseline: implementationBaseline,
     redProofScope,
     excludedTestWrites,

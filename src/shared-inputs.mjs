@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { assertRoundDeliveryProof } from "./check-receipts.mjs";
 import { currentSharedInputs, readsFor } from "./dispatch-plan.mjs";
 import { coversPath, overlaps, sharedInputBytes } from "./files.mjs";
-import { readGit, summarizePaths } from "./quality.mjs";
+import { readGit, summarizePaths, verify } from "./quality.mjs";
 import { releasedTaskScope } from "./task-scope.mjs";
+import { deliveryLookup } from "./verified-deliveries.mjs";
 
 function conflict(peer, paths, reason, nextAction = { command: "diagnoseTask", args: { taskId: peer.id } }) {
   return { kind: "read/write", sharedInput: true, taskId: peer.id, ticketKey: peer.ticketKey, peerState: peer.state,
@@ -62,7 +63,7 @@ export function sharedReadHandoff(state, task, root, getGit) {
       const sha256 = row.fingerprint === missing ? null : row.sha256;
       const newer = inputs.get(file);
       if (newer) {
-        if (newer.at > report.at && newer.receipt.sha256 !== sha256) continue;
+        if (newer.at > report.at && (newer.receipt.sha256 !== sha256 || task.testMode)) continue;
         return { conflict: conflict(peer, [file], "与票 " + newer.receipt.taskId + " 存在多个未入库交付记录，请核对来源票") };
       }
       const receipt = { file, sha256, taskId: peer.id, reportId: report.id };
@@ -91,6 +92,70 @@ export function sharedReadHandoff(state, task, root, getGit) {
 
 export function verifySharedInputs(root, task) {
   for (const input of currentSharedInputs(task)) sharedInputBytes(root, input);
+}
+
+// The same bytes can occur in more than one report. A pinned read can
+// become a write only against the exact handoff that supplied that read.
+export function verifyPromotedInputs(task, receipts) {
+  for (const input of currentSharedInputs(task)) {
+    const receipt = receipts.find(pin => pin.file === input.file);
+    if (receipt) verify(receipt.taskId === input.taskId && receipt.reportId === input.reportId &&
+      receipt.sha256 === input.sha256, "contract-invalid", "新增写入与原共享输入的交付记录不一致：" + input.file);
+  }
+}
+
+// A read edit can add reviewed deliveries, never refresh a pinned digest from the worktree.
+export function supplementalSharedInputs(state, task, target, root, git) {
+  const ignored = (git.declaredGitIgnored ?? []).filter(file =>
+    coversPath(target.reads, file) && !coversPath(task.reads, file) && !coversPath(target.writes, file));
+  verify(!ignored.length, "contract-invalid",
+    "protected-input：新增 reads 包含 Git 忽略的未跟踪文件 " + summarizePaths(ignored) +
+    "。构建产物请在冻结配方中声明 preSteps.outputs 和 requiredArtifacts，只把真实源码与配置列入 reads 和 inputs。");
+  // A previously removed read may be restored against a newer reviewed
+  // delivery. A still-active pin always keeps its exact original identity.
+  const active = new Set(currentSharedInputs(task).map(input => input.file));
+  const restoring = task.testMode ? currentSharedInputs(target).filter(input => !active.has(input.file)) : [];
+  if (restoring.length) {
+    const history = deliveryLookup(state,task,git);
+    for (const input of restoring) {
+      const latest = history.lookup(input.file);
+      if (!latest || latest.reportId === input.reportId) sharedInputBytes(root,input);
+      else {
+        const previous = state.tasks.find(t => t.id === input.taskId && t.projectId === task.projectId);
+        const next = state.tasks.find(t => t.id === latest.taskId);
+        verify(previous && history.proof(previous).report.id === input.reportId &&
+          history.proof(next).report.at > history.proof(previous).report.at,
+          "contract-invalid", "恢复读取缺少可信的后继交付：" + input.file);
+      }
+    }
+    verifySharedInputs(root,{...target,sharedInputs:target.sharedInputs.filter(pin => active.has(pin.file))});
+  } else verifySharedInputs(root, target);
+  // Only the controller's explicit reads are being edited. Independent check inputs are already frozen.
+  const { conflict, inputs = [] } = sharedReadHandoff(state, { ...target, verification: undefined }, root, () => git);
+  verify(!conflict, "contract-invalid", conflict?.message);
+  const pinned = new Set((task.sharedInputs ?? []).map(input => input.file));
+  return inputs.filter(input => !pinned.has(input.file) ||
+    restoring.some(old => old.file === input.file && old.reportId !== input.reportId));
+}
+
+// A sibling in the same manifest is a clue, not authorization to read its current bytes.
+export function sharedInputReview(state, task, job) {
+  if (!task || job?.receipt?.redProofDiagnostics?.verdict !== "preparation-failed") return;
+  const included = new Map((job.redSnapshot?.sharedInputs ?? []).map(input => [input.file, input.sha256]));
+  const unshared = new Set(), seen = new Set();
+  for (const input of task.sharedInputs ?? []) {
+    if (seen.has(input.reportId) || !included.has(input.file) || included.get(input.file) !== input.sha256) continue;
+    const peer = state.tasks.find(row => row.id === input.taskId && row.projectId === task.projectId);
+    const report = peer?.reports?.find(row => row.id === input.reportId);
+    if (!report?.manifest?.files) continue;
+    seen.add(input.reportId);
+    for (const { file } of report.manifest.files) {
+      if (!included.has(file) && coversPath(peer.writes, file) && !coversPath(peer.verification?.testWrites ?? [], file) &&
+          !coversPath(task.writes, file)) unshared.add(file);
+    }
+  }
+  if (unshared.size) return { unsharedSources: [...unshared].slice(0, 20), total: unshared.size,
+    message: "同一上游交付中未单独带入快照的文件。先核对基线和实际依赖，仅在需要时停写并由主控用 reviseSchedule 补齐完整 reads。" };
 }
 
 // Verified peer versions also supply the external inputs to a rerun on the old red snapshot.

@@ -105,7 +105,13 @@ test("C1/C3 a prior genuine red enables only original-ticket budget repair",asyn
   const args=structuredClone(receipt.nextAction.args);
   args.checks[0].argv=["node","-e","0"];
   assert.throws(()=>f.call("Dev","registerChecks",args),/只允许提高/);
-  assert.equal(f.call("Dev",receipt.nextAction.command,receipt.nextAction.args).state,"stored");
+  assert.ok(!f.call("Lead","inbox").notices.some(n=>n.key.startsWith("check-revision-registered:")));
+  const stored=f.call("Dev",receipt.nextAction.command,receipt.nextAction.args);
+  assert.equal(stored.state,"stored");
+  const notice=f.call("Lead","inbox").notices.find(n=>n.id===stored.controllerNoticeId);
+  assert.ok(notice?.actionable);
+  assert.match(notice.summary,/预算/);
+  assert.equal(notice.nextAction.command,"resumeTask");
   const revised=getTask(f),newRed=revised.verification.checks.find(check=>check.id==="red");
   assert.ok(newRed.preSteps[0].timeoutMs>=9360);
   assert.equal(f.wf.validCheck(f.store.read(),revised,newRed).id,red.id);

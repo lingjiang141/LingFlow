@@ -18,8 +18,9 @@ await once(socket, "listening");
 const port = socket.address().port;
 await new Promise(resolve => socket.close(resolve));
 writeFileSync(config.path, JSON.stringify({ port, bridgeToken: config.bridgeToken, uiToken: config.uiToken }));
+const native = process.argv.includes("--native");
 async function launch(...args) {
-  const child = spawn(path.resolve("node_modules/electron/dist/electron.exe"), ["--disable-gpu", "desktop/tray-exit-smoke.cjs", ...args], {
+  const child = spawn(path.resolve("node_modules/electron/dist/electron.exe"), [...(native ? [] : ["--disable-gpu"]), "desktop/tray-exit-smoke.cjs", ...args], {
     env, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
   });
   let errors = "";
@@ -29,7 +30,7 @@ async function launch(...args) {
   finally { clearTimeout(timer); }
 }
 try {
-  await launch("--background-test");
+  await launch(native ? "--native" : "--background-test");
   const background = JSON.parse(readFileSync(path.join(root, "background.json"), "utf8"));
   assert.equal(background.windows, 0);
   const probe = await probeInstance(port, { token: config.uiToken });
@@ -41,6 +42,20 @@ try {
   const snapshot = await requestJson(port, "/api/ui/snapshot", { token: config.uiToken, body: {} });
   const role = snapshot.json.roles.find(item => item.id === background.roleId);
   assert.ok(role.enabled && role.connected);
+  if (native) {
+    assert.equal(probe.trayActive, true);
+    const service = await ensureService({ dataDir, owner: "desktop" });
+    assert.equal(service.pid, background.pid);
+    await service.stopIfOwned();
+    assert.equal((await probeInstance(port)).running, false);
+    console.log(JSON.stringify({ native: true, released: true, backgroundHeartbeat: true, evidence: root }));
+  } else await verifyFallback(background);
+} finally {
+  if ((await probeInstance(port, { token: config.uiToken })).authorized)
+    await (await ensureService({ dataDir, owner: "desktop" })).stop?.();
+}
+
+async function verifyFallback(background) {
   await launch("--timer-test");
   assert.deepEqual(JSON.parse(readFileSync(path.join(root, "timer.json"), "utf8")), { status: "completed", windows: 0 });
   await launch();
@@ -51,7 +66,4 @@ try {
   assert.equal(result.trayDestroyed, true);
   assert.equal((await probeInstance(port)).running, false);
   console.log(JSON.stringify({ ...result, reopened: background.reopened, backgroundHeartbeat: true, evidence: root }));
-} finally {
-  if ((await probeInstance(port, { token: config.uiToken })).authorized)
-    await (await ensureService({ dataDir, owner: "desktop" })).stop?.();
 }

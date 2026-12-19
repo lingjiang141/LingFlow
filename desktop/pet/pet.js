@@ -9,7 +9,8 @@ function applyTheme(nextTheme) {
 }
 applyTheme(configuration.theme);
 let expanded = configuration.expanded, character = configuration.character, pomodoro = configuration.pomodoro;
-let view, refreshing, groupSignature, drag, audioCtx, pomoTick;
+let view, refreshing, refreshQueued, groupSignature, drag, audioCtx, pomoTick;
+const foldedGroups = new Map();
 const element = (tag, text, className) => {
   const result = document.createElement(tag); result.textContent = text; if (className) result.className = className; return result;
 };
@@ -117,7 +118,7 @@ api.onChange(state => {
   if (state.pomodoro) { pomodoro = state.pomodoro; renderPomodoro(); syncPomodoroTick(); }
   if (state.pomodoroTransition) playChime(state.pomodoroTransition.finishedPhase);
   character = state.character; expanded = state.expanded;
-  void animator.setMode(character, expanded, pomodoro?.visible ? pomodoroMood(pomodoro) : null); layout(); void refresh();
+  void animator.setMode(character, expanded, pomodoro?.visible ? pomodoroMood(pomodoro) : null); layout(); void refresh(true);
 });
 $("pomo-toggle").onclick = () => void sendPomodoro({ type: "toggle" });
 $("pomo-skip").onclick = () => void sendPomodoro({ type: "skip" });
@@ -165,8 +166,24 @@ $("project").onchange = () => api.select({ projectId: $("project").value, specKe
 $("spec").onchange = () => api.select({ projectId: $("project").value, specKey: $("spec").value });
 $("open-folder").onclick = () => { if (view?.project?.id) void api.openTool(view.project.id, "folder").catch(() => {}); };
 $("open-cmd").onclick = () => { if (view?.project?.id) void api.openTool(view.project.id, "cmd").catch(() => {}); };
+function groupPosition(container) {
+  return { scroll: container.scrollTop, open: new Set([...container.querySelectorAll("details[open]")].map(node => node.dataset.id)) };
+}
 function render(next) {
   view = next;
+  $("ring").style.setProperty("--p", next.percent);
+  $("caption").textContent = next.spec ? `${next.percent}% · ${next.completed}/${next.total} 票` : "LingFlow";
+  if (next.compact) {
+    if (groupSignature) {
+      groupSignature = undefined;
+      for (const id of ["closed", "active", "waiting"]) {
+        const container = $(id).querySelector(".tickets");
+        foldedGroups.set(id, groupPosition(container));
+        container.replaceChildren();
+      }
+    }
+    return;
+  }
   const hasProject = Boolean(next.project?.id);
   $("open-folder").disabled = !hasProject;
   $("open-cmd").disabled = !hasProject;
@@ -178,14 +195,13 @@ function render(next) {
   $("percentage").replaceChildren(document.createTextNode(String(next.percent)), element("span", "%"));
   $("progress-fill").style.width = next.percent + "%";
   $("progress-accepted").style.width = (next.total ? Math.round(next.accepted / next.total * 100) : 0) + "%";
-  $("ring").style.setProperty("--p", next.percent);
-  $("caption").textContent = next.spec ? `${next.percent}% · ${next.completed}/${next.total} 票` : "LingFlow";
   const signature = JSON.stringify(next.groups);
   if (signature !== groupSignature) {
     groupSignature = signature;
     for (const group of next.groups) {
-      const container = $(group.id).querySelector(".tickets"), scroll = container.scrollTop;
-      const open = new Set([...container.querySelectorAll("details[open]")].map(node => node.dataset.id));
+      const container = $(group.id).querySelector(".tickets");
+      const { open, scroll } = foldedGroups.get(group.id) ?? groupPosition(container);
+      foldedGroups.delete(group.id);
       const retired = group.tickets.filter(ticket => ticket.retired).length;
       const plannedInGroup = group.tickets.filter(ticket => ticket.planned).length;
       $(group.id).querySelector("h2 b").textContent = retired
@@ -207,14 +223,22 @@ function render(next) {
   }
   regions();
 }
-async function refresh() {
-  if (refreshing) return refreshing;
-  refreshing = api.snapshot().then(next => {
+async function refresh(changed = false) {
+  if (refreshing) {
+    if (changed) refreshQueued = true;
+    return refreshing;
+  }
+  const stale = $("connection").classList.contains("stale");
+  refreshing = api.snapshot(stale ? undefined : view?.revision).then(next => {
+    if (refreshQueued || next.unchanged) return;
     render(next); $("connection").textContent = "实时同步"; $("connection").classList.remove("stale");
   }).catch(() => {
     $("connection").textContent = view ? "连接中断 · 保留上次进度" : "正在连接…"; $("connection").classList.add("stale");
     $("caption").textContent = "连接中断";
-  }).finally(() => { refreshing = null; });
+  }).finally(() => {
+    refreshing = null;
+    if (refreshQueued) { refreshQueued = false; void refresh(); }
+  });
   return refreshing;
 }
 renderPomodoro(); syncPomodoroTick();

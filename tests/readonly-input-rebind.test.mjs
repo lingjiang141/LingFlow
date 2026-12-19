@@ -117,6 +117,9 @@ test("authorized check revision is recorded while drift awaits explicit rebind",
   assert.equal(f.task().state, "paused");
   assert.equal(f.task().baseline.head, f.before.baseline.head);
   assert.equal(revised.nextAction.command, "rebindCommittedWork");
+  const notice = f.call("Lead", "inbox").notices.find(n => n.id === revised.controllerNoticeId);
+  assert.deepEqual(notice?.nextAction, revised.nextAction);
+  assert.doesNotMatch(notice.summary, /resumeTask/);
   const rebound = f.call("Lead", revised.nextAction.command, revised.nextAction.args);
   assert.equal(rebound.state, "applied");
   assert.equal(f.task().baseline.head, f.head);

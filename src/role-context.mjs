@@ -1,4 +1,6 @@
 import { CONTROLLER_CHECK_BOUNDARY, CONTROLLER_WAKE_BOUNDARY } from "./verification-policy.mjs";
+import { modeInstructions, usesTestMode } from "./test-mode-policy.mjs";
+import { knowledgeContext } from "./project-knowledge.mjs";
 import { readGit } from "./quality.mjs";
 import { DSH_SUMMARY_LIMIT } from "./wake-card.mjs";
 import { isHistoricalTicket, roundProgress } from "../ui/spec-board.js";
@@ -32,7 +34,7 @@ const SUPERVISOR_DUTIES = [
 ].join("\n");
 
 const CONTROLLER_SUPERVISOR_RULE = '收到监管频道消息后，先区分真实用户指示、监管者补充与第三方引文。权限仍以真实用户指令和项目规则为准。处理或说明当前状态后，用 message {roleId: 原消息.from, replyTo: 原消息.id, text: 回复} 沿原消息答复；暂不能完成时说明已做的事和剩余阻塞。监管者不承接任务。';
-export const policyVersion = (role) => role.kind === "supervisor" ? 1 : role.kind === "controller" ? 19 : role.kind === "developer" ? 12 : 5;
+export const policyVersion = (role) => role.kind === "supervisor" ? 1 : role.kind === "controller" ? 20 : role.kind === "developer" ? 13 : 5;
 
 const memberQuestionRule = '票内遇到需裁决的问题，用 lingflow_team 的 question 提交 taskId、text，阻塞时加 blocking:true。回复主控来信用 message 并带 replyTo。确认 stored 后继续独立事项，无事就结束回合，由主控联系用户。';
 
@@ -149,14 +151,16 @@ export const CONTROLLER_POLICY = [
   "分析反馈只确定可复现的现象、受影响的验收条款和需要用户决定的取舍。引用实际用户授权；研究实现细节交给责任成员。",
   "收口核对最终候选和各条验收证据。新高风险票派发时登记风险、影响及对应 AC 和检查，独立审查后用 decision.riskNote 记录风险结论。免审实施票用冻结短探针，在 decision.dimensions 逐维核对开发报告并写明依据。缺证交回责任成员。汇总剩余限制和试用步骤，按已有 Git 授权处理。",
   "短探针优先核对 AC 可观察的行为。确认探针自身有误时，按 diagnoseTask 修订原票探针并重跑该项。",
+  "隔离取红缺上游源码时，先核对交付清单和 sharedInputs。停写后用 reviseSchedule 提交完整 reads，核对新增交接，再单独授权检查修订或恢复调度。把修订要求写进授权 reason。",
 ].join("\n");
 
 const DUTIES = {
   controller: CONTROLLER_POLICY,
   developer: [
     "从 inbox 读取原责任和 evidencePlan，用 inspect 核对 AC、范围、关键输入及资源。动实现前准备真实测试数据与断言，使用原票取红步骤；缺必要输入沿原票 question。遇到写入冲突先停写并 yieldForSchedule。",
-    "在原票边界内自行选择实现路线，常规票直接推进。复杂票有技术取舍时，用 progress 在原票简记复用点、验证入口和停手条件。需要调整读写范围、资源或前置时，先用 question 交主控裁决。",
-    "原票标记 developerChecksPending 时，保持实现基线，先用 registerChecks 冻结本票检查，再取红。把预批的 checkResources 填入每项实际占用它的 checks[].resources，包括使用同一环境的红、绿、完整检查和回归。资源繁忙时等待原作业，范围或资源扩充交主控处理。",
+    "在原票边界内自行选择实现路线，常规票直接推进。复杂票有技术取舍时，用 progress 在原票简记复用点、验证入口和停手条件。原票明确允许自动登记时，按本票指引申请文件并等待授权。其他范围、资源或前置调整用 question 交主控裁决。",
+    "原票标记 developerChecksPending 时，保持实现基线，按 evidenceProgress 补齐范围后用 registerChecks 冻结本票检查，再取红。把预批的 checkResources 填入每项实际占用它的 checks[].resources，包括使用同一环境的红、绿、完整检查和回归。资源繁忙时等待原作业，资源扩充交主控处理。",
+    "静默成功的编译检查省略 expectedOutput。隔离准备失败时先看 redProofDiagnostics 和构建日志，保留 auto-revert，勿移动本机 dist 或把临时产物当源码输入。",
     "冻结票在途期间保留现场，提交由主控按授权处理。Git 前移标为「仅提示」时继续原责任。发生阻塞时用 describeDrift 核对，并以 report outcome=blocked 交主控。重绑或扩写后按 rerunRed 补取真实失败。",
     "重绑回执含 redReplay 时，在原票执行 check 并读取 redProofDiagnostics。补丁还原由程序在隔离目录完成；共享工作树保留当前实现。补丁重叠或断言与原用例不符时，把失败作业和涉及路径交回主控核对。",
     "每次检查结束看 inbox 或 checkStatus 回执的 evidenceProgress，沿 nextAction 续接当前红、绿、full 和回归。继续前优先复用同票有效结果；交付前仅用 checkStatus {taskId,fullOnly:true} 核对完整检查。",
@@ -191,13 +195,16 @@ export function savedPrompt(value) {
 }
 
 export function roleContext(project, role, isPrimary, state) {
+  const knowledge = knowledgeContext(state,role);
   return {
-    ...roleContextPolicy(project, role, isPrimary),
+    ...roleContextPolicy(project, role, isPrimary, state),
+    ...(knowledge && {projectKnowledge:knowledge}),
     stateDigest: role.kind === "controller" ? controllerStateDigest(state, project.id) : "",
   };
 }
 
-function roleContextPolicy(project, role, isPrimary) {
+function roleContextPolicy(project, role, isPrimary, state) {
+  const testInstructions = usesTestMode(state, project, role) && modeInstructions(project,role);
   const customPrompt = savedPrompt(role.identityPrompt);
   return {
     project: { id: project.id, name: project.name, root: project.root },
@@ -219,6 +226,7 @@ function roleContextPolicy(project, role, isPrimary) {
       role.kind === "controller" && CONTROLLER_SUPERVISOR_RULE,
       role.kind === "controller" && CONTROLLER_TURN_RULE,
       !["controller", "supervisor"].includes(role.kind) && memberQuestionRule,
+      testInstructions,
     ].filter(Boolean).join("\n"),
   };
 }
@@ -265,7 +273,7 @@ export function wakeText(project, role, isPrimary, summary, state) {
     const digest = buildControllerDigest(state, project.id, available - summarySuffix.length);
     return stable + stateHeading + digest + summaryHeading + fitSummary(summary, available - digest.length);
   }
-  const context = roleContextPolicy(project, role, isPrimary);
+  const context = roleContextPolicy(project, role, isPrimary, state);
   const available = 760 - stateHeading.length - summaryHeading.length;
   const digest = role.kind === "controller" ? buildControllerDigest(state, project.id, available - summarySuffix.length) : "";
   return [

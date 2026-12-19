@@ -5,11 +5,12 @@ import { rebindResult } from "./recovery.mjs";
 import { wakeJobBlockReason } from "./wake-policy.mjs";
 
 const readCommands = new Set([
-  "guide", "schema", "context", "operation", "checkStatus", "inspectPlan",
+  "guide", "schema", "context", "operation", "checkStatus", "inspectPlan", "knowledge",
   "messages", "list", "inspect", "scopePreview", "cacheDiagnostics", "buildCache",
 ]);
 const evidenceCommands = new Set(["checkEvidence", "deliveryEvidence", "previewPlan", "diagnoseTask", "describeDrift", "governance", "roundAcceptance"]);
 const heartbeatBudgetMs = 650;
+const evidenceIdleMs = 30_000;
 
 async function startWorker(dataDir, readOnly, execution) {
   const worker = new Worker(new URL("./workflow-worker.mjs", import.meta.url), {
@@ -89,9 +90,22 @@ export async function startWorkflowRuntime(dataDir, execution) {
   }
   let evidenceWorker;
   let evidenceBusy = false;
+  let evidenceTimer, closing = false;
+  const retiring = new Set();
+  function releaseEvidenceWorker(worker) {
+    if (closing || evidenceBusy || worker !== evidenceWorker) return;
+    // Detach first so a new request never queues behind a SQLite close.
+    evidenceTimer = undefined;
+    evidenceWorker = undefined;
+    const done = worker.then(lane => lane.close()).catch(() => {});
+    retiring.add(done);
+    done.finally(() => retiring.delete(done));
+  }
   const defaultPolicy = executionPolicy(execution);
   const summaries = new Map();
-  function workbenchSummary(projectId) {
+  function workbenchSummary(projectId, options) {
+    // Revision-aware clients check the current SQLite snapshot on every poll.
+    if (options?.compact) return reader.run("workbenchSummary", projectId, options);
     const cached = summaries.get(projectId);
     if (cached?.until > Date.now()) return cached.value;
     const entry = { until: Infinity, value: reader.run("workbenchSummary", projectId) };
@@ -127,9 +141,14 @@ export async function startWorkflowRuntime(dataDir, execution) {
       const checked = new Set([...checkedSteps, ...skipped].map(ticket => ticket.taskId));
       return { ...fallback, ...result, checkedSteps, skipped, unverified: fallback.unverified.filter(ticket => !checked.has(ticket.taskId)) };
     };
+    if (closing) throw Error("LingFlow 工作流正在关闭");
     if (evidenceBusy) return partial("evidence-busy");
+    clearTimeout(evidenceTimer);
     evidenceBusy = true;
-    const worker = evidenceWorker ??= startWorker(dataDir, true, execution);
+    const worker = evidenceWorker ??= startWorker(dataDir, true, execution).catch(error => {
+      evidenceWorker = undefined;
+      throw error;
+    });
     const work = worker.then((lane) => lane.submit("call", args, onProgress, timeoutMs));
     let timedOut = false;
     try {
@@ -145,7 +164,11 @@ export async function startWorkflowRuntime(dataDir, execution) {
         return timeout();
       });
     } finally {
-      if (!timedOut) evidenceBusy = false;
+      if (!timedOut) {
+        evidenceBusy = false;
+        if (!closing && worker === evidenceWorker)
+          evidenceTimer = setTimeout(releaseEvidenceWorker, evidenceIdleMs, worker).unref();
+      }
     }
   }
 
@@ -192,6 +215,8 @@ export async function startWorkflowRuntime(dataDir, execution) {
     workflow: {
       snapshot: () => reader.run("snapshot"),
       workbenchSummary,
+      workbenchComparison: projectId => reader.run("workbenchComparison", projectId),
+      petProgress: options => reader.run("petProgress", options),
       workbenchTask: taskId => reader.run("workbenchTask", taskId),
       catalog: (...args) => reader.run("catalog", ...args),
       bridgeBindings: () => reader.run("bridgeBindings"),
@@ -244,7 +269,9 @@ export async function startWorkflowRuntime(dataDir, execution) {
       heartbeat,
     },
     async close() {
-      await Promise.all([reader.close(), writer.close(), evidenceWorker?.then((lane) => lane.terminate()).catch(() => {})]);
+      closing = true;
+      clearTimeout(evidenceTimer);
+      await Promise.all([reader.close(), writer.close(), ...retiring, evidenceWorker?.then((lane) => lane.terminate()).catch(() => {})]);
     },
   };
 }
