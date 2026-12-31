@@ -12,6 +12,24 @@
 
 [安装与 GitHub 发布](docs/deployment.md) · [配套技能与分轮规划](docs/planning-workflow.md) · [数据位置与迁移](docs/data-storage.md) · [桌宠说明](docs/desktop-pet.md) · [MIT 代码许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
+## 界面预览
+
+**砂糖色工作台**　示例项目「星野旅行手账」使用自定义背景图。Codex 负责拆分任务和审查，Antigravity 与 DSH 并行开发。
+
+![砂糖色主题的 LingFlow 工作台，展示任务看板和 Codex、Antigravity、DSH 成员](docs/images/lingflow-workbench.png)
+
+**Gemini 桌宠**　单击桌宠就能看到同一项目的进度。下图中，14 张任务票已收口 8 张，另有 3 张开发中、3 张等待准入。
+
+<p align="center">
+  <img src="docs/images/lingflow-pet-progress.png" width="640" alt="Gemini 桌宠展开星野旅行手账的进度概览，收口进度为 57%">
+</p>
+
+**更多桌宠**　右键桌宠，还可以切换到以下 7 种形象。
+
+![从左到右依次为 DSH、Claude、GPT、Grok、Qwen、GLM 和 Kimi 桌宠](docs/images/lingflow-pet-lineup.png)
+
+桌宠合照选取自 [hunmer/aboutme-pets](https://github.com/hunmer/aboutme-pets) 的动画帧。DSH 来自 [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet)，禁止商用。其他形象以 [lokicorvus/crosspet](https://github.com/lokicorvus/crosspet) 为基础，遵循 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)。详见[素材来源与许可](desktop/pet-assets/ATTRIBUTION.md)。
+
 ## v0.6.1 更新
 
 - **Antigravity 成员**　在「团队会话 → 添加成员」选择 Antigravity，按[接入说明](#接入-antigravity-app)绑定原项目对话。可以和 DSH、Codex 混合组队。
@@ -73,18 +91,6 @@
 - **进度和历史票分开显示。** 主界面把范围已释放等历史票移到「交付与验收」底部。桌宠把放弃票放在「已收口」末尾。历史票不计入当前完成度。
 
 </details>
-
-## 界面预览
-
-主面板展示本轮规格范围、票据看板和团队会话。
-
-![LingFlow 工作台主界面](docs/images/lingflow-workbench.png)
-
-桌宠概览展示技术收口进度、验收数量和三组票卡。
-
-<img src="docs/images/lingflow-pet-progress.png" width="640" alt="桌宠显示项目进度、已收口、开发中和等待准入">
-
-界面截图用于展示产品。桌宠素材适用独立的非商业许可和署名要求，详见[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 ## 致谢
 
