@@ -211,6 +211,11 @@ export function recoverLostWakes(state, now, event, notify, eligible = (_role, n
   for(const wake of state.wakes) {
     normalizeWake(wake,now);
     if (!activeWake(wake) && (wake.state !== "failed" || wake.consumedAt)) continue;
+    // Older versions could leave a no-work startup prompt pending across a restart.
+    if (wake.silent) {
+      consumeWake(wake, now, "non-actionable-only");
+      continue;
+    }
     const role = state.roles.find(role => role.id === wake.roleId);
     if (wake.queueDrainOnly) {
       if (role?.pendingInputFingerprint !== wake.queuedInputFingerprint) consumeWake(wake, now, "queued-input-changed");
@@ -295,7 +300,7 @@ export function auditWakeCoverage(state, role, selection, reason, now, event) {
       delete notice.wakeSuppression;continue;
     }
     const policy=selection.suppressedNotices?.find(item=>item.id===notice.id)?.reason;
-    const why=policy??(!selection.actionable?'non-actionable-only':reason??'invariant-uncovered');
+    const why=policy??(notice.silent || !selection.actionable?'non-actionable-only':reason??'invariant-uncovered');
     const blockingWakeId=blocking?.id??null;
     if(notice.wakeSuppression?.reason===why&&notice.wakeSuppression.blockingWakeId===blockingWakeId)continue;
     notice.wakeSuppression={reason:why,blockingWakeId,at:now};

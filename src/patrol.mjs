@@ -1,3 +1,4 @@
+import { waitingOwner } from "./approval-wait.mjs";
 import { runningMemberCheck, sessionIssue } from "./recovery.mjs";
 import { activeWake, consumeWake } from './wake-state.mjs';
 import { malformedResumeKey, malformedResumePrefix, terminalTurn } from "./wake-policy.mjs";
@@ -74,11 +75,11 @@ function outstanding(s, role, isLead) {
   const tasks = s.tasks.filter(
     (task) =>
       task.projectId === role.projectId &&
-      ((task.assignee === role.id && taskStates.has(task.state)) ||
+      ((task.assignee === role.id && taskStates.has(task.state) && !waitingOwner(s,task)) ||
         (isLead &&
           (decisionStates.has(task.state) ||
             (taskStates.has(task.state) &&
-              task.questions.some((question) => !question.answer))))),
+              task.questions.some((question) => !question.answer && !question.approvalId))))),
   );
   const hasActiveJob = (task) =>
     s.checkJobs.some(
@@ -139,6 +140,7 @@ export function inspectRole({ s, role, project, lead, now, live, notify, expire 
     }
   };
   if (role.toolsMissing?.length) return set("bridge-tools-missing", "bridge-tools-missing：成员工具未恢复，暂停自动续接");
+  const host = role.provider === "antigravity" ? "Antigravity" : role.provider === "codex" ? "Codex" : "DSH";
   const seen = role.observation;
   if (!role.connectedAt || now - role.connectedAt >= FRESH_MS) {
     const busy = role.connectedAt && role.bridgePresent !== false && ["running", "idle"].includes(role.state) &&
@@ -146,8 +148,8 @@ export function inspectRole({ s, role, project, lead, now, live, notify, expire 
     if (busy && now - role.connectedAt < BUSY_HEARTBEAT_GRACE_MS)
       return set("waiting-heartbeat", "后台作业期间心跳延迟，等待原会话新心跳，暂不续接");
     if (now - Math.max(role.connectedAt || 0, role.enabledAt || 0) >= FRESH_MS)
-      alert("offline", "DSH 会话未响应，巡检暂停续接");
-    else set("connecting", "等待 DSH 实时状态");
+      alert("offline", host + " 会话未响应，巡检暂停续接");
+    else set("connecting", "等待 " + host + " 实时状态");
     return;
   }
   if (live && ["idle", "running"].includes(role.state)) {
@@ -164,20 +166,20 @@ export function inspectRole({ s, role, project, lead, now, live, notify, expire 
           expire?.(notice, "session-reconnected");
     }
   }
-  if (!seen) return set("unobserved", "等待新版 DSH 巡检遥测");
+  if (!seen) return set("unobserved", host === "DSH" ? "等待新版 DSH 巡检遥测" : "等待 " + host + " 回合状态");
   const elapsed = now - Math.max(seen.since, seen.activityAt);
   if (seen.state === "running") {
     if (role.jobs > 0 || work.checking)
-      set("running", "DSH 运行中，已有后台作业");
+      set("running", host + " 运行中，已有后台作业");
     else if (elapsed >= RUNNING_GRACE_MS)
-      alert("slow", "DSH 仍显示运行，但长时间没有新活动");
-    else set("running", "DSH 实时运行中");
+      alert("slow", host + " 仍显示运行，但长时间没有新活动");
+    else set("running", host + " 实时运行中");
     return;
   }
   if (seen.state === "error")
-    return alert("error", "DSH 报告执行异常，会话尚未恢复空闲");
-  if (seen.state !== "idle") return set("unknown", "DSH 状态尚不能确认");
-  if (role.pending > 0) return set("pending", "DSH 有待处理输入");
+    return alert("error", host + " 报告执行异常，会话尚未恢复空闲");
+  if (seen.state !== "idle") return set("unknown", host + " 状态尚不能确认");
+  if (role.pending > 0) return set("pending", host + " 有待处理输入");
   if (role.jobs > 0 || work.checking)
     return set("checking", "等待现有后台作业或作业对账");
   if (work.blocked) return set("blocked", "原票等待主控答复");
@@ -186,20 +188,20 @@ export function inspectRole({ s, role, project, lead, now, live, notify, expire 
   const turn = seen.turn?.endedAt >= (role.enabledAt ?? 0) ? seen.turn : null;
   if (turn?.code === "continuation-limit") return alert("retry-limit", "成员会话自动续接轮次用尽，需宿主侧恢复会话");
   if (turn?.outcome === "cancelled")
-    return set("cancelled", "DSH 回合已取消，等待用户继续");
+    return set("cancelled", host + " 回合已取消，等待用户继续");
   if (turn?.outcome === "failed")
     return alert(
       "error",
-      "DSH 执行异常，需要核对" + (turn.code ? "（" + turn.code + "）" : ""),
+      host + " 执行异常，需要核对" + (turn.code ? "（" + turn.code + "）" : ""),
     );
   if (!task && turn?.outcome !== "transient") {
     if (episode.attempts) delete role.patrolEpisode;
-    return set("idle", "DSH 空闲，当前无待续责任");
+    return set("idle", host + " 空闲，当前无待续责任");
   }
   const retryable = turn?.outcome === "transient";
   const malformedKey = malformedResumeKey(role);
   if (malformedKey && role.kind !== "controller" && !task)
-    return set("idle", "DSH 空闲，当前无待续责任");
+    return set("idle", host + " 空闲，当前无待续责任");
   if (role.kind === "controller" && !retryable && !work.tasks.some(task => task.ownerState === "silent" || task.deliveryIssue || task.state === "blocked"))
     return set("idle-duty", "主控无异常，待办仅保留在 inbox，不自动续接");
   const priorNotice = malformedKey && s.notices.findLast(notice => notice.roleId === role.id && notice.key === malformedKey);
@@ -218,8 +220,8 @@ export function inspectRole({ s, role, project, lead, now, live, notify, expire 
       episode.attempts
         ? `已安排原会话续接（${episode.attempts}/${COOLDOWNS.length}）`
         : retryable
-          ? "DSH 暂时异常，等待冷却后续接"
-          : "DSH 已空闲，巡检正在确认开放责任",
+          ? host + " 暂时异常，等待冷却后续接"
+          : host + " 已空闲，巡检正在确认开放责任",
     );
   }
   if (!priorNotice && episode.attempts >= COOLDOWNS.length)
@@ -234,7 +236,7 @@ export function inspectRole({ s, role, project, lead, now, live, notify, expire 
   if (priorNotice) return set("recovering", "已安排本次工具参数中断的原会话续接");
   if (wake?.state === "pending") {
     if (role.deliveryIssue)
-      alert("delivery", "DSH 投递结果不明，需要在原会话对账");
+      alert("delivery", host + " 投递结果不明，需要在原会话对账");
     return;
   }
   if (wake?.state === "enqueued") {
@@ -249,8 +251,8 @@ export function inspectRole({ s, role, project, lead, now, live, notify, expire 
   episode.attempts++;
   episode.lastRetryAt = now;
   const detail = retryable
-    ? "DSH 暂时异常" + (turn.code ? "（" + turn.code + "）" : "")
-    : "DSH 已空闲，但原责任尚未收口";
+    ? host + " 暂时异常" + (turn.code ? "（" + turn.code + "）" : "")
+    : host + " 已空闲，但原责任尚未收口";
   notify(
     role.id,
     malformedKey ?? `patrol-resume:${episode.startedAt}:${scope}:${episode.attempts}`,

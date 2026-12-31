@@ -33,6 +33,9 @@ test("known files skip empty registration on new and legacy developer-defined ti
   const get=s=>s.tasks.find(t=>t.id===taskId);
   const inbox=()=>get(f.call("Second","inbox"));
   assert.equal(inbox().evidenceProgress.nextAction.command,"registerChecks");
+  assert.equal(get(f.store.read()).baseline.initialTests[example],null);
+  assert.deepEqual(inbox().scopeGuide.registration.acceptanceIds,["AC-1"]);
+  assert.equal(inbox().scopeGuide.registration.independent[0].id,"probe");
   assert.ok(!get(f.store.read()).scopePending);
   f.store.change(s=>{get(s).scopePending=true;});
   assert.equal(inbox().scopePending,false);

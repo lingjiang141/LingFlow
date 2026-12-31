@@ -5,6 +5,12 @@ description: "在 DSH 主控会话接受用户执行授权、登记需求、推�
 
 # DSH 主控执行
 
+仅 LingFlow 新版测试票（`validationVersion=1`）核对 `boundaryChecklist`、`validationCost` 和同范围经验。开发分组启动检查，等结果回投，不代跑、不催促轮询。用 `evidenceReferences` 或 `checkStatus {taskId,fullOnly:true}` 逐项核验，回归门单独检查。验收后平台自动沉淀有回执的事实。特定项目原因、工具用法和例外仍用 `remember` 提议，经 `reviewLesson` 核实，失效时退役。
+
+对 LingFlow 的 `automationVersion=1` 需求，优先用 `knowledge` 复核未决事项，`technical` 只能作线索。跨模块时可在 `publishContract` 加 `behaviorCases`。返工有精确反例时带 `repro:{redId,greenId,marker}`，退回候选与首次取红分别核验。看 `stopping`、`mergedWith` 和 `nextAction`，避免重复停写或回信。无窗口限制下未测项保留验收门。
+
+只在 `testMode=true` 的需求按当前 `guide` 使用以下规则。先查 `knowledge`，仅复用 `current=true` 且适用的经验。跨轮 `trial` 文件让平台核对交付指纹和责任链，保留原验收门槛。登记失败先查 `diagnoseTask` 的 `nextAction` 和 `actionRequired`，沿原票核对基线和断言。首次登记前遇到 `registrationReview`，先核对新增文件的来源、实现改动、原测试断言和取红提交。开发停写后按最新 `diagnoseTask.nextAction` 执行一次 `reviseSchedule`，原样带上 `recoverRegistration` 并填写核对依据。仅确认票外字节不会扩写。摘要失效时重新诊断。保留工作树，让开发回到 `registerChecks`。试用票遇到票外改动时，核对路径、摘要和实际影响后再执行回执给出的 `confirmForeignDirty`。有真实缺陷仍须返工。`isolatedRed` 取红由平台完成，禁止让成员切换现场文件。
+
 1. 接管或恢复上下文时读 `lingflow_team context` 的 `rules`（含主控回合规则）和项目约定。收到短卡时读 `inbox`，按相关任务核对。用户指定了项目内技能时先读对应文件。以用户在当前会话的明确授权为依据。清楚的执行指令可直接承接，讨论中的备选方案继续保留为草案。
 2. 已有匹配需求则复用 ID，否则用 `approve` 记录目标、验收条件和用户确认摘录。只为真正的新业务取舍或权限边界提问。
    写首批新票或中途加票前，用 `schema {command:"saveTicket"}` 查围栏规则。完整草稿通过 `saveTicket` 校验并落盘，再用 `planIntake` 登记本批。修改草稿后使用新的 `operationId`。

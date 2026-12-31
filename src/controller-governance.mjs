@@ -10,7 +10,7 @@ const lead = check => ['independent','controller'].includes(check.stage);
 export function evidenceNextAction(task, check, controllerId) {
   const ownerRole=lead(check)?'controller':'developer';
   const action={command:'check',ownerRole,ownerId:lead(check)?controllerId:task.developerId,
-    args:{taskId:task.id,checkId:check.id,...(!lead(check)&&{ticketKey:task.ticketKey})},
+    args:{taskId:task.id,checkId:check.id,...(!lead(check)&&{ticketKey:task.ticketKey,...(task.testMode && task.validationVersion===1 && {sequence:true})})},
     message:lead(check)?'仅由主控通过 check 提交本票冻结的短探针，不在 shell 直接执行。':developerEvidenceMessage};
   if (!lead(check)&&['changes_requested','ready','trial','waiting_review','waiting_verification','waiting_batch','reviewing'].includes(task.state))
     action.returnToOwner={command:'rework',args:{taskId:task.id,reason:'证据需责任开发成员补齐：'+check.id,evidence:[check.id]}};

@@ -54,15 +54,24 @@ app.whenReady().then(async () => {
   }
   main.show();
   await waitForVisible(() => main, "The main panel must be visible before clicking");
-  await main.webContents.executeJavaScript("document.getElementById('desktop-pet').click()", true);
+  const clickPetButton = () => main.webContents.executeJavaScript("document.getElementById('desktop-pet').click()", true);
+  await clickPetButton();
   await waitForVisible(() => pet.window, "The panel button must show the pet");
   const fromPanel = windowState();
 
   const firstPet = pet.window;
-  const closedPet = once(firstPet, "closed");
-  trayPet.click();
+  const closedPet = once(firstPet, "closed", { signal: AbortSignal.timeout(5000) });
+  await clickPetButton();
   await closedPet;
   assert.ok(firstPet.isDestroyed() && !pet.window);
+  assert.ok(main.isVisible() && !closed, "Closing the pet must keep the workbench and service running");
+  await clickPetButton();
+  await waitForVisible(() => pet.window, "The panel button must reopen the pet");
+  const closedByTray = once(pet.window, "closed", { signal: AbortSignal.timeout(5000) });
+  trayPet.click();
+  await closedByTray;
+  assert.ok(!pet.window);
+  result.panelPetToggle = true;
   main.show();
   await waitForVisible(() => main, "The main panel must be visible before the tray action");
   trayPet.click();

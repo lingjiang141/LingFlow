@@ -51,6 +51,7 @@ export async function fixture(t, marker = "AssertionError", options = {}) {
     { kind: "controller", name: "Lead" }, { kind: "developer", name: "Dev" }, { kind: "reviewer", name: "Review" },
   ] });
   const roles = store.read().roles;
+  if (options.artifactRoots) wf.execution = {projects:{[roles[0].projectId]:{artifactRoots:options.artifactRoots}}};
   for (const role of roles) {
     const req = wf.request({ roleId: role.id, sessionId: role.name, cwd: root });
     if (!req.bound) call("ui", "confirmBinding", { requestId: req.id });
@@ -58,6 +59,7 @@ export async function fixture(t, marker = "AssertionError", options = {}) {
   }
   wf.heartbeat(roles.map(r => ({ id: r.name, state: "idle", pending: 0, jobs: 0 })));
   for (const role of roles) call(role.name, "inbox");
+  if (options.testMode) call("ui", "setTestMode", { projectId:roles[0].projectId, enabled:true });
   const requirement = call("Lead", "approve", { text: "New behavior and new test", source: "approved" });
   const checks = options.checks ?? ["red", "green", "full", ...(options.risk && options.risk !== "high" ? ["independent"] : [])].map(stage => ({ id: stage, stage,
     argv: stage==='independent' ? ['node','-e',"require('node:assert/strict').equal(require('./implementation.cjs'),'new')"] : options.argv ?? ["node", testFile],

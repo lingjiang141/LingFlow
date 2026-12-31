@@ -1,6 +1,12 @@
+import { isDeepStrictEqual } from "node:util";
+import { bindBehaviorCases, checkBehaviorCases } from "./behavior-cases.mjs";
+import { enhanced } from "./round-automation.mjs";
+import { artifactsMatch } from "./external-artifacts.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { commandProgress } from "./execution-policy.mjs";
+import { reworkProof } from "./rework-probe.mjs";
+import { headlessProofCurrent } from "./headless-check.mjs";
 import { findRecord as find } from "./command-arguments.mjs";
 import { coversPath, fingerprint, fingerprintEol, overlaps, scopePaths } from "./files.mjs";
 import { checkWithoutBudgets } from "./preparation-budget.mjs";
@@ -23,6 +29,7 @@ export const leadCheck = (check) => ["independent", "controller"].includes(check
 
 export function checkReference(check, job, task) {
   return { checkId: check.id, stage: check.stage, covers: check.covers, jobId: job.id, output: job.output,
+    ...(check.externalArtifacts && {externalArtifacts:job.receipt.externalArtifacts}),
     ...(task && job.taskId !== task.id && { redNotApplicable: true, upstreamTaskId: job.taskId }) };
 }
 
@@ -92,12 +99,33 @@ function redProof(root, task, check) {
     [], undefined, { rawPaths: task.verification.testWrites });
 }
 
-export function intactOutput(job) {
+function verifiedOutput(job) {
   try {
-    return job.output && createHash("sha256").update(readFileSync(job.output)).digest("hex") === job.receipt?.outputHash;
-  } catch {
-    return false;
-  }
+    if (!job.output) return;
+    const bytes = readFileSync(job.output);
+    if (createHash("sha256").update(bytes).digest("hex") === job.receipt?.outputHash) return bytes;
+  } catch { /* An unreadable file cannot prove a check. */ }
+}
+
+export function intactOutput(job) {
+  return Boolean(verifiedOutput(job));
+}
+
+// Recompute from the very bytes that passed the digest check. Neither a saved
+// success flag nor a new version of the same contract can supply missing cases.
+function checkOutputCurrent(state, task, check, job) {
+  const bytes = verifiedOutput(job);
+  if (!bytes) return false;
+  if (check.stage !== "full" || !enhanced(task)) return true;
+  try {
+    const project = find(state.projects, task.projectId);
+    const bound = bindBehaviorCases(project, task, check);
+    if (!bound.length) return !job.behaviorCases?.length && !job.receipt.behaviorVerified?.length;
+    if (!isDeepStrictEqual(bound,job.behaviorCases) || job.receipt.behaviorFailure) return false;
+    const replay = { truncated:job.receipt.truncated };
+    return checkBehaviorCases(bound,bytes.toString("utf8"),replay) &&
+      isDeepStrictEqual(replay.behaviorVerified,job.receipt.behaviorVerified);
+  } catch { return false; }
 }
 
 function inputDigest(input) {
@@ -262,9 +290,9 @@ export function validCheck(state, task, check, jobId, fileBytes) {
     job.check.id === check.id && (sameCheckRecipe(job.check, check) ||
       task.budgetReceiptIds?.includes(job.id) && sameCheckRecipe(checkWithoutBudgets(job.check), checkWithoutBudgets(check))) &&
     job.fingerprintEol === fingerprintEol && !job.invalidated &&
-    job.state === "passed" && !job.receipt?.environmentFailure &&
+    job.state === "passed" && !job.receipt?.environmentFailure && headlessProofCurrent(task,job) &&
     (red ? matchesRedReceipt(root, task, check, job) : checkContentMatches(job, inputFor(job)) && matchesWidenedInputs(root, task, job, fileBytes)) &&
-    intactOutput(job) && (red ? redReceiptValid(check, job.receipt, readFileSync(job.output, "utf8")) : checkArtifactsAvailable(state, root, job)));
+    checkOutputCurrent(state,task,check,job) && artifactsMatch(state,task,job) && (red ? redReceiptValid(check, job.receipt, readFileSync(job.output, "utf8")) : checkArtifactsAvailable(state, root, job)));
 }
 
 export function upstreamRed(state, task, check, jobId) {
@@ -293,7 +321,7 @@ export function upstreamRed(state, task, check, jobId) {
     if (!upstreamCheck) continue;
     const original = upstream.releasedScope?.writes ? { ...upstream, writes: upstream.releasedScope.writes } : upstream;
     const job = validCheck(state, original, upstreamCheck, jobId);
-    if (job?.redTestProof === testProof && job.receipt.failureOutputSeen === true) return job;
+    if (job?.redTestProof === testProof && job.receipt.failureOutputSeen === true && headlessProofCurrent(task,job)) return job;
   }
 }
 
@@ -358,14 +386,16 @@ export function historicalCheck(state, task, check, { readProvenance = false } =
       check.stage === "red" && proof.upstreamTaskId === job.taskId && job.receipt?.failureOutputSeen === true) &&
       job.fingerprintEol === fingerprintEol &&
       job.state === "passed" && (readProvenance || !job.invalidated) && !job.receipt?.environmentFailure &&
-      job.receipt?.outputHash === proof.outputHash && intactOutput(job)) return job;
+      job.receipt?.outputHash === proof.outputHash && checkOutputCurrent(state,task,check,job) &&
+      artifactsMatch(state,task,job,job.receipt,proof)) return job;
 }
 
 export function recordDeliveryVerification(state, task, batchJob) {
   if (!task.deliveredManifest) return;
   try {
-    const checks = assertDeliveryProof(state, task, true).map(({ checkId, jobId, upstreamTaskId }) => ({
+    const checks = assertDeliveryProof(state, task, true).map(({ checkId, jobId, upstreamTaskId, externalArtifacts }) => ({
       checkId, jobId, outputHash: find(state.checkJobs, jobId).receipt.outputHash,
+      ...(externalArtifacts && { externalArtifacts }),
       ...(upstreamTaskId && { upstreamTaskId }),
     }));
     task.deliveryVerification = { reportId: task.deliveredManifest.reportId, checks,
@@ -391,6 +421,7 @@ export function assertRoundDeliveryProof(state, task, options) {
       report.checks?.some(reference => reference.checkId === check.id && reference.jobId === job.id)),
     "evidence-missing", "冻结交付检查缺失、失败或已失效：" + check.id);
   }
+  if (task.reworkProbe?.target) reworkProof(state,task,report.checks,report);
 }
 
 export function assertDeliveryProof(state, task, final = false, historicalCommit) {
@@ -405,5 +436,6 @@ export function assertDeliveryProof(state, task, final = false, historicalCommit
     verify(job, "evidence-missing", "交付证据缺失、失效或已变化：" + check.id);
     checks.push(checkReference(check, job, task));
   }
+  if (task.reworkProbe?.target) reworkProof(state,task,checks,report);
   return checks;
 }

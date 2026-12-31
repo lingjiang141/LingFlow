@@ -12,38 +12,53 @@ import { Workflow } from "../src/workflow.mjs";
 
 const runProcess = promisify(execFile);
 
-test("idle resumes coalesce across members and survive service restarts without follow-up turns", async (t) => {
+test("idle resumes stay local across restarts, the old merge window and automatic patrol", async (t) => {
   const f = await fixture(t);
   f.store.change(state => { state.tasks = []; state.notices = []; state.roles.reverse(); });
   f.close();
-  const tick = (workflow, now) => workflow.heartbeat(f.roles.map(role => ({ id: role.name, state: "idle", pending: 0, jobs: 0 })), now).deliveries;
   let store, workflow;
   t.after(() => store?.close());
   for (let restart = 0; restart < 3; restart++) {
     store?.close();
     store = new Store(path.join(f.dir, "workflow.sqlite"));
     workflow = new Workflow(store);
-    for (const role of f.roles) workflow.call("ui", "enable", { roleId: role.id, enabled: true, resume: true }, `resume-${restart}-${role.id}`);
-    assert.deepEqual(tick(workflow, Date.now()), []);
+    for (const role of f.roles) {
+      const receipt = workflow.call("ui", "enable", { roleId: role.id, enabled: true, resume: true }, `resume-${restart}-${role.id}`);
+      assert.equal(receipt.resumeStatus, "silent");
+    }
+    const start = Date.now();
+    const sessions = f.roles.map(role => ({ id: role.name, state: "idle", pending: 0, jobs: 0, telemetry: { activityAt: start } }));
+    for (let elapsed = 0; elapsed <= 150000; elapsed += 10000)
+      assert.deepEqual(workflow.heartbeat(sessions, start + elapsed).deliveries, []);
   }
-  const deliveries = tick(workflow, Date.now() + 25050);
-  assert.equal(deliveries.length, 1);
-  const [wake] = deliveries;
-  assert.equal(wake.roleId, f.roles.find(role => role.kind === "reviewer").id);
-  assert.equal(wake.silent, true);
-  assert.equal(wake.actionable, false);
-  assert.equal(workflow.validWake(wake.id, wake.sessionId).valid, true);
-  assert.match(wake.text, /角色已开启 · 本轮无责任.*无需核对收件箱/s);
-  assert.doesNotMatch(wake.text, /下一步|待处理事项|没有派给/);
-  workflow.acknowledge(wake.id, wake.sessionId);
-  assert.deepEqual(tick(workflow, Date.now() + 150000), []);
   for (const role of f.roles) {
     const inbox = workflow.call(role.name, "inbox", {});
-    const notice = inbox.notices.find(item => item.key.startsWith("resume:"));
-    assert.equal(notice.silent, true);
-    assert.equal(notice.actionable, false);
+    assert.deepEqual(inbox.notices, []);
     assert.equal(inbox.recovery, undefined);
   }
+});
+
+test("a legacy idle prompt cannot be admitted or block the next directed message", async t => {
+  const f = await fixture(t);
+  const reviewer = f.roles.find(role => role.kind === "reviewer");
+  const sessions = f.roles.map(({ name }) => ({ id: name, state: "idle", pending: 0, jobs: 0 }));
+  f.call("ui", "enable", { roleId: reviewer.id, enabled: true, resume: true });
+  f.wf.heartbeat(sessions);
+  f.store.change(s => {
+    const resume = s.notices.findLast(n => n.roleId === reviewer.id && n.key.startsWith("resume:"));
+    s.wakes.push({ id: "legacy-idle", roleId: reviewer.id, sessionId: reviewer.name, state: "pending",
+      at: Date.now(), noticeIds: [resume.id], silent: true, actionable: false, text: "LingFlow · 静默续接" });
+  });
+  assert.equal(f.wf.validWake("legacy-idle", reviewer.name).valid, false);
+  assert.equal(f.wf.acknowledge("legacy-idle", reviewer.name).state, "obsolete");
+  f.call("Lead", "message", { roleId: reviewer.id, text: "请确认审查范围" });
+  const deliveries = f.wf.heartbeat(sessions).deliveries.filter(w => w.roleId === reviewer.id);
+  assert.equal(deliveries.length, 1);
+  const [wake] = deliveries;
+  assert.notEqual(wake.id, "legacy-idle");
+  assert.equal(f.wf.validWake(wake.id, reviewer.name).valid, true);
+  assert.match(wake.text, /请确认审查范围/);
+  assert.doesNotMatch(wake.text, /静默续接|本轮无责任/);
 });
 
 function buildFixture(f, buildMs = 900) {
@@ -112,6 +127,66 @@ test("four build preparations reuse products until inputs or output fingerprints
   f.put("apps/web/dist/app.js", "edited output");
   assert.equal(artifactsIntact(f.root, hit), false);
   assert.equal((await prepareCheck(f.root, check, options)).cached, false);
+});
+
+test("large local inputs no longer silently disable caching, remain byte-checked and cannot weaken candidate limits", async t=>{
+  const f=await fixture(t);
+  const {check,options}=buildFixture(f,20);
+  const input=".data/archive.sqlite";
+  const bytes=Buffer.alloc(21*1024*1024,1);
+  f.put(input,bytes);
+  assert.throws(()=>fingerprint(f.root,[input]),/20MB/);
+  const legacy=await prepareCheck(f.root,check,{...options,domain:"legacy"});
+  assert.equal(legacy.cacheReason,"legacy-size-limit");
+  assert.equal(legacy.cached,false);
+  assert.equal(legacy.cacheKey,undefined);
+  const first=await prepareCheck(f.root,check,options);
+  assert.equal(first.cacheReason,"cold");
+  const hit=await prepareCheck(f.root,check,options);
+  assert.equal(hit.cacheReason,"hit");
+  assert.equal(hit.buildMs,0);
+  bytes[bytes.length-1]=2;
+  f.put(input,bytes);
+  const changed=await prepareCheck(f.root,check,options);
+  assert.notEqual(changed.cacheKey,first.cacheKey);
+  assert.equal(changed.cached,false);
+  f.put("apps/web/dist/app.js","stale");
+  assert.equal((await prepareCheck(f.root,check,options)).cacheReason,"artifact-changed");
+  assert.equal((await prepareCheck(f.root,check,{...options,domain:"baseline"})).cached,false);
+});
+
+test("only exact project and recipe opt-ins affect build fingerprints; test evidence stays byte-sensitive", async t=>{
+  const f=await fixture(t);
+  const {check,options}=buildFixture(f,10);
+  const policy=path.join(f.dir,"build-cache","inputs.json");
+  const paths=[".data/local.sqlite","e2e/demo.spec.ts"];
+  const inputs=()=>fingerprint(f.root,paths,[],undefined,{eol:"raw"});
+  const run=()=>prepareCheck(f.root,check,{...options,domain:"candidate"});
+  for (const p of paths) f.put(p,"old");
+  const old=inputs();
+  const first=await run();
+  const rule={root:f.root,projectId:options.projectId,preSteps:check.preSteps,nonBuildInputs:paths};
+  const setRule=changes=>writeFileSync(policy,JSON.stringify({version:1,rules:[{...rule,...changes}]}));
+  setRule({projectId:"unrelated"});
+  assert.equal((await run()).cacheKey,first.cacheKey);
+  setRule({preSteps:[{argv:["npm","test"],outputs:["dist"]}]});
+  assert.equal((await run()).cacheKey,first.cacheKey);
+  setRule({});
+  const configured=await run();
+  assert.equal(configured.nonBuildInputCount,2);
+  assert.notEqual(configured.cacheKey,first.cacheKey);
+  for (const p of paths) f.put(p,"new");
+  assert.notEqual(inputs(),old);
+  assert.equal((await run()).cached,true);
+  f.put("apps/web/app.js","another build");
+  assert.equal((await run()).cached,false);
+  for(const file of ["apps/web/app.js",".data","../outside.log"]){
+    setRule({nonBuildInputs:[file]});
+    const denied=await run();
+    assert.equal(denied.cached,false);
+    assert.equal(denied.cacheReason,"invalid-input-policy");
+    assert.equal(denied.cacheKey,undefined);
+  }
 });
 
 test("build-cache keys include branch and recipe; older entries are pruned", async (t) => {

@@ -2,10 +2,12 @@ import { parseCommandArgs } from './command-arguments.mjs';
 import { activeWake, selfDiagnosticNotice } from './wake-state.mjs';
 import { malformedResumeKey, malformedResumePrefix, stalledTurnId } from './wake-policy.mjs';
 import { obsoleteMemberNotice } from "./member-notices.mjs";
+import { waitingOwner } from "./approval-wait.mjs";
 import { runningMemberCheck } from "./recovery.mjs";
+import { releasedTaskScope } from "./task-scope.mjs";
 export const inspectionCommands = new Set(['inspect','list','checkStatus','checkEvidence','diagnoseTask','deliveryEvidence']);
 export const inspectionMetadata = Symbol.for('lingflow.inspection.metadata');
-export const silentResumeText = '本轮无你的责任，无需核对收件箱；如无异常请直接结束回合。';
+export const silentResumeText = '角色开启时没有待续责任。';
 export const resumeText = '角色已开启或请求续接。读取收件箱内原责任和恢复索引，核对实际工作区、候选与检查回执后续接。';
 const reviewWakeKinds = /^(review|question|answer|message):/;
 export const admissionNoticeKind = key => /^(preflight-ready|dependency-ready):/.exec(key)?.[1];
@@ -24,18 +26,25 @@ export function currentCheckRevisionNotice(task, notice) {
 
 export function roleHasOpenResponsibility(role, state) {
   const reviewer = role.kind === 'reviewer';
-  const wakeKinds = reviewer ? reviewWakeKinds : /^(question|answer|dispatch|review|check):/;
-  return state.tasks.some(task => task.assignee === role.id && (['assigned', 'rework', 'reviewing'].includes(task.state) ||
+  if (state.tasks.some(task => task.assignee === role.id && !waitingOwner(state,task) && (['assigned', 'rework', 'reviewing'].includes(task.state) ||
     !reviewer && task.state === 'waiting_verification' && !task.candidate && task.fingerprintRecovery) &&
-    (!reviewer || task.candidate && task.state === 'reviewing')) ||
-    state.notices.some(notice => notice.roleId === role.id && !notice.readAt && !notice.workConfirmedAt && !notice.expiredAt &&
-      (wakeKinds.test(notice.key) || !reviewer && notice.key.startsWith("check-revision-requested:") &&
-        currentCheckRevisionNotice(state.tasks.find(task => task.id === notice.taskId), notice)));
+    (!reviewer || task.candidate && task.state === 'reviewing'))) return true;
+  // A question may already have an answer even if its inbox entry is unread.
+  const wakeKinds = reviewer ? reviewWakeKinds : /^(question|answer|dispatch|review|check|check-revision-requested):/;
+  const pending = state.notices.filter(notice => notice.roleId === role.id && !notice.readAt &&
+    !notice.workConfirmedAt && !notice.expiredAt && wakeKinds.test(notice.key));
+  if (!pending.length) return false;
+  // Check results are passive during normal delivery. Reopening still restores
+  // the controller's verification work until the ticket has been summarized.
+  if (role.kind === 'controller' && pending.some(n => n.key.startsWith('check:') &&
+      state.tasks.some(task => task.id === n.taskId && !releasedTaskScope(task) && !['trial', 'accepted'].includes(task.state)))) return true;
+  return selectWakeNotices(state, role, pending, { ignoreFailed: true }).actionable;
 }
 
 export function isSilentNotice(role, notice) {
+  const taskPatrol = notice.taskId && notice.key.startsWith('patrol-resume:');
   return notice.silent === true || role.kind === 'reviewer' && !notice.key.startsWith('resume:') &&
-    !notice.key.startsWith(malformedResumePrefix) && !reviewWakeKinds.test(notice.key);
+    !taskPatrol && !notice.key.startsWith(malformedResumePrefix) && !reviewWakeKinds.test(notice.key);
 }
 export function inspectedEntities(command, raw, result) {
   if (command === "messages") return result?.[inspectionMetadata] ?? null;
@@ -108,8 +117,13 @@ export function selectWakeNotices(s, role, unread, { ignoreFailed = false } = {}
       !["message", "question", "answer", "verification-resume"].includes(kind);
     const expiredRevision = isCheckRevisionNotice(notice) && !currentCheckRevisionNotice(task, notice);
     const resolved = expiredRevision ||
+      kind === 'intervention' && (task?.intervention?.id!==ref || task.intervention.state!=="requested" ||
+        task.intervention.sessionId!==role.sessionId || task.assignee!==role.id) ||
       kind === 'preflight' && task && !task.preflightFailure ||
       kind === 'question' && task?.questions?.some(question => question.id === ref && question.answer) ||
+      kind === 'report-blocked' && task?.executionWait &&
+        task.blockedReports?.some(report=>report.id===ref && report.approvalId &&
+          (report.approvalId!==task.executionWait.id || !waitingOwner(s,task))) ||
       kind === 'owner-silent' && task && task.deliveryIssue?.reason !== 'member-silent' ||
       kind === 'wake-stuck' && !s.wakes.some(wake=>wake.id===ref&&wake.state!=="failed"&&wake.lostAt&&!wake.consumedAt&&!wake.supersededAt&&
         (!notice.wakeLossAt||notice.wakeLossAt===wake.lostAt));

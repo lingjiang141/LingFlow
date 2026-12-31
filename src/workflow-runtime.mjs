@@ -175,6 +175,7 @@ export async function startWorkflowRuntime(dataDir, execution) {
   const heartbeats = new Map([
     ["dsh", { pending: false, deliveries: [] }],
     ["codex", { pending: false, deliveries: [] }],
+    ["antigravity", { pending: false, deliveries: [] }],
   ]);
   async function heartbeat(sessions, now = Date.now(), provider = "dsh") {
     if (!Array.isArray(sessions) || (provider === "dsh" && sessions.length > 100)) throw Error("sessions 无效");
@@ -215,6 +216,9 @@ export async function startWorkflowRuntime(dataDir, execution) {
     workflow: {
       snapshot: () => reader.run("snapshot"),
       workbenchSummary,
+      approvalTarget: args=>reader.run("approvalTarget",args),
+      reserveApproval: (...args)=>writer.run("reserveApproval",...args),
+      finishApproval: (...args)=>writer.run("finishApproval",...args),
       workbenchComparison: projectId => reader.run("workbenchComparison", projectId),
       petProgress: options => reader.run("petProgress", options),
       workbenchTask: taskId => reader.run("workbenchTask", taskId),
@@ -222,6 +226,8 @@ export async function startWorkflowRuntime(dataDir, execution) {
       bridgeBindings: () => reader.run("bridgeBindings"),
       codexBindings: () => reader.run("codexBindings"),
       claimCodexWake: (...args) => writer.run("claimCodexWake", ...args),
+      antigravityBindings: () => reader.run("antigravityBindings"),
+      claimAntigravityWake: (...args) => writer.run("claimAntigravityWake", ...args),
       validWake: (...args) => reader.run("validWake", ...args),
       request: (...args) => writer.run("request", ...args),
       acknowledge: (...args) => writer.run("acknowledge", ...args),

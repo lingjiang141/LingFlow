@@ -37,13 +37,13 @@ async function first(t) {
   return f;
 }
 
-function next(f, key, writes, testFile, options={}) {
+function next(f, key, writes, testFile, options={}, requirementId) {
   const base=get(f), checks=["red","green","full","independent"].map(stage=>({
     id:stage,stage,covers:["AC1"],inputs:stage==="independent"?[file]:[file,testFile],
     argv:stage==="independent"?["node","-e","require('node:assert/strict').equal(require('./implementation.cjs'),'next')"]:["node",testFile],
     ...(stage==="red"&&{expectedOutput:"AssertionError"}),
   }));
-  return f.call("Lead","dispatchPlan",{requirementId:base.requirementId,
+  return f.call("Lead","dispatchPlan",{requirementId:requirementId ?? base.requirementId,
     sources:{spec:"spec.md",tickets:"tickets.md",attempts:"attempts.md"},tickets:[{
       key,developerId:base.developerId,risk:"medium",title:key,description:"同文件后继票",reads:[],writes,
       scopePolicy:{allow:[file,"e2e"]},after:[{taskId:base.id,stage:"verified"}],
@@ -272,4 +272,99 @@ test("a paused additive schedule inherits a reviewed dirty read alongside both e
   assert.notEqual(red.id,prior.id);
   for (const pin of after.deliveryInputs) assert.equal(red.receipt.redProofDiagnostics.redObservedImplementation[pin.file],pin.sha256);
   assert.equal((await f.run("green",false,"Dev",id)).state,"passed");
+});
+
+test("a prior trial may supply exact bytes to a new scoped test round without granting user acceptance", async t => {
+  const f = await first(t);
+  const state = f.store.read(), prior = state.tasks[0];
+  const target = {id:"consumer", projectId:prior.projectId, requirementId:"new", testMode:true,
+    scopePolicy:{allow:[file,"e2e"]}, reads:[], writes:[file], dependencies:[]};
+  state.requirements.push({id:"new",projectId:prior.projectId,testMode:true});
+  const git = f.wf.ownershipGit(state,target);
+  const lookup = () => deliveryLookup(state,target,git).lookup(file);
+  assert.equal(lookup()?.taskId, prior.id);
+  assert.equal(deliveryLookup(state,target,git).lookup(f.testFile)?.taskId,prior.id);
+  assert.equal(prior.state,"trial");
+  assert.equal(deliveryLookup(state,{...target,testMode:false},git).lookup(file),undefined);
+  prior.state="reviewing";
+  assert.equal(lookup(),undefined);
+  prior.state="trial";
+  f.put(file, source("unreported"));
+  assert.throws(lookup,/共享输入/);
+  f.put(file, source("new"));
+  state.checkJobs.find(j=>j.id===prior.deliveryVerification.checks[0].jobId).invalidated=true;
+  assert.throws(lookup,/回执|冻结交付检查/);
+});
+
+test("trial confirmation preserves its candidate, closes the ownership timer and never exempts changed inputs",async t=>{
+  const f=await first(t), a=get(f);
+  f.put("docs/trial.md","release notes");
+  const taskId=a.id;
+  const diagnosis=f.call("Lead","diagnoseTask",{taskId});
+  const action=diagnosis.actionRequired ?? diagnosis.nextAction;
+  assert.equal(action.command,"confirmForeignDirty",JSON.stringify(diagnosis));
+  const wrong={...action.args,confirmForeignDirty:{"docs/trial.md":{taskId:null,sha256:"wrong"}}};
+  assert.throws(()=>f.call("Lead",action.command,wrong),/sha-mismatch/);
+  f.call("Lead",action.command,action.args);
+  const after=get(f);
+  assert.equal(after.state,"trial");
+  assert.equal(after.candidate,a.candidate);
+  assert.equal(after.contractBlockedSince,undefined);
+  assert.deepEqual(after.deliveryVerification,a.deliveryVerification);
+  assert.ok(!after.controllerActions.some(a=>a.command==="rework"));
+  f.put("docs/trial.md","new bytes");
+  assert.equal(f.call("Lead","diagnoseTask",{taskId}).classification,"contract-invalid");
+});
+
+test("a confirmed untracked test of a queued successor cannot invalidate its verified predecessor",async t=>{
+  const f=await first(t), a=get(f), example="e2e/pending.cjs";
+  f.put(example,testSource("next"));
+  const id=next(f,"R2",[file,example],example);
+  assert.equal(get(f,id).state,"queued");
+  f.call("Lead","reviseSchedule",{taskId:id,ownedDirty:[example],reason:"confirmed successor test"});
+  const b=get(f,id);
+  assert.equal(b.state,"assigned",b.waitReason);
+  assert.equal(b.deliveryInputs[0].taskId,a.id);
+  assert.equal(b.queuedTestPins,undefined);
+  assert.equal(get(f).state,"trial");
+  assert.deepEqual(get(f).deliveryVerification,a.deliveryVerification);
+});
+
+test("new approved round directly admits the exact implementation from an earlier trial",async t=>{
+  const f=await first(t),a=get(f), example="e2e/later.cjs";
+  f.call("ui","setTestMode",{projectId:a.projectId,enabled:true});
+  const requirement=f.call("Lead","approve",{text:"New behavior in next round",source:"approved"});
+  assert.notEqual(requirement.id,a.requirementId);
+  const id=next(f,"R2",[file,example],example,{after:[]},requirement.id);
+  const b=get(f,id);
+  assert.equal(b.state,"assigned",b.waitReason);
+  assert.equal(b.redBaseline.deliveries[0].taskId,a.id);
+  assert.equal(b.deliveryInputs[0].reportId,a.deliveryVerification.reportId);
+  assert.equal(get(f).state,"trial");
+  assert.equal(get(f).candidate,a.candidate);
+});
+
+test("controller-declared new test at dispatch is pinned before verifying a predecessor",async t=>{
+  const f=await first(t),a=get(f),example="e2e/planned.cjs";
+  f.put(example,testSource("next"));
+  const id=next(f,"R2",[file,example],example,{ownedDirty:[example]});
+  assert.equal(get(f,id).state,"assigned",get(f,id).waitReason);
+  assert.equal(get(f,id).deliveryInputs[0].taskId,a.id);
+  assert.equal(get(f).state,"trial");
+  assert.equal(get(f).candidate,a.candidate);
+});
+
+test("a successor cannot use a queued ownership confirmation after the test bytes change",async t=>{
+  const f=await first(t),example="e2e/mutable.cjs";
+  f.store.change(s=>{s.roles.find(r=>r.id===s.tasks[0].developerId).connectedAt=0;});
+  f.put(example,testSource("next"));
+  const id=next(f,"R2",[file,example],example,{ownedDirty:[example]});
+  const queued=get(f,id);
+  assert.equal(queued.state,"queued");
+  assert.equal(queued.queuedTestPins[0].file,example);
+  f.put(example,testSource("altered"));
+  idle(f);
+  assert.equal(get(f,id).state,"queued");
+  assert.equal(get(f,id).baseline,undefined);
+  assert.equal(get(f).state,"trial");
 });

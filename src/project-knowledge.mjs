@@ -1,6 +1,8 @@
+import { freezeBehaviorCases, validateBehaviorTask } from "./behavior-cases.mjs";
+import { adaptiveValidation, boundaryChecklist } from "./validation-planning.mjs";
 import { randomUUID } from "node:crypto";
 import { assertRoundDeliveryProof, invalidateCheckReceipts } from "./check-receipts.mjs";
-import { coversPath, overlaps } from "./files.mjs";
+import { coversPath, overlaps, scopePaths } from "./files.mjs";
 import { invalidPlan, violation } from "./plan-schema.mjs";
 import { activeTaskIntervention } from "./task-intervention.mjs";
 import { releasedTaskScope } from "./task-scope.mjs";
@@ -16,9 +18,9 @@ const fieldGuide = "planIntake 后、dispatchPlan 前可在 publishContract 加 
 
 export const knowledgeSchemas = {
   knowledge: { optional: ["taskId", "requirementId", "query"], usage: "按本项目检索，query 可填关键词或经验 id。成员指定原票 taskId，主控可指定测试轮次 requirementId。" },
-  remember: { required: ["taskId", "title", "lesson"], optional: ["tags"], usage: "记录适用条件、做法与例外。请勿写入令牌和私密数据。" },
+  remember: { required: ["taskId", "title", "lesson"], optional: ["tags","appliesTo","expiresAt"], usage: "appliesTo 可指定相关项目路径列表，expiresAt 可填到期时间戳（毫秒）。记录适用条件、做法与例外。请勿写入令牌和私密数据。" },
   reviewLesson: { required: ["taskId", "id", "status", "evidence"], status: ["verified", "retired"], usage: "主控核对原票的冻结交付回执后确认经验，过时经验可标为 retired。" },
-  publishContract: { required: ["requirementId", "key", "provider", "consumers", "integration", "definition"], optional: ["expectedVersion", "fieldChecks"],
+  publishContract: { required: ["requirementId", "key", "provider", "consumers", "integration", "definition"], optional: ["expectedVersion", "fieldChecks", "behaviorCases"],
     usage: fieldGuide,
     example: { requirementId: "<本轮需求>", key: "jobs", provider: "R1-01", consumers: ["R1-02"], integration: "R1-03",
       definition: "提交时回传失败项，刷新后按每行 retryable 决定能否重试。", fieldChecks: fieldExample } },
@@ -27,9 +29,12 @@ export const knowledgeSchemas = {
 
 export const knowledgeGuide = [
   "测试轮次用 knowledge {taskId} 读接口和经验。主控也可按 requirementId 或 query 检索。经验仅供参考，不改变授权或原票。",
+  "新版测试票验收后自动记录可核实的同范围回归、隔离补红、审查返工及慢构建事实。只读参考，主控可 reviewLesson 退役。自由文本仍需人工核实。",
+  "automationVersion=1 试用阶段自动经验标为 technical，按原报告、候选和修订匹配。返工时暂停引用，最终验收后提升为 verified。待跟进事项只引用原报告和评审的 openItems，核对原文后由主控退役。",
   "remember {taskId,title,lesson,tags?} 记录候选经验。主控用 reviewLesson {taskId,id,status,evidence} 按原交付确认 verified 或停用 retired。",
   "汇总和整轮验收时，pendingLessons 列出待核实经验。主控查原文和交付证据后再审阅，未审阅不阻塞验收。",
   "需要并行协作时，在 planIntake 后用 publishContract {requirementId,key,provider,consumers,integration,definition} 按票号发布接口。集成票 after 须直接 verified 依赖提供票和全部消费票，至少一项 full 的 inputs 或 requiredArtifacts 同时覆盖各方实现或构建产物并真实联调。保留原有实现依赖。",
+  "仅 automationVersion=1 可随 publishContract 声明 behaviorCases:[{id,input,expected}]。各方唯一 full（多项时用每例 checks 按全体票号指定 full 编号）打印单行 LINGFLOW_CASE 加空格及 JSON {contract,version,id,input,actual}，从真实调用采集 actual。修订时重传全套。",
   fieldGuide + "示例 " + JSON.stringify({ fieldChecks: fieldExample }),
   "首次检查前各票责任开发读取契约并 ackContract {taskId,key,version}。修订带 expectedVersion，须先收口作业和退回已交付候选，受影响票重新确认并重验。仅凭模拟结果不能验收。",
 ].join("\n");
@@ -54,11 +59,48 @@ const boundTask = (state, project, contract, key) => state.tasks.find(task => ta
 const memberOf = (role, task) => role.kind === "controller" || task.assignee === role.id || task.developerId === role.id ||
   (role.kind === "reviewer" && task.reviews?.some(review => review.reviewerId === role.id));
 
-export function knowledgeSummary(project) {
+// Keep the original note and evidence available to the controller. Never
+// auto-inject workarounds that ask a member to swap the shared checkout.
+function inactiveReason(item,task) {
+  const content = item.title+" "+item.lesson;
+  if (/取红|红检查|redBaseline/i.test(content) &&
+      /(?:切回|切换到|切至)\s*(?:git\s*)?HEAD|git\s+(?:restore|checkout)\b|(?:备份|覆盖|还原|替换).{0,12}(?:工作树|实现文件)|git show[^\n]{0,120}覆盖/i.test(content))
+    return "手动切换工作树的旧取红步骤已停用，请使用隔离检查。";
+  if (item.expiresAt && item.expiresAt <= Date.now()) return "经验已到期，须重新核实。";
+  if (item.appliesTo?.length && (!task || !overlaps(item.appliesTo,[...(task.writes ?? []),...(task.reads ?? [])])))
+    return "当前任务未匹配适用路径。";
+}
+
+function sourceMatches(item, source) {
+  if (!delivered(source) || source.deliveryVerification.reportId!==item.reportId) return false;
+  if (!item.observation) return true;
+  if (source.candidate!==item.observation.candidate) return false;
+  if (item.automationVersion!==1) return source.state==="accepted";
+  if (!adaptiveValidation(source) || source.revision!==item.observation.revision ||
+      source.controllerEvidence?.candidate!==source.candidate ||
+      source.state!==(item.status==="technical" ? "trial" : "accepted")) return false;
+  if (item.observation.kind!=="open-items") return true;
+  const matches = record => record.candidate===source.candidate && record.revision===source.revision;
+  const report = source.reports?.findLast(matches);
+  const review = source.reviews?.findLast(matches);
+  return report?.id===item.reportId && (source.risk!=="high" || review?.verdict==="pass") &&
+    item.observation.refs?.length>0 && item.observation.refs.every(({section,id,index})=>{
+      const record = section==="reports" ? report : section==="reviews" && review?.verdict==="pass" ? review : null;
+      return Boolean(id && record?.id===id && record.openItems?.[index]?.blocking===false);
+    });
+}
+
+export function knowledgeSummary(project, state) {
   if (project.testMode !== true) return {};
   const result = {};
   if (project.lessons?.length) result.lessons = project.lessons.slice(-20).reverse().map(
-    ({ id, title, tags, status, ticketKey, at }) => ({ id, title, tags, status, ticketKey, at }));
+    item => {
+      const { id,title,tags,status,ticketKey,at } = item;
+      const suspended = (status==="verified" || status==="technical") &&
+        (inactiveReason(item,{writes:item.appliesTo}) || item.automationVersion===1 && state &&
+          !sourceMatches(item,state.tasks.find(t=>t.id===item.taskId && t.projectId===project.id)));
+      return {id,title,tags,status:suspended ? "excluded" : status,ticketKey,at};
+    });
   if (project.interfaceContracts?.length) result.interfaceContracts = project.interfaceContracts.slice(-20).reverse().map(
     ({ key, version, requirementId, provider, consumers, integration, at }) => ({ key, version, requirementId, provider, consumers, integration, at }));
   return result;
@@ -104,7 +146,7 @@ function scope(state, role, args) {
   return { project, task, requirementId };
 }
 
-function lessonsFor(state, project, task, query, includeDrafts) {
+function lessonsFor(state, project, task, query, includeDrafts, requirement) {
   if (!project.lessons?.length) return [];
   const terms = [task?.title, task?.ticketKey, task?.waitReason, ...(task?.writes ?? []), ...(task?.reads ?? [])].join(" ").toLowerCase();
   const sources = new Map(state.tasks.filter(row => row.projectId === project.id).map(row => [row.id, row]));
@@ -112,15 +154,104 @@ function lessonsFor(state, project, task, query, includeDrafts) {
   for (const item of project.lessons) {
     if (query && query !== item.id && ![item.title, item.lesson, item.ticketKey, ...item.tags].join(" ").toLowerCase().includes(query)) continue;
     const source = sources.get(item.taskId);
-    const current = item.status === "verified" && delivered(source) && source.deliveryVerification.reportId === item.reportId;
+    // A new requirement has no paths yet. Give its controller a pointer to
+    // unresolved reports, without copying any untrusted text into a prompt.
+    const open = item.observation?.kind==="open-items";
+    if (item.automationVersion===1 && !adaptiveValidation(task ?? requirement) &&
+        (!includeDrafts || task || requirement)) continue;
+    const excluded = inactiveReason(item,open && !task ? {writes:item.appliesTo} : task);
+    const current = !excluded && ["verified","technical"].includes(item.status) && sourceMatches(item,source);
     if (!current && !includeDrafts) continue;
-    const score = item.tags.filter(tag => terms.includes(tag.toLowerCase())).length;
-    hits.push({ ...item, current: Boolean(current), score });
+    const score = (open && current ? 20 : 0) + item.tags.filter(tag => terms.includes(tag.toLowerCase())).length;
+    hits.push({ ...item, current: Boolean(current), score, ...(excluded && {excluded}) });
   }
   return hits.sort((a, b) => b.score - a.score || b.at - a.at).slice(0, 15);
 }
 
-export function knowledgeContext(state, role, task) {
+// Use only stable links to the current delivery. Never interpolate logs,
+// model prose, commands, or project secrets into a shared observation.
+export function recordValidationLessons(state, task) {
+  const adaptive = adaptiveValidation(task);
+  const technical = adaptive && task.state==="trial";
+  if (task.validationVersion !== 1 || !task.testMode || (!technical && task.state !== "accepted") || !delivered(task)) return [];
+  const reportId = task.deliveryVerification.reportId;
+  const current = record => record.candidate===task.candidate && record.revision===task.revision;
+  const report = adaptive && task.reports?.findLast(current);
+  const latestReview = adaptive && task.reviews?.findLast(current);
+  const reviewPass = latestReview?.verdict==="pass" ? latestReview : undefined;
+  if (adaptive && (report?.id!==reportId || (task.risk==="high" && !reviewPass) || task.controllerEvidence?.candidate!==task.candidate)) return [];
+  const project = state.projects.find(p => p.id === task.projectId);
+  const jobs = state.checkJobs.filter(j => j.taskId === task.id && j.projectId === task.projectId);
+  const entries = [];
+  function add(kind, title, lesson, proof, paths) {
+    const appliesTo = [...new Set(paths)].sort().slice(0,20);
+    if (!appliesTo.length) return;
+    const at = technical ? task.controllerEvidence.at ?? Date.now() : task.acceptedAt;
+    const expiry = kind==="open-items" ? {} : {expiresAt:at+90*86400000};
+    const evidence=technical ? "技术验证通过，待人工验收。仅供复核，不改变票面。" : "平台记录的验收与检查事实。仅供复核，不改变票面。";
+    const prior = adaptive && project.lessons?.find(item =>
+      item.taskId===task.id && item.reportId===reportId && item.observation?.candidate===task.candidate &&
+      item.observation?.revision===task.revision && item.observation?.kind===kind);
+    if (prior) {
+      if (!technical && prior.status==="technical") {
+        Object.assign(prior,{status:"verified",at,evidence,...expiry});
+        entries.push(prior.id);
+      }
+      return;
+    }
+    const existing = project.lessons?.find(item => item.observation?.kind === kind &&
+      JSON.stringify(item.appliesTo) === JSON.stringify(appliesTo) &&
+      (item.status === "retired" && kind!=="open-items" || !adaptive && item.taskId === task.id ||
+        item.status === "verified" && item.expiresAt > Date.now() &&
+        state.tasks.some(t => t.id === item.taskId && t.state === "accepted" && t.deliveryVerification?.reportId===item.reportId)));
+    if (existing) return;
+    const item = { id:randomUUID(), taskId:task.id, ticketKey:task.ticketKey, title, lesson,
+      tags:["validation",kind], appliesTo, at, by:"lingflow", status:technical ? "technical" : "verified", reportId,
+      evidence, ...expiry, ...(adaptive && {automationVersion:1}),
+      observation:{ kind, candidate:task.candidate, ...(adaptive && {revision:task.revision}), ...proof } };
+    (project.lessons ??= []).push(item);
+    entries.push(item.id);
+  }
+  if (adaptive) {
+    const refs = [];
+    for (const [section,record] of [["reports",report],["reviews",reviewPass]]) {
+      record?.openItems?.forEach((item,index)=>{
+        if (record.id && item.blocking===false) refs.push({section,id:record.id,index});
+      });
+    }
+    if (refs.length) add("open-items","待跟进的非阻塞事项",
+      "原交付留有非阻塞事项。请按 observation.refs 核对原报告或评审的 openItems，再决定复测、转票或退役。",
+      {refs}, task.writes);
+  }
+  const review = task.reviews?.findLast(r => r.verdict === "changes" && r.candidate !== task.candidate);
+  const passed = adaptive ? reviewPass : task.reviews?.findLast(r => r.verdict === "pass" && r.candidate === task.candidate);
+  if (review && passed) {
+    const checklist = boundaryChecklist([task.title,task.description,review.findings].join(" "),task).boundaryChecklist ?? [];
+    const topic = checklist.find(row=>row.id!=="regression");
+    if (topic) add("review-"+topic.id, "同范围曾经独立审查返工",
+      "原票经过返工并复审通过。建议优先核对以下边界。"+topic.check,
+      {reviewIds:[review.id,passed.id]}, task.writes);
+  }
+  const valid = jobs.filter(j => j.state === "passed" && !j.invalidated && !j.environmentFailure &&
+    (!adaptive || task.deliveryVerification.checks?.some(proof=>proof.jobId===j.id)));
+  const isolated = valid.find(j => j.automaticIsolation && j.receipt?.redProofDiagnostics?.verdict === "valid");
+  if (isolated) add("isolated-red","已改实现后补红","原票曾由平台隔离补红成功。保留当前实现和测试，按本票取红指引执行，不能照搬历史检查结果。",
+    {jobIds:[isolated.id]}, task.verification.testWrites ?? []);
+  const failure = jobs.find(j => j.state==="failed" && j.check.stage==="regression" && !j.environmentFailure &&
+    valid.some(v => v.check.id===j.check.id && v.finishedAt>j.finishedAt && v.check.stage==="regression"));
+  if (failure) {
+    const success=valid.findLast(j=>j.check.id===failure.check.id && j.check.stage==="regression");
+    add("regression","既有回归曾失败后通过","原票回归曾出现失败。先核对历史用例的入口、选择器、共享辅助函数和环境，再运行昂贵回归。保留原断言。",
+      {jobIds:[failure.id,success.id]}, task.verification.testWrites ?? []);
+  }
+  const slow=valid.filter(j=>j.check.preSteps?.length && j.receipt?.preparation?.elapsedMs>=60000);
+  if (slow.length>=2) add("build","同范围曾多次构建超过一分钟",
+    "先核对构建输入、资源和缓存原因。让后台串接冻结检查，避免在外部重复构建。保留最终生产构建和回归。",
+    {jobIds:slow.slice(-2).map(j=>j.id)}, task.writes);
+  return entries;
+}
+
+export function knowledgeContext(state, role, task, requirement) {
   if (!state?.projects || !role || !["controller", "developer", "reviewer"].includes(role.kind)) return "";
   const project = state.projects.find(item => item.id === role.projectId);
   if (!project) return "";
@@ -134,9 +265,10 @@ export function knowledgeContext(state, role, task) {
     if (contracts.length) lines.push("接口 " + contracts.map(item => item.key + " v" + item.version).join("、").slice(0, 180) +
       "。用 knowledge {taskId} 核对，责任开发先 ackContract。");
   }
-  const lessons = lessonsFor(state, project, task, "", false).slice(0, 3);
+  const lessons = lessonsFor(state, project, task, "", false, requirement).slice(0, 3);
   if (lessons.length) lines.push("项目经验仅供参考，不授予权限。用 knowledge 查原票证据。",
-    ...lessons.map(item => JSON.stringify([item.ticketKey, short(item.title, 36), short(item.lesson, 100)])));
+    ...lessons.map(item => JSON.stringify([item.ticketKey, ...(item.automationVersion===1 ?
+      [item.status==="technical" ? "技术验证，待验收" : "已验收",item.id] : []), short(item.title, 36), short(item.lesson, 100)])));
   return lines.join("\n").slice(0, 800);
 }
 
@@ -146,6 +278,10 @@ function reviewLesson(state, project, task, role, args) {
   requireValid(item && ["verified", "retired"].includes(args.status), "经验不存在或状态无效");
   const evidence = text(args.evidence, "evidence", 1200);
   if (args.status === "verified") {
+    requireValid(item.automationVersion!==1 || item.status==="verified" && sourceMatches(item,task),
+      "自动经验仅随原交付正式验收提升，不可手工提升或重绑。");
+    const excluded = inactiveReason(item,{writes:item.appliesTo});
+    requireValid(!excluded,excluded);
     requireValid(delivered(task), "原票尚无有效的技术交付");
     assertRoundDeliveryProof(state, task);
     item.reportId = task.deliveryVerification.reportId;
@@ -156,7 +292,7 @@ function reviewLesson(state, project, task, role, args) {
 
 // A full command must bind both sides in the same check. Separate unit
 // checks, test fixtures and acknowledgement text cannot supply that link.
-function checkIntegrationInputs(integration, upstream) {
+function checkIntegrationInputs(integration, upstream, contract) {
   if (integration.developerChecksPending || upstream.some(task => task.developerChecksPending)) return;
   const canonical = paths => paths.map(value => value.replaceAll("\\", "/").replace(/\/$/, ""));
   const outputs = upstream.map(task => {
@@ -164,12 +300,16 @@ function checkIntegrationInputs(integration, upstream) {
     const artifacts = task.verification.checks.flatMap(check => check.requiredArtifacts ?? []);
     return canonical([...implementation, ...artifacts]);
   });
-  const joint = integration.verification.checks.some(check => {
+  const joint = integration.verification.checks.filter(check => {
     if (check.stage !== "full") return false;
     const inputs = canonical([...check.inputs, ...(check.requiredArtifacts ?? [])]);
     return outputs.every(paths => paths.length && (inputs.includes(".") || overlaps(inputs, paths)));
   });
-  requireValid(joint, integration.ticketKey + " 至少一项 full 的 inputs 或 requiredArtifacts 须同时覆盖提供票和所有消费票的实现或构建产物");
+  for (const row of contract?.behaviorCases??[]) {
+    const target=row.checks?.[integration.ticketKey];
+    requireValid(joint.some(check=>!target || check.id===target), "行为案例 "+row.id+" 必须绑定同时覆盖各方实现或产物的集成 full");
+  }
+  requireValid(joint.length, integration.ticketKey + " 至少一项 full 的 inputs 或 requiredArtifacts 须同时覆盖提供票和所有消费票的实现或构建产物");
 }
 
 // Contract declarations are namespaced by the frozen requirement. Only the
@@ -188,6 +328,7 @@ function validateParticipants(state, project, contract) {
   // would form a cycle with the contract's own final acceptance gate.
   for (const task of tasks) {
     if (!task) continue;
+    validateBehaviorTask(contract,task);
     requireValid(!tasks.some(peer => peer && task.dependencies.includes(peer.id) && task.dependencyStages?.[peer.id] === "accepted"),
       "接口参与票之间不能先等待业务验收，请改为 verified 或调整分票");
   }
@@ -196,7 +337,7 @@ function validateParticipants(state, project, contract) {
     const upstream = tasks.slice(0, -1);
     requireValid(upstream.every(task => task && integration.dependencies.includes(task.id)),
       contract.integration + " 的 after 须 verified 依赖提供票及全部消费票");
-    checkIntegrationInputs(integration, upstream);
+    checkIntegrationInputs(integration, upstream, contract);
   }
   return tasks.filter(Boolean);
 }
@@ -278,6 +419,13 @@ function publish(state, project, role, args) {
     new Set(keys.map(value => value.toLowerCase())).size === keys.length, "提供票、消费票及集成票须为不同票号");
   if (previous) requireValid(participants(previous).every(name => keys.includes(name) || !boundTask(state, project, previous, name)),
     "不可移除已派发的原接口参与票");
+  requireValid(!previous?.behaviorCases || args.behaviorCases!==undefined, "修订须重传完整 behaviorCases");
+  if (args.behaviorCases!==undefined) {
+    requireValid(adaptiveValidation(state.requirements.find(item=>item.id===requirementId)), "行为案例只适用于新版测试需求");
+    contract.behaviorCases=freezeBehaviorCases(args.behaviorCases,keys);
+    requireValid(previous?.behaviorCases?.every(old=>contract.behaviorCases.some(row=>row.id===old.id))??true,
+      "修订须保留原 behaviorCases 的全部编号");
+  }
   const tasks = validateParticipants(state, project, contract);
   requireValid(!previous?.fieldChecks || args.fieldChecks !== undefined, "修订带字段预检的接口须重传完整 fieldChecks");
   if (args.fieldChecks !== undefined) contract.fieldChecks = checkResponseFields(args.fieldChecks, contract);
@@ -346,6 +494,7 @@ export function assertContractCurrent(state, task, final = false) {
   const project = state.projects.find(row => row.id === task.projectId);
   for (const contract of forRound(project, task.requirementId)) {
     if (!participants(contract).includes(task.ticketKey)) continue;
+    validateBehaviorTask(contract,task);
     if (task.ticketKey === contract.integration || final) validateParticipants(state, project, contract);
     checkVersion(state, project, task, contract);
     if (!final) continue;
@@ -364,14 +513,20 @@ export function knowledgeCommand(state, role, command, args = {}) {
     case "knowledge": {
       const query = args.query == null ? "" : text(args.query, "query", 100).toLowerCase();
       const contracts = requirementId ? forRound(project, requirementId) : project.interfaceContracts ?? [];
-      return { lessons: lessonsFor(state, project, task, query, role.kind === "controller"),
+      const requirement = requirementId ? state.requirements.find(r=>r.id===requirementId && r.projectId===project.id) : undefined;
+      return { lessons: lessonsFor(state, project, task, query, role.kind === "controller", requirement),
         contracts: contracts.filter(item => !task || participants(item).includes(task.ticketKey)) };
     }
     case "remember": {
       requireValid(task, "请指定来源 taskId");
       const tags = args.tags ?? [];
       requireValid(Array.isArray(tags) && tags.length <= 12, "tags 最多 12 项");
-      const item = { id: randomUUID(), title: text(args.title, "title", 100), lesson: text(args.lesson, "lesson", 2400),
+      const appliesTo = scopePaths(args.appliesTo ?? []);
+      requireValid(appliesTo.length <= 20,"经验最多关联 20 项路径");
+      requireValid(args.expiresAt === undefined || Number.isSafeInteger(args.expiresAt) && args.expiresAt>Date.now(),
+        "expiresAt 须为未来的毫秒时间戳");
+      const item = { ...(appliesTo.length && {appliesTo}), ...(args.expiresAt && {expiresAt:args.expiresAt}),
+        id: randomUUID(), title: text(args.title, "title", 100), lesson: text(args.lesson, "lesson", 2400),
         tags: tags.map(tag => text(tag, "tag", 60)), taskId: task.id, ticketKey: task.ticketKey, status: "pending", at: Date.now(), by: role.id };
       (project.lessons ??= []).push(item);
       return { state: "stored", id: item.id, status: item.status };

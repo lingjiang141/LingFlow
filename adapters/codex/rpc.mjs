@@ -74,9 +74,10 @@ function startAppTools(pipe, entry) {
   async function tool(name, threadId, args) {
     await ready;
     const result = await call("tools/call", {
-      name, arguments: { threadId, hostId: "local", ...args }, _meta: { "openai/threadId": threadId },
+      name, arguments: name==="navigate_to_codex_page" ? { threadId } : { threadId, hostId: "local", ...args }, _meta: { "openai/threadId": threadId },
     });
     const text = result?.content?.find(item => item.type === "text")?.text;
+    if (name==="navigate_to_codex_page" && result && !result.isError && !text) return {};
     if (!text || result?.isError) throw Error(text || "Codex App 没有返回会话结果");
     try { return JSON.parse(text); } catch { return { message: text }; }
   }
@@ -85,6 +86,7 @@ function startAppTools(pipe, entry) {
     get closed() { return closed; },
     read: (threadId, includeTurns = false) =>
       tool("read_thread", threadId, { includeTurns, ...(includeTurns && { turnLimit: 3, itemLimit: 100 }) }),
+    navigate: threadId => tool("navigate_to_codex_page",threadId),
     send: (threadId, prompt) => tool("send_message_to_thread", threadId, { prompt }),
     close,
   };

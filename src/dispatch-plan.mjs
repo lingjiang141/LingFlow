@@ -1,3 +1,7 @@
+import { assertArtifactPaths } from "./external-artifacts.mjs";
+import { planningAdvice } from "./validation-planning.mjs";
+import { assertHeadlessCheck, headlessPolicy } from "./headless-check.mjs";
+import { knowledgeContext } from "./project-knowledge.mjs";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
@@ -346,7 +350,7 @@ function createTask(state, role, requirement, input, taskId, sources, ticketKey,
   need(input.developerChecks === undefined || typeof input.developerChecks === "boolean", "developerChecks 须为布尔值");
   need(!developerChecksPending || !readOnly && sources, "开发登记检查仅支持引用规划文件的实施票");
   const verification = readOnly ? null : readVerification(input.verification,
-    { root: project.root, writes, risk: input.risk, warnings, prefix: prefix + ".verification", developerChecksPending, scopePending });
+    { root: project.root, writes, risk: input.risk, warnings, prefix: prefix + ".verification", developerChecksPending, scopePending, automationVersion:requirement.automationVersion });
   if (verification) need(sources, "实施票必须引用已批准的规划文件");
   const riskItems = sources && freezeRiskItems(input, verification, warnings, prefix);
   const ownedDirty = scopePaths(input.ownedDirty ?? []);
@@ -354,6 +358,9 @@ function createTask(state, role, requirement, input, taskId, sources, ticketKey,
   return {
     id: taskId, projectId: project.id, requirementId: requirement.id, ticketKey,
     ...(requirement.testMode === true && { testMode: true }),
+    ...(verification && requirement.testMode && requirement.validationVersion === 1 && { validationVersion:1,
+      ...(requirement.automationVersion === 1 && { automationVersion:1,
+        ...(requirement.headlessPolicy && {headlessPolicy:requirement.headlessPolicy}) }) }),
     ...(scopePolicy && { scopePolicy }), ...(scopePending && !verification.testWrites.length && { scopePending: true }),
     controllerActions: [], scopeGrants: [],
     sources, title: text(input.title, "任务标题"), description: text(input.description, "任务及验收条件"),
@@ -511,11 +518,12 @@ export function preflightTicketDraft(state, project, document, requirement) {
   return { key: hive.key, warnings: warnings.filter(item => item.message !== "已从票面派生") };
 }
 
-function freezePlan(state, role, args, mode, { developerAvailability, assignmentWarnings, planningSourcesAuditOnly } = {}) {
+function freezePlan(state, role, args, mode, { developerAvailability, assignmentWarnings, planningSourcesAuditOnly, headlessCommands } = {}) {
   const requirement = find(state.requirements, args.requirementId);
   need(role?.kind === "controller" && role.projectId === requirement.projectId, "请在本项目已开启的 DSH 主控会话派单");
   const project = find(state.projects, role.projectId);
   const auditPlanningSources = planningSourcesAuditOnly ?? project.planningSourcesAuditOnly;
+  const policy = headlessPolicy(requirement,headlessCommands,project.screenPreference);
   const { documents, sources, specVersion, ticketDocuments, violations, warnings, contracts, hiveTickets, ticketChecks } = readPlanDocuments(project, args);
   const planId = randomUUID();
   const normalized = [];
@@ -604,6 +612,8 @@ function freezePlan(state, role, args, mode, { developerAvailability, assignment
         ...(specVersion && { specVersion })};
       if (auditPlanningSources && task.verification) applyPlanningReadScope(task, warnings, prefix);
       if (task.verification?.checks.length) {
+        if (policy) for (const check of task.verification.checks) assertHeadlessCheck(project.root,check,policy);
+        assertArtifactPaths(state,task,task.verification.checks);
         const inputs = task.verification.checks.flatMap(check => [...check.inputs, ...(check.requiredArtifacts ?? [])]);
         const files = task.reads.filter(file => !overlaps([file], [...task.writes, ...inputs]));
         if (files.length) warnings.push({ path: prefix + ".reads", kind: "check-read-scope", files,
@@ -694,6 +704,7 @@ function freezePlan(state, role, args, mode, { developerAvailability, assignment
     for (const a of members) for (const b of members)
       need(a === b || !overlaps(a.writes, [...b.writes, ...readsFor(b)]), "共享累计检查只合并能同时稳定的候选");
     const check = cumulativeCheck(input, members, project.root);
+    assertHeadlessCheck(project.root,check,policy);
     const batch = { id: randomUUID(), projectId: project.id, taskIds: members.map((task) => task.id), check, state: "waiting" };
     for (const member of members) member.batchId = batch.id;
     frozenBatches.push(batch);
@@ -707,6 +718,15 @@ function freezePlan(state, role, args, mode, { developerAvailability, assignment
     sources, ticketDocuments, specVersion, skipAutoPlanIntake,
   });
   if (requirement.testMode === true) warnings.push(...interfaces().interfaceWarnings(state, project, requirement, [...order, ...autoEntries]));
+  if (requirement.validationVersion === 1 && requirement.testMode) {
+    for (const task of order) {
+      const advice = planningAdvice(state,task);
+      const projectKnowledge = knowledgeContext(state, role, task);
+      if (projectKnowledge || advice.boundaryChecklist?.length || advice.validationCost?.alerts?.length || advice.validationCost?.pending)
+        warnings.push({path:"tickets", ticket:task.ticketKey, code:"validation-advice", ...advice, ...(projectKnowledge && {projectKnowledge}),
+          message:"核对条件边界和检查开销，既定覆盖及审查要求保留。"});
+    }
+  }
   if (mode === "materialize") {
     const byTicket = new Map(args.tickets.map(input => [input.key, input]));
     const recommendations = recommendDevelopers(developers, state.tasks, order, explicitDevelopers, developerAvailability);
@@ -738,7 +758,7 @@ function freezePlan(state, role, args, mode, { developerAvailability, assignment
         ...(task.scopePending && { scopePending: true }),
         ...(task.contextReads.length && { contextReads: task.contextReads }),
         after: normalized.find(input => input.key === task.ticketKey)?.after ?? [],
-        verification: task.verification, verificationMode: verificationMode(task),
+        verification: task.verification, verificationMode: verificationMode(task), ...planningAdvice(state,task),
         ...(task.assignmentReason && { assignmentReason: task.assignmentReason }),
         ...(task.riskItems && { riskItems: task.riskItems }),
         ...(task.developerChecksPending && { developerChecksPending: true }),

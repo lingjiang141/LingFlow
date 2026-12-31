@@ -1,16 +1,22 @@
 # LingFlow
 
-**在 Windows 上，让 DSH 和 Codex App 的多个会话一起开发同一个项目。**
+**在 Windows 上，让 DSH、Codex App 和 Antigravity App 的多个会话一起开发同一个项目。**
 
 你在主控会话里提需求，主控把工作拆成任务票，LingFlow 按依赖和可用成员派发。独立的票可以并行推进，中途也能加票、调顺序、改范围。打开工作台就能看到谁在做、哪张票在等什么，以及每次交付对应的代码、测试日志和审查结论。
 
-[**下载 v0.5.0 Windows x64 便携版**](https://github.com/lingjiang141/LingFlow/releases/download/v0.5.0/LingFlow-0.5.0-win-x64.zip) · [SHA-256 校验清单](https://github.com/lingjiang141/LingFlow/releases/download/v0.5.0/SHA256SUMS.txt) · [发行说明](https://github.com/lingjiang141/LingFlow/releases/tag/v0.5.0) · [旧版安装包与技能包](https://github.com/lingjiang141/LingFlow/releases/tag/v0.4.0)
+[**下载 v0.6.0 Windows x64 便携版**](https://github.com/lingjiang141/LingFlow/releases/download/v0.6.0/LingFlow-0.6.0-win-x64.zip) · [SHA-256 校验清单](https://github.com/lingjiang141/LingFlow/releases/download/v0.6.0/SHA256SUMS.txt) · [发行说明](https://github.com/lingjiang141/LingFlow/releases/tag/v0.6.0) · [旧版安装包与技能包](https://github.com/lingjiang141/LingFlow/releases/tag/v0.4.0)
 
 请完整解压后运行 `Start-LingFlow.cmd`。便携版已包含 Electron 和原生托盘，未做代码签名。源码安装和接入脚本需要 Node.js 24+。团队成员使用各自宿主的本机模型和供应商配置。
 
 > **从旧版升级**　等待在途检查结束，退出桌面端，停止仍在托管服务的侧边栏或命令行进程，再[备份实际数据目录](docs/data-storage.md)。首次启动会整理历史记录，回退时请使用升级前的备份。
 
 [安装与 GitHub 发布](docs/deployment.md) · [配套技能与分轮规划](docs/planning-workflow.md) · [数据位置与迁移](docs/data-storage.md) · [桌宠说明](docs/desktop-pet.md) · [MIT 代码许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+
+## v0.6.0 更新
+
+- **Antigravity 成员**　在「团队会话 → 添加成员」选择 Antigravity，按[接入说明](#接入-antigravity-app)绑定原项目对话。可以和 DSH、Codex 混合组队。
+- **桌宠开关**　点击「桌宠模式」显示桌宠，再点一次关闭。工作台和后台服务继续运行。
+- **任务接续**　没有待办和未完成责任的成员开启时不触发模型回合。测试模式增加验证步骤编排，等待本人审批的操作保留在原票上。
 
 ## v0.5.0 更新
 
@@ -134,9 +140,19 @@ node scripts/panel-install.mjs --apply    # 安装/更新（link 方式，不拷
 2. 在 Codex App 打开同一项目的目标对话，请它用 `lingflow_connect` 查找并申请绑定对应成员。
 3. 在 LingFlow 确认申请并开启角色。回到 Codex App 的同一对话继续沟通。团队工具是 `lingflow_team`。
 
-开启角色后，LingFlow 会把项目通知投递到原 Codex App 对话。Codex 主控可以在同一项目指挥 DSH 或 Codex 成员。重启 LingFlow 后可重新开启原角色。解绑保留对话和任务历史。
+开启角色后，LingFlow 会把项目通知投递到原 Codex App 对话。Codex 主控可以在同一项目指挥 DSH、Codex 或 Antigravity 成员。重启 LingFlow 后可重新开启原角色。解绑保留对话和任务历史。
 
 所有项目的 Codex 成员都暂停时，桥接停止定时读取对话并释放通信助手。绑定、解绑或归档需要核对对话时，助手会按需启动。Codex App 管理的 MCP 进程仍可驻留。开启任意一个 Codex 成员会恢复轮询。DSH 心跳和项目自动巡检独立运行。
+
+## 接入 Antigravity App
+
+使用本机 Antigravity 桌面版。在 LingFlow 目录运行 `node scripts/register-antigravity.mjs` 预览，确认路径后加 `--apply` 安装本地插件。便携版请在 `resources/app` 下运行。安装和运行插件需要 Node.js 24+。
+
+1. 在「团队会话 → 添加成员」选择「Antigravity」和职责。
+2. 在 Antigravity App 的同一项目主对话里，请它用 `lingflow_connect` 查询成员并申请绑定。
+3. 回到 LingFlow 确认申请并开启角色。用原对话的 `lingflow_team` 读取 `context` 和 `inbox`。
+
+保留 Antigravity App 运行，插件会把待办发到原对话。暂停角色会停止新投递和团队工具访问。投递结果待核对时，请回到绑定的对话读取 `inbox`。参见[安装与排障](docs/deployment.md#接入-antigravity-app)。
 
 ## 接入 DSH
 
@@ -152,7 +168,9 @@ node scripts/panel-install.mjs --apply    # 安装/更新（link 方式，不拷
 
 项目右上角「主控提示词」可编辑项目主控行为规范，也能选择已有主控编辑个人身份。主控、开发和审查在没有自定义身份时继承各自内置说明。主控设置中的「恢复内置」在保存后清除所选覆盖。团队可配置主控、开发、审查、监管和自定义角色。自定义角色沿所选基础职责运行。旧测试、规划成员可续接原责任并保留历史，不再创建这两种成员或派发新票给他们。监管不接任务，只通过项目独立频道向主控转达用户消息，主控沿原消息回复。工作台的「需求与交付」默认按最近登记的冻结规格显示票号、状态、风险和已验收数量，可切换历史版本或全部任务。
 
-开启有责任的角色时，启动消息提供项目、身份、工作方式和流程边界。无责任的开启提示按项目静默合并，不要求查收件箱或回报。更新成员资料后，下一次行动唤醒或 `inbox` 会提供新上下文。日常短卡写明唤醒原因、关联票和下一步。同一会话有多项待办时合发，完整内容仍可在收件箱查看。上下文压缩或丢失时，可调用 `context` 重读，工具参数用 `guide` 按需查询。身份提示词按成员保存，工作流权限仍由成员类型与原票决定。
+开启团队或续接原会话时，若没有待办、未完成的责任或排队输入，LingFlow 只在工作台记录开启状态，不发送启动提示，也不触发模型回合。后续派发、派审、问答和定向消息照常投递。原票恢复和自动巡检仍按原会话的实际状态处理。
+
+开启有责任的角色时，启动消息提供项目、身份、工作方式和流程边界。更新成员资料后，下一次行动唤醒或 `inbox` 会提供新上下文。日常短卡写明唤醒原因、关联票和下一步。同一会话有多项待办时合发，完整内容仍可在收件箱查看。上下文压缩或丢失时，可调用 `context` 重读，工具参数用 `guide` 按需查询。身份提示词按成员保存，工作流权限仍由成员类型与原票决定。
 
 直接在主控会话描述需求，并指出希望使用的技能。授权执行后，主控用 `lingflow_team approve` 登记依据。首批新票和中途加票都先经 `saveTicket` 校验并保存，再用 `planIntake` 登记，按 `previewPlan` 的结果核对依赖和资源，最后用 `dispatchPlan` 派发。新实施票使用已有提交的 Git 项目作为基线。纯调查和消息任务可用 `dispatch` 提交只读票。
 
@@ -178,6 +196,14 @@ node scripts/panel-install.mjs --apply    # 安装/更新（link 方式，不拷
 - 服务重启保留绑定、票和报告，角色恢复为关闭。手动开启后沿原票续接。
 - 候选哈希覆盖声明的读写输入。审查、主控汇总和用户验收都校验当时的候选。声明的写入范围用于调度，实际文件权限由 DSH 和宿主管理。
 
+## 测试模式与效果对比
+
+工作台项目栏的 **测试模式** 默认关闭。打开后，主控下一次用 `approve` 登记的新需求使用测试模式。再次点击即可恢复默认。已有需求、已派发的票和后来补的票都保留登记需求时的模式。项目之间分别保存，不需要更换成员会话。
+
+测试模式仍在真实项目中工作。沿用原来的规格、分票和验收流程。主控可以给票授权某个模块，开发只读定位后登记实际修改的文件。接口协作和跨窗口复用项目经验可按需启用。详见[测试模式操作说明](docs/lingflow-contract.md#测试模式)。
+
+点击 **效果对比** 可查看当前项目两种模式的完成时间、主控介入、成员提问、人工扩写、自动登记、并发估算、前置等待、返工和失效证据。各项单独显示样本量，缺少记录显示“未测”。建议选相近规模、相近风险的几轮任务观察效果。
+
 ## 验证和边界
 
 `npm test` 覆盖核心闭环、派单幂等、冲突排队、候选失效、角色权限、通知合并和重复投递，也覆盖侧边栏共享服务、令牌持久化、附着/启动、面板代理、框架页重定向、页面 `frame-ancestors`、写路由防跨站、渲染层日志落盘与打开独立窗口（`tests/panel.test.mjs`、`tests/panel-client.test.mjs`）。后者还会把 client 半部的组件**真渲染一次**——在 DSH 里渲染抛异常就等于白屏，所以这条断言比样式检查更重要。`npm run check` 检查语法，`npm run test:desktop` 验证真实桌面窗口。`npm run test:panel-e2e` 在隔离项目里跑两个入口的完整闭环（含「侧边栏嵌入的页面能取到样式与脚本」）；`npm run test:panel-visual` 用隔离 Electron 实例把「侧边栏里的页面」和「独立窗口的页面」放在同一视口截图比对——像素差容差 0.1% 以内，并且标题、DOM 节点数、关键元素的几何位置与计算样式、全部 `--lf-*` CSS 变量都逐项相等才算通过，产物在 `.validation/panel-visual/`（含 `compare.png` 与差异热图），加 `--size 380x820` 再跑一趟侧边栏宽度、产物带 `-narrow` 后缀。比对的是被嵌入的那张页面本身，面板外壳那条工具栏不在范围内。设置 `LINGFLOW_DSH_TOOLS` 为安装包工具定义路径，可额外验证安装包接口兼容性。`.validation` 保存本机测试证据和隔离项目。
@@ -186,4 +212,4 @@ node scripts/panel-install.mjs --apply    # 安装/更新（link 方式，不拷
 
 票详情分别显示当前候选的开发自测和适用的独立审查：需求正确性、实现一致性、直接系统影响，各维显示实际结论和证据。无历史记录时不推断为通过。
 
-LingFlow 或会话意外退出后，打开原会话，在工作台点「开启角色」；已开启时点「续接原会话」。系统等原会话实时显示空闲且没有排队输入后投递一次续接卡，收件箱提供原票、进度、候选、问题和检查索引。重新开启不会创建新票或改动工作区。已完成的检查凭原回执复用；结果不明的检查先对账再决定重跑。若原会话已删除或项目文件已丢失，不能自动还原。
+LingFlow 或会话意外退出后，打开原会话，在工作台点「开启角色」。已开启时点「续接原会话」。若有待续责任，系统等原会话实时显示空闲且没有排队输入后投递一次续接卡，收件箱提供原票、进度、候选、问题和检查索引。重新开启不会创建新票或改动工作区。已完成的检查凭原回执复用。结果不明的检查先对账再决定重跑。若原会话已删除或项目文件已丢失，不能自动还原。

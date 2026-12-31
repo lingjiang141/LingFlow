@@ -1,6 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderRows, sameBoardTasks, readyRounds } from "../ui/workbench-render.js";
+import { providerOptions, roleProvider } from "../ui/role-provider.js";
+
+test("the member picker exposes each available app independently and keeps DSH first", () => {
+  const dsh = ["dsh", "DSH"], codex = ["codex", "Codex"], antigravity = ["antigravity", "Antigravity"];
+  assert.deepEqual(providerOptions({}), [dsh]);
+  assert.deepEqual(providerOptions({ codexAvailable: true }), [dsh, codex]);
+  assert.deepEqual(providerOptions({ antigravityAvailable: true }), [dsh, antigravity]);
+  assert.deepEqual(providerOptions({ codexAvailable: true, antigravityAvailable: true }), [dsh, codex, antigravity]);
+});
+
+test("Antigravity cards identify the app and allow enabling a confirmed session without a Codex migration", () => {
+  const role = { provider: "antigravity" };
+  const unbound = roleProvider(role);
+  assert.equal(unbound.label, "Antigravity");
+  assert.match(unbound.hint, /Antigravity App.*lingflow_connect/);
+  assert.equal(unbound.waiting, true);
+  assert.equal(new Set([unbound.icon, roleProvider({}).icon, roleProvider({ provider: "codex" }).icon]).size, 3);
+  const bound = roleProvider({ ...role, sessionId: "abc", antigravityDeliveryIssue: "无法送达" });
+  assert.equal(bound.waiting, false);
+  assert.equal(bound.hint, "");
+  assert.equal(bound.deliveryIssue, "无法送达");
+  const old = { provider: "codex", sessionId: "abc", codexDeliveryIssue: "待核对" };
+  assert.equal(roleProvider(old).waiting, true);
+  assert.equal(roleProvider(old).deliveryIssue, "待核对");
+  assert.equal(roleProvider({ ...old, nativeCodex: true }).waiting, false);
+  assert.equal(roleProvider({}).label, "DSH");
+});
 
 function list() {
   // Record the observable cost of mounted nodes, independent of CSS and timing.

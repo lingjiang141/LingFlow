@@ -14,6 +14,7 @@ export function executionPolicy(config = {}, projectId) {
     }
   }
   return { timeouts, ownershipIgnores: project?.ownershipIgnores ?? config.ownershipIgnores,
+    ...(project?.headlessCommands !== undefined && { headlessCommands:project.headlessCommands }),
     ...(typeof project?.planningSourcesAuditOnly === "boolean" && { planningSourcesAuditOnly: project.planningSourcesAuditOnly }) };
 }
 

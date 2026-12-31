@@ -10,7 +10,12 @@ export function usesDeliveryRed(task) {
   return task?.testMode === true && Boolean(task.redBaseline?.deliveries?.length);
 }
 
-export function redSnapshotSpec(task, check, priorJob) {
+export function usesIsolatedRed(task) {
+  return task?.testMode === true && (usesDeliveryRed(task) || task.redBaseline?.isolated === true ||
+    Boolean(task.redBaseline?.replay));
+}
+
+export function redSnapshotSpec(task, check, priorJob, isolateChanged = false) {
   if (check.stage !== "red" || !task.baseline) return null;
   const basis = task.redBaseline ?? task.baseline;
   const replay = basis.replay;
@@ -18,7 +23,8 @@ export function redSnapshotSpec(task, check, priorJob) {
   // or retroactively require an isolated observation from an old worktree red.
   const legacy = priorJob && !priorJob.redDeliveryIsolation && !priorJob.redSnapshot && !priorJob.receipt?.redProofDiagnostics;
   const automatic = usesDeliveryRed(task) && !legacy;
-  if (!automatic && !replay && !basis.isolated && !basis.isolatedChecks?.includes(check.id) && check.redMode !== "auto-revert" &&
+  const changed = task.testMode === true && task.validationVersion === 1 && (isolateChanged || priorJob?.automaticIsolation);
+  if (!automatic && !changed && !replay && !basis.isolated && !basis.isolatedChecks?.includes(check.id) && check.redMode !== "auto-revert" &&
       task.writes.some(file => !coversPath(task.verification.testWrites, file))) return null;
   if (automatic) assertRedDeliveryScope(task);
   const sharedInputs = currentSharedInputs(task).map(({ file, sha256 }) => ({ file, sha256 }));
@@ -64,7 +70,11 @@ export function redSnapshotValid(job, receipt, spec = job.redSnapshot, dependenc
     implementationValid && diagnostics.inputsIntact && diagnostics.worktreeCleanAfter);
 }
 
-export function redFailureSignature(output) {
+export function redFailureSignature(output, check) {
+  if (check?.assertionAdapter === "structured-v1") {
+    const facts = executionFacts(check, output);
+    if (facts.structuredAssertion) return facts.assertionSignature;
+  }
   const lines = output.replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/).map(line => line.trim());
   const failures = [];
   let name = "", failure, siteSeen = false;
@@ -118,8 +128,9 @@ export function redFailureObservation(check, output) {
   const emptyOrBroken = /no tests? (?:found|matched)|no test files found|^\s*(?:tests?:?\s*)?0 tests?\b|cannot find module|module_not_found|syntaxerror:|referenceerror:|(?:test|hook|fixture) timeout|TimeoutError:|browserType\.launch:/im.test(plain);
   const facts = executionFacts(check,plain);
   const marker = facts.evidenceKind === 'probe' ? check.expectedOutput || check.failureOutput : check.failureOutput || check.expectedOutput;
-  const failure = facts.assertionSeen || facts.evidenceKind === 'probe' && facts.errorStackSeen;
-  return { marker, markerSeen: Boolean(marker && plain.includes(marker)), assertionVerified: failure && !emptyOrBroken };
+  const failure = facts.assertionSeen || !facts.structuredAssertion && facts.evidenceKind === 'probe' && facts.errorStackSeen;
+  const markerSeen = facts.structuredAssertion ? Boolean(facts.assertionMarkerSeen) : Boolean(marker && plain.includes(marker));
+  return { marker, markerSeen, assertionVerified: failure && !emptyOrBroken && !(facts.structuredAssertion && facts.emptyTests) };
 }
 
 export function redFailure(check, output) {
@@ -129,7 +140,7 @@ export function redFailure(check, output) {
 
 export function redReceiptValid(check, receipt, output) {
   return !receipt.environmentFailure && !receipt.launchError && !receipt.signal && !receipt.timedOut &&
-    (!receipt.redProofDiagnostics?.originalRedJobId || receipt.redProofDiagnostics.failureSignature === redFailureSignature(output)) &&
+    (!receipt.redProofDiagnostics?.originalRedJobId || receipt.redProofDiagnostics.failureSignature === redFailureSignature(output, check)) &&
     !detectEnvironmentFailure(receipt, output, receipt.startedAt, check).environmentFailure &&
     receipt.failureOutputSeen === true && !receipt.truncated &&
     Number.isInteger(receipt.exitCode) && receipt.exitCode > 0 && receipt.exitCode === (check.expectedExit ?? receipt.exitCode) && redFailure(check, output);

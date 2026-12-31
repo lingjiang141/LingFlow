@@ -18,7 +18,7 @@ export function preparationContract(check, writes, commandArgs) {
   return { requiredArtifacts: [...new Set([...requiredArtifacts, ...normalized.flatMap(step => step.outputs)])], preSteps: normalized };
 }
 
-export async function prepareCheck(root, check, { env = process.env, dataDir, projectId, preferredNode } = {}) {
+export async function prepareCheck(root, check, { env = process.env, dataDir, projectId, preferredNode, domain, beforeStep } = {}) {
   const started = Date.now(), steps = [];
   const files = [...new Set([...(check.preSteps ?? []).flatMap(step => step.outputs), ...(check.requiredArtifacts ?? [])])];
   const readArtifacts = () => files.map(file => {
@@ -27,6 +27,7 @@ export async function prepareCheck(root, check, { env = process.env, dataDir, pr
   });
   async function prepare() {
     for (const step of check.preSteps ?? []) {
+      beforeStep?.(step);
       const remaining = Math.min(step.timeoutMs, check.timeoutMs - (Date.now() - started));
       if (remaining <= 0) throw Object.assign(Error("构建前置超过检查总时限"),{timedOut:true});
       const { executable, args, env: childEnv } = resolveCheckCommand(step.argv, env, preferredNode);
@@ -45,11 +46,11 @@ export async function prepareCheck(root, check, { env = process.env, dataDir, pr
     return { steps, artifacts: readArtifacts(), cached: false, savedMs: 0 };
   }
   try {
-    const result = await withBuildCache(root, check, { env, dataDir, projectId, started }, prepare, readArtifacts);
-    return { ...result, elapsedMs: Date.now() - started };
+    const result = await withBuildCache(root, check, { env, dataDir, projectId, started, domain, preferredNode }, prepare, readArtifacts);
+    return { ...result, buildMs: result.steps.reduce((sum, step) => sum + step.elapsedMs, 0), elapsedMs: Date.now() - started };
   }catch(error){
     const timedOut=Boolean(error.timedOut||steps.some(step=>step.timedOut));
-    throw Object.assign(error,{phase:'preparation',timedOut,preparation:{...error.preparation,steps,cached:false,savedMs:0,elapsedMs:Date.now()-started,timedOut}});
+    throw Object.assign(error,{phase:'preparation',timedOut,preparation:{...error.preparation,steps,buildMs:steps.reduce((sum,step)=>sum+step.elapsedMs,0),cached:false,savedMs:0,elapsedMs:Date.now()-started,timedOut}});
   }
 }
 export function artifactsIntact(root, preparation) {

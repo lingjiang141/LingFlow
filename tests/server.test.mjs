@@ -118,7 +118,7 @@ test("desktop summaries return only selected project cards and preserve complete
   assert.equal(detail.requirement.text, "frozen requirement");
 });
 
-test("controller gets a quiet startup card and the turn rule when reading context or receiving real work", async (t) => {
+test("idle startup sends no DSH prompt and the first real dispatch and report still reach their owners", async (t) => {
   mkdirSync(".validation", { recursive: true });
   const dataDir = mkdtempSync(path.resolve(".validation", "controller-turn-"));
   const configuration = readConfig(dataDir);
@@ -174,31 +174,25 @@ test("controller gets a quiet startup card and the turn rule when reading contex
   }
   const lastPrompt = (sessionId) => prompts.findLast((p) => p.sessionId === sessionId)?.content[0].text;
 
-  const startup = await heartbeat();
-  assert.equal(startup.length, 1);
-  assert.equal(startup[0].silent, true);
-  assert.equal(startup[0].actionable, false);
-  assert.match(lastPrompt("controller"), /角色已开启 · 本轮无责任/);
-  assert.match(lastPrompt("controller"), /亲自实现或修复/);
-  assert.doesNotMatch(lastPrompt("controller"), /下一步|角色上下文/);
-  assert.equal(lastPrompt("developer"), undefined);
+  agents.get("controller").status = "running";
+  assert.deepEqual(await heartbeat(), []);
+  agents.get("controller").status = "idle";
+  assert.deepEqual(await heartbeat(), []);
+  assert.equal(prompts.length, 0);
   const { context } = await call("controller", "inbox");
   assert.ok(context.rules.includes(CONTROLLER_TURN_RULE));
   assert.match(JSON.stringify(context), /项目自定义行为规范/);
   const laterInbox = await call("controller", "inbox");
   assert.equal(laterInbox.context, undefined);
   assert.match(laterInbox.controllerBoundary, /亲自实现或修复.*回投责任开发/);
-  const developerInbox = await call("developer", "inbox");
-  assert.ok(!developerInbox.context.rules.includes(CONTROLLER_TURN_RULE));
-  assert.equal(developerInbox.controllerBoundary, undefined);
   assert.ok((await call("controller", "context")).rules.includes(CONTROLLER_TURN_RULE));
   assert.ok((await call("controller", "guide")).guide.includes(CONTROLLER_TURN_RULE));
 
   const roleId = roles.find((r) => r.kind === "controller").id;
   await ui("enable", { roleId, enabled: false });
   await ui("enable", { roleId, enabled: true });
-  await heartbeat();
-  assert.match(lastPrompt("controller"), /角色已开启/);
+  assert.deepEqual(await heartbeat(), []);
+  assert.equal(prompts.length, 0);
   assert.ok((await call("controller", "inbox")).context.rules.includes(CONTROLLER_TURN_RULE));
 
   agents.get("controller").status = "running";
@@ -221,9 +215,15 @@ test("controller gets a quiet startup card and the turn rule when reading contex
   // Model-free host fixture ends the dispatch turn and makes no status calls.
   agents.get("controller").status = "idle";
   assert.deepEqual((await heartbeat()).map((wake) => wake.sessionId), ["developer"]);
+  assert.equal(prompts.length, 1);
+  assert.match(lastPrompt("developer"), /核对测试输入/);
   assert.equal((await call("controller", "list")).tasks[0].deliveryState, "delivered");
   assert.deepEqual(await heartbeat(), []);
-  assert.equal((await call("developer", "inbox")).tasks[0].id, dispatch.taskId);
+  const developerInbox = await call("developer", "inbox");
+  assert.equal(developerInbox.tasks[0].id, dispatch.taskId);
+  assert.ok(!developerInbox.context.rules.includes(CONTROLLER_TURN_RULE));
+  assert.equal(developerInbox.controllerBoundary, undefined);
+  assert.equal(developerInbox.notices.some(n => n.key.startsWith("resume:")), false);
   const report = await call("developer", "report", {
     taskId: dispatch.taskId, summary: "输入核对完成",
     dimensions: {
@@ -235,8 +235,10 @@ test("controller gets a quiet startup card and the turn rule when reading contex
   }, "report");
   assert.equal(report.state, "stored");
   assert.deepEqual((await heartbeat()).map((wake) => wake.sessionId), ["controller"]);
+  assert.equal(prompts.length, 2);
   const followup = lastPrompt("controller");
   assert.match(followup, /LingFlow · .*主控/);
+  assert.match(followup, /亲自实现或修复/);
   assert.match(followup, /开发报告已入库.*核对测试输入/);
   assert.match(followup, /输入核对完成[\s\S]*开发自测：需求正确性 通过/);
   assert.ok(followup.length < 800);

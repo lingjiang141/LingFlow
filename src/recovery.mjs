@@ -43,6 +43,7 @@ export function resumeTask(state, task, role, reason, now = Date.now()) {
   const ownerId = task.state === "reviewing" ? task.assignee : developerStage ? task.developerId : null;
   const member = state.roles.find(member => member.id === ownerId);
   const status = ownerId ? ownerStatus(state, task, now, ownerId) : null;
+  if (status?.awaitingUser && task.state!=="paused") fail(status.approval.next+" 请核对 pendingApprovals，不能重投。");
   if (status && !status.silent && task.state !== "paused")
     fail("责任正在执行或状态未确认：" + status.blockers.map(item => `${item.code}：${item.detail}`).join("；"));
   const previous = { writes: [...task.writes], state: task.state, deliveredAt: task.deliveredAt, deliveryIssue: task.deliveryIssue };

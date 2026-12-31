@@ -1963,6 +1963,22 @@ header {
   border-radius: 0 var(--lf-radius-sm) var(--lf-radius-sm) 0;
 }
 
+.approval-item, .screen-policy {
+  margin-bottom: 14px;
+  padding: 14px 16px;
+  border-radius: var(--lf-radius-sm);
+  background: var(--lf-accent-soft);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.approval-item p, .screen-policy p { margin: 6px 0; }
+.approval-item pre { white-space: pre-wrap; max-height: 32vh; overflow: auto; }
+.approval-status { color: var(--lf-accent-strong); margin-right: 12px; font-weight: 700; }
+.approval-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.approval-item summary { cursor: pointer; }
+.screen-policy select { max-width: 100%; width: auto; margin-right: 8px; }
+
 #mode-notice {
   margin-bottom: 14px;
   padding: 8px 12px;

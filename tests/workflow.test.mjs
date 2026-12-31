@@ -381,6 +381,25 @@ test("patrol uses live DSH status over an open task and only resumes an idle ses
   assert.equal(status(), "offline");
 });
 
+test("patrol resumes an unfinished review while the other idle reviewer stays asleep", t => {
+  const f = setup(t);
+  const { taskId } = f.dispatch({ risk: "high", readOnly: true, writes: [] });
+  f.report(taskId);
+  const [reviewer, idle] = f.roles.filter(role => role.kind === "reviewer");
+  assert.equal(f.call(reviewer.name, "inbox").tasks[0].id, taskId);
+  f.call("ui", "enable", { roleId: idle.id, enabled: true, resume: true });
+  const start = Date.now();
+  const sessions = [reviewer, idle].map(role => ({
+    id: role.name, state: "idle", pending: 0, jobs: 0, telemetry: { activityAt: start },
+  }));
+  for (let elapsed = 0; elapsed < 90000; elapsed += 10000)
+    assert.deepEqual(f.wf.heartbeat(sessions, start + elapsed).deliveries, []);
+  const deliveries = f.wf.heartbeat(sessions, start + 90000).deliveries;
+  assert.deepEqual(deliveries.map(wake => wake.sessionId), [reviewer.name]);
+  assert.match(deliveries[0].text, /巡检安排原会话续接/);
+  assert.equal(f.call(reviewer.name, "inbox").tasks[0].id, taskId);
+});
+
 test("patrol retries a transient turn twice, respects prior admission and escalates once", (t) => {
   const f = setup(t);
   f.dispatch({ title: "供应商波动后的原票" });
@@ -812,6 +831,46 @@ test("restarting and reopening replaces an abandoned wake, but keeps the origina
   assert.equal(wf.call("ui", "operation", { id: "reopen-developer" }).result.enabled, true);
   assert.equal(persisted.receipt("old-fixture", "original-dispatch").result.taskId, taskId);
   assert.deepEqual(heartbeat(live("idle")), []);
+});
+
+test("reopening skips an answered question even when it was answered without reading inbox", t => {
+  const f = setup(t);
+  const [lead, member] = f.roles;
+  const { taskId } = f.dispatch();
+  f.call(member.name, "inbox");
+  const { questionId } = f.call(member.name, "question", { taskId, text: "确认范围" });
+  f.call(lead.name, "answer", { taskId, questionId, text: "按原范围继续" });
+  f.call(member.name, "inbox");
+  const resume = () => f.call("ui", "enable", { roleId: lead.id, enabled: true, resume: true });
+  assert.equal(resume().resumeStatus, "silent");
+  assert.deepEqual(f.heartbeat().deliveries, []);
+  f.call(member.name, "question", { taskId, text: "新问题还需确认" });
+  resume();
+  const [wake] = f.heartbeat().deliveries;
+  assert.equal(wake.sessionId, lead.name);
+  assert.match(wake.text, /新问题还需确认/);
+  assert.equal(f.call(lead.name, "inbox").recovery.tasks[0].openQuestions.length, 1);
+});
+
+test("controller reopening preserves a pending verification decision but skips checks on a closed ticket", t => {
+  const f = setup(t);
+  const [lead] = f.roles;
+  const { taskId } = f.dispatch({ risk: "low", readOnly: true, writes: [] });
+  f.report(taskId);
+  f.call(lead.name, "inbox");
+  const reopen = () => {
+    f.call("ui", "enable", { roleId: lead.id, enabled: true, resume: true });
+    return f.heartbeat().deliveries.filter(wake => wake.roleId === lead.id);
+  };
+  // An independent check can finish after the controller has read the report.
+  f.store.change(s => f.wf.notice(s, lead.id, "check:independent:passed", "独立检查通过", taskId));
+  assert.equal(reopen().length, 1);
+  assert.equal(f.call(lead.name, "inbox").recovery.tasks[0].id, taskId);
+  f.store.change(s => {
+    s.tasks.find(task => task.id === taskId).state = "accepted";
+    f.wf.notice(s, lead.id, "check:historical:passed", "历史检查", taskId);
+  });
+  assert.deepEqual(reopen(), []);
 });
 
 test("manual continuation after cancellation recovers a read event and an unfinished original task", (t) => {

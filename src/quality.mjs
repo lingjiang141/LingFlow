@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { snapshotGodotCommand } from "./structured-assertions.mjs";
 import { verifyRegisteredFiles } from "./scope-policy.mjs";
 import { readRedDelivery } from "./red-delivery-snapshot.mjs";
 import { classifySourceEdit, frozenSourceBytes, isRecordAppend, sourceFileFingerprint } from "./source-edit.mjs";
@@ -152,7 +153,7 @@ export function cumulativeCheck(input, members, root) {
   };
 }
 
-export function readVerification(input, { root, writes, risk, warnings = [], prefix = "verification", developerChecksPending = false, scopePending = false }) {
+export function readVerification(input, { root, writes, risk, automationVersion, warnings = [], prefix = "verification", developerChecksPending = false, scopePending = false }) {
   const issues = [];
   const add = (path, message, expected, remedy, replacement) =>
     issues.push(violation(prefix + path, message, expected, remedy, replacement));
@@ -175,13 +176,19 @@ export function readVerification(input, { root, writes, risk, warnings = [], pre
   for (const [index, check] of entries.entries()) {
     const at = ".checks[" + index + "]";
     const before = issues.length;
-    unknownFields(check, ["id","stage","argv","inputs","covers","timeoutMs","expectedExit","expectedOutput","failureOutput","deriveRed","redExpectedOutput","redExpectedExit","redMode","preSteps","requiredArtifacts","resources"], prefix+at, warnings);
+    unknownFields(check, ["id","stage","argv","inputs","covers","timeoutMs","expectedExit","expectedOutput","failureOutput","deriveRed","redExpectedOutput","redExpectedExit","redMode","preSteps","requiredArtifacts","resources","assertionAdapter","externalArtifacts"], prefix+at, warnings);
     const id = attempt(at+".id",checkShape.id,"为检查分配唯一稳定编号",()=>key(check?.id,"检查"));
     const stage = check?.stage;
     if (!stages.includes(stage)) add(at+".stage","未知检查阶段",stages,"选择适用阶段");
     if (check?.redMode !== undefined && (stage !== "red" || check.redMode !== "auto-revert"))
       add(at+".redMode", "redMode 仅支持红检查的 auto-revert", "auto-revert", "在显式 red 检查声明隔离取红模式");
-    const argv = attempt(at+".argv",checkShape.argv,"使用参数数组，不用 shell 字符串",()=>commandArgs(normalizeBrowserArgv(check?.argv)),[]);
+    const argv = attempt(at+".argv",checkShape.argv,"使用参数数组，不用 shell 字符串",()=>{
+      const args=commandArgs(normalizeBrowserArgv(check?.argv));
+      if (automationVersion!==1) return args;
+      const frozen=snapshotGodotCommand(root,args);
+      if (frozen.some((v,i)=>v!==args[i])) warnings.push({path:prefix+at+".argv",message:"Godot 项目与脚本已转换为隔离副本可用的相对路径",argv:frozen});
+      return frozen;
+    },[]);
     const covers = attempt(at+".covers",stage==="regression"?[]:checkShape.covers,"引用现有 AC；regression 不计 AC 覆盖",()=>[...new Set(list(check?.covers ?? (stage==="regression"?[]:undefined),"检查覆盖"))],[]);
     if ((stage==="regression" ? covers.length : !covers.length || covers.some((ac)=>!acIds.has(ac))))
       add(at+".covers","检查必须关联已有验收条款；regression 的 covers 必须为空",stage==="regression"?[]:[...acIds],"补上真实覆盖的 AC，或将纯回归标成 regression",
@@ -215,7 +222,13 @@ export function readVerification(input, { root, writes, risk, warnings = [], pre
       timeoutMs,preStepBudgetMs:preparation.preSteps.reduce((sum,step)=>sum+step.timeoutMs,0),
       remedy:'按构建实测下限为新票预留至少三倍前置预算，并给每一步填写合理 timeoutMs；本提示不修改冻结检查。'});
     if (controller && preparation.preSteps?.length) add(at+".preSteps", "主控短探针不能执行构建前置", [], "将构建交开发检查");
+    const external = check.externalArtifacts;
+    if (external !== undefined && (stage !== "full" || !Array.isArray(external) || !external.length ||
+        external.length > 10 || external.some(file=>typeof file!=="string" || !path.isAbsolute(file) ||
+        file.includes("\0") || file.split(/[\\/]/).includes("..")) || new Set(external.map(file=>path.normalize(file).toLowerCase())).size !== external.length))
+      add(at+".externalArtifacts", "外部交付仅限 full 的 1 到 10 个不重复的绝对文件路径", [], "指定已配置交付目录内的实际打包文件");
     const candidate = { id, stage, argv, covers, inputs, timeoutMs, expectedExit, expectedOutput,
+      ...(external!==undefined && {externalArtifacts:external}),
       ...(check.redMode && { redMode: check.redMode }),
       ...(resources.length && { resources }), ...(failureOutput&&{failureOutput}), ...(preparation.requiredArtifacts?.length && preparation) };
     if (stages.includes(stage) && argv.length && inputs.length) ownershipChecks.push({ candidate, at });
@@ -274,6 +287,9 @@ export function readVerification(input, { root, writes, risk, warnings = [], pre
         { path: prefix + ".checks[" + index + "]." + replacement.field, value: replacement.value });
     }, developerChecksPending);
   if(issues.length) throw invalidPlan(issues);
+  // The platform chooses the adapter. A submitted check cannot opt a legacy ticket into it.
+  if (automationVersion===1) for (const check of checks)
+    if (check.stage==="red") check.assertionAdapter="structured-v1";
   return {acceptance,testWrites,checks,browserE2E};
 }
 
@@ -282,7 +298,9 @@ export function evidenceJobs(ids, checks, label, acceptanceId) {
     ids.map((id) => checks.find((check) => check.checkId === id &&
       !["red", "regression"].includes(check.stage) && (!acceptanceId || check.covers.includes(acceptanceId))));
   verify(selected && selected.every(Boolean) && new Set(ids).size === ids.length,
-    "evidence-missing", label + "须引用适用的已通过检查 checkIds");
+    "evidence-missing", label + "须引用适用的已通过检查 checkIds。红检查和回归检查不能作为此项证据。当前可用 " +
+      (checks.filter(c=>!["red","regression"].includes(c.stage) && (!acceptanceId || c.covers.includes(acceptanceId)))
+        .map(c=>c.checkId).join("、") || "暂无，请先完成对应检查"));
   return selected.map(({ checkId, jobId }) => ({ checkId, jobId }));
 }
 
@@ -1134,6 +1152,7 @@ export function scopeBaseline(root, task, foreignWrites, git = gitState(root, ta
       !coversPath([...task.writes, ...foreignWrites], file),
   );
   const batch = ownershipFingerprints(root, { ...git, ignoreVersion: git.filter?.version });
+  const initialTests = task.testMode && task.scopePolicy && task.developerChecksPending ? Object.create(null) : undefined;
   const baseline = {
     head: git.head,
     branch: git.branch,
@@ -1145,7 +1164,8 @@ export function scopeBaseline(root, task, foreignWrites, git = gitState(root, ta
     cleanWrites: task.writes.filter(file => !ownDirty.includes(file)),
     fingerprintEol,
     ...implementationFingerprint(root, task),
-    tests: fingerprint(root, task.verification.testWrites, [], undefined, { eol: "raw" }),
+    tests: fingerprint(root, task.verification.testWrites, [], undefined, { eol: "raw", fileDigests:initialTests }),
+    ...(initialTests && {initialTests}),
     recordedDirtySources: Object.fromEntries(git.dirty.filter((file) => controlDocument(task, file) &&
       Object.values(task.sources ?? {}).some((source) => source.file === file)).map((file) => [file, fingerprint(root, [file], [], undefined, { eol: "raw" })])),
     other: other.map((file) => [file, batch.file(file)]),

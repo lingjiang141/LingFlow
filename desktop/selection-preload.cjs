@@ -4,7 +4,8 @@ let previousTheme;
 contextBridge.exposeInMainWorld("lingflowDesktop", {
   pickDirectory: () => ipcRenderer.invoke("lingflow-desktop:directory"),
   initialSelection: () => ipcRenderer.invoke("lingflow-desktop:selection"),
-  showPet: () => ipcRenderer.send("lingflow-pet:show"),
+  // Keep the button API compatible with workbenches served by older bridges.
+  showPet: () => ipcRenderer.send("lingflow-pet:toggle"),
   onSelection: callback => { ipcRenderer.on("lingflow-pet:selection-changed", (_event, selection) => callback(selection)); },
   select: selection => {
     const value = JSON.stringify(selection);

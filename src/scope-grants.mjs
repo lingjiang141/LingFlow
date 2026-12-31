@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { findRecord, requireText, requireValue as need } from "./command-arguments.mjs";
-import { coversPath, fingerprint, implementationFingerprint, overlaps, scopePaths, sharedInputBytes } from "./files.mjs";
+import { coversPath, fileSha256, fingerprint, implementationFingerprint, overlaps, scopePaths, sharedInputBytes } from "./files.mjs";
+import { registrationProblem } from "./trial-checks.mjs";
 import { deliveryLookup } from "./verified-deliveries.mjs";
 import { assertRedDeliveryScope, captureRedDelivery } from "./red-delivery-snapshot.mjs";
 import { assertScopeGrant, needsFileRegistration } from "./scope-policy.mjs";
@@ -17,6 +18,22 @@ import { implementationScopeMatches, projectImplementationBaseline, readGit } fr
 const live = job => ["queued","launching","uncertain"].includes(job.state);
 const working = task => ["assigned","rework"].includes(task.state) && task.assignee === task.developerId;
 
+// Bind the controller's explicit decision to the exact bytes *before*
+// dependency verification. A queued ticket has no baseline of its own yet.
+export function pinQueuedTests(workflow,state,task) {
+  if (task.baseline || task.state!=="queued") return;
+  delete task.queuedTestPins;
+  const declared=task.ownedDirty.filter(file=>task.verification?.testWrites.includes(file));
+  if (!declared.length || !task.dependencies.length) return;
+  const root=findRecord(state.projects,task.projectId).root;
+  const git=workflow.ownershipGit(state,task);
+  if (!git.indexClean || git.branch==="HEAD") return;
+  const pins=declared.filter(file=>git.dirty.includes(file) && !git.tracked.has(file.toLowerCase()) &&
+    !git.hasFileVersion(file) && !git.fileOwners(file).length)
+    .map(file=>({file,sha256:fileSha256(root,file),head:git.head,branch:git.branch}));
+  if (pins.length) task.queuedTestPins=pins;
+}
+
 // Resolve only files the controller has already authorized. Never teach the
 // system that an arbitrary dirty worktree is a trusted starting point.
 export function admissionHandoff(workflow,state,task,git,root) {
@@ -27,7 +44,11 @@ export function admissionHandoff(workflow,state,task,git,root) {
   const receipts = [];
   for (const file of dirty) {
     try {
-      assertScopeGrant(root,{...task,writes:[]},{writes:[file],
+      // A controller-confirmed, explicitly frozen file can be pinned even
+      // when it lives outside dynamic modules. This never widens authority.
+      const fixed = task.ticketContract?.requiredWrites?.includes(file) && task.ownedDirty?.includes(file) &&
+        !overlaps([file], task.scopePolicy.deny ?? []);
+      if (!fixed) assertScopeGrant(root,{...task,writes:[]},{writes:[file],
         testWrites:coversPath(task.verification.testWrites,file) ? [file] : []});
       const receipt=ledger.lookup(file);
       if (receipt) receipts.push(receipt);
@@ -115,9 +136,8 @@ export function resumeScopeRequests(workflow,state) {
   }
 }
 
-function verifyInitialFiles(root,task,basis) {
-  need(basis.sources === implementationFingerprint(root,task).sources &&
-    task.baseline.tests === fingerprint(root,task.verification.testWrites,[],undefined,{eol:"raw"}),
+function verifyInitialFiles(root,task) {
+  need(!registrationProblem(root,task),
     "登记范围前须保持原取红实现和测试，先保留已有工作并沿原票核对基线");
 }
 
@@ -154,8 +174,10 @@ function extendRegisteredScope(workflow,state,role,task,target,git,root,grant,re
   target.baseline = base;
   workflow.verifyScope(state,target,role,false,git);
   if (initial) {
-    verifyInitialFiles(root,task,basis);
-    base.tests = fingerprint(root,testWrites,[],undefined,{eol:"raw"});
+    verifyInitialFiles(root,task);
+    const initialTests = Object.create(null);
+    base.tests = fingerprint(root,testWrites,[],undefined,{eol:"raw",fileDigests:initialTests});
+    base.initialTests = initialTests;
   }
   const deliveries = captureRedDelivery(workflow.store,root,target,inherited);
   need(!basis.replay || !deliveries.length,"重放取红须先核对交付来源");
@@ -168,7 +190,10 @@ function extendRegisteredScope(workflow,state,role,task,target,git,root,grant,re
         writes:[...target.writes],...(deliveries.length && {deliveries})}
       : projectImplementationBaseline(root,{...task,verification:target.verification},target.writes,snapshot,
           inherited.map(r=>r.file));
-    need(projected && (!initial || projected.sources === implementationFingerprint(root,target).sources),
+    if (initial && projected?.isolated && !projected.deliveries?.length) {
+      projected.registrationSources=implementationFingerprint(root,target).sources;
+    }
+    need(projected && (!initial || (projected.registrationSources ?? projected.sources) === implementationFingerprint(root,target).sources),
       "无法按原取红提交核对新增文件，请主控核对基线");
     target.redBaseline = projected;
     if (projected.deliveries?.length) assertRedDeliveryScope(target);
@@ -225,7 +250,8 @@ export function prepareScopeGrant(workflow,state,role,args,{preview=false,approv
   const root = findRecord(state.projects,task.projectId).root;
   const initial = task.developerChecksPending;
   const regressions = scopePaths(args.regressionWrites ?? []);
-  need(!initial || !regressions.length,"登记检查前请将回归测试加入 testWrites");
+  // Before registration a regression file is a regular test write. It
+  // must still exist, be in policy and pass all ownership checks.
   // Repeated declarations from a complete ticket confer no new rights. Do
   // not reclassify an existing implementation as a test, even on retry.
   const testWrites = scopePaths([...scopePaths(args.testWrites ?? []),...regressions])
@@ -268,7 +294,7 @@ export function prepareScopeGrant(workflow,state,role,args,{preview=false,approv
   const receipts = [];
   for (const file of [...writes,...reads]) if (overlaps([file],git.dirty)) {
     const receipt = ledger.lookup(file);
-    need(receipt, "新增范围包含已有改动，请主控核对归属：" + file);
+    if (!receipt) throw Object.assign(Error("新增范围包含已有改动，请主控核对归属：" + file), {scopeOwnership:true});
     receipts.push(receipt);
   }
   verifyPromotedInputs(task,receipts);
@@ -285,12 +311,12 @@ export function prepareScopeGrant(workflow,state,role,args,{preview=false,approv
   const grant = {at:Date.now(),by:role.id,automatic:true,reason,addedWrites:writes,addedReads:reads,addedTestWrites:testWrites};
   if (approval) Object.assign(grant,{by:approval.by,questionId:approval.questionId,developerId:role.id});
   if (receipts.length) grant.deliveries = receipts;
-  if (regressions.length) grant.regressionWrites = regressions;
+  if (!initial && regressions.length) grant.regressionWrites = regressions;
   if (!initial) {
     need(writes.every(file => git.tracked.has(file.toLowerCase()) || receipts.some(r=>r.file===file)), "冻结检查后追加新建文件须交主控");
   }
   if (preview) {
-    if (initial) verifyInitialFiles(root,task,task.redBaseline ?? task.baseline);
+    if (initial) verifyInitialFiles(root,task);
     return {result:{state:"eligible",taskId:task.id,addedWrites:writes,addedReads:reads,
       verifiedFiles:receipts.map(r=>r.file)}};
   }

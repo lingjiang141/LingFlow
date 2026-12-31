@@ -4,7 +4,8 @@ import { isTestPath, needsFileRegistration } from "./scope-policy.mjs";
 import { prepareScopeGrant } from "./scope-grants.mjs";
 import { activeTaskIntervention } from "./task-intervention.mjs";
 import { releasedTaskScope } from "./task-scope.mjs";
-import { usesDeliveryRed } from "./red-evidence.mjs";
+import { recipeGuide, usesIsolatedRed } from "./trial-checks.mjs";
+import * as evidence from "./developer-evidence.mjs";
 
 const available = task => task?.testMode === true && task.scopePolicy && !task.readOnly &&
   task.verification && task.baseline && !task.candidate && task.assignee === task.developerId &&
@@ -83,23 +84,25 @@ export function applyAnswerScope(workflow,state,task,question,controller,input) 
   return result;
 }
 
-export function taskScopeGuide(task) {
+export function taskScopeGuide(task,root) {
   if (!available(task)) return;
   const initial = task.developerChecksPending;
+  const step = evidence.registrationStep?.(task);
   const blocked = task.redBaselinePending || task.scopeConflict;
   const reads = task.reads.filter(file=>!coversPath(task.writes,file) &&
     coversPath(task.scopePolicy.allow,file) && !overlaps(task.scopePolicy.deny ?? [],[file]));
   const proposal = task.questions?.findLast(q=>!q.answer && q.scopeCheck);
   return {
     taskId:task.id,ticketKey:task.ticketKey,scheduleVersion:task.scheduleVersion ?? 0,
-    ...(usesDeliveryRed(task) && {isolatedRed:true}),
+    ...(usesIsolatedRed(task) && {isolatedRed:true}),
+    ...(initial && task.verification && (!step || step.stage==="register") && {registration:recipeGuide(task,root)}),
     ...(task.deliveryInputs?.length && {inherited:task.deliveryInputs.map(r=>r.file).slice(0,10)}),
     ...(reads.length && {readsInModule:reads.slice(0,8)}),
     ...(proposal && {questionId:proposal.id,scopeCheck:proposal.scopeCheck}),
     ...(blocked ? {command:"diagnoseTask"} : task.scopeWait ? {waitFor:task.scopeWait.peerId} : {
-      ...(initial && {command:needsFileRegistration(task) ? "registerScope" : "registerChecks"}),
+      ...(initial && {command:step?.nextAction?.command ?? (needsFileRegistration(task) ? "registerScope" : "registerChecks")}),
       expansionCommand:"registerScope",fields:initial ? ["writes","reads","testWrites"] : ["writes","regressionWrites"]}),
-    instruction:blocked ? "先在原票诊断基线或文件冲突，保留现场。" : task.scopeWait ? "等待占用释放通知，获准前不要写入。" :
+    instruction:step ? step.message : blocked ? "先在原票诊断基线或文件冲突，保留现场。" : task.scopeWait ? "等待占用释放通知，获准前不要写入。" :
       (initial ? needsFileRegistration(task) ? "缺少测试文件，先登记实际 testWrites。" :
         "文件已齐可直接 registerChecks，无需空登记。" : "追加实现用 writes，已有回归测试用 regressionWrites。") +
       "只读文件须先获准转为写入。已交付的未提交文件可核验承接。需裁决时 question 带 scopeRequest，主控用 answer.approveScope 指定文件。"
@@ -109,7 +112,7 @@ export function taskScopeGuide(task) {
 export function controllerScopeGuide(state,role) {
   if (role?.kind!=="controller") return;
   const tasks = state.tasks.filter(t=>t.projectId===role.projectId && available(t))
-    .map(taskScopeGuide).sort((a,b)=>Number(Boolean(b.questionId))-Number(Boolean(a.questionId)));
+    .map(task=>taskScopeGuide(task)).sort((a,b)=>Number(Boolean(b.questionId))-Number(Boolean(a.questionId)));
   if (!tasks.length) return;
   return {active:tasks.slice(0,8),count:tasks.length,
     instruction:"预授权内先看各票范围。答复时指定 approveScope 即可复核扩写，已交付文件无需因未提交先停写。隔离取红保留承接基线。"};

@@ -165,7 +165,10 @@ else {
         page.checksPanel = await mainWindow.webContents.executeJavaScript(`
           document.getElementById('check-settings').click();
           const checkFields = document.getElementById('fields');
-          const checks = { content: checkFields.innerText, editable: !document.querySelector('#modal-form [type=submit]').hidden || !!checkFields.querySelector('select,input') };
+          const screenPreference = checkFields.querySelector('.screen-policy select');
+          const checks = { content: checkFields.innerText, screenPreference: screenPreference?.value,
+            editable: !document.querySelector('#modal-form [type=submit]').hidden ||
+              [...checkFields.querySelectorAll('select,input,textarea')].some(field => field !== screenPreference) };
           document.getElementById('cancel').click();
           checks;
         `);
@@ -241,6 +244,48 @@ else {
           await new Promise(resolve => setTimeout(resolve, 50));
         }
         await captureSmokePage(mainWindow, path.join(target, "desktop.png"), screenshotErrors);
+        page.antigravity = await mainWindow.webContents.executeJavaScript(`
+          (async () => {
+            document.getElementById('add-role').click();
+            const picker = document.getElementById('field-provider');
+            const defaultProvider = picker.value;
+            picker.value = 'antigravity';
+            const selected = picker.selectedOptions[0]?.textContent;
+            if (!selected) throw Error('缺少 Antigravity 成员选项');
+            document.getElementById('field-name').value = '桌面开发验证';
+            document.getElementById('modal-form').requestSubmit();
+            for (let attempt = 0; attempt < 80; attempt++) {
+              const card = [...document.querySelectorAll('.role')].find(item =>
+                item.querySelector('.role-name')?.textContent === '桌面开发验证');
+              if (card) return { defaultProvider, selected, roleId: card.dataset.roleId,
+                label: card.querySelector('.role-harness-icon').getAttribute('aria-label'),
+                hint: card.querySelector('.role-feedback')?.textContent,
+                waiting: card.querySelector('.role-primary-btn').disabled };
+              await new Promise(resolve => setTimeout(resolve, 50));
+            }
+            throw Error('未显示 Antigravity 成员卡 ' + document.getElementById('form-error').textContent);
+          })()
+        `);
+        const conversation = require("node:crypto").randomUUID();
+        await runtime.workflow.request({ roleId: page.antigravity.roleId, sessionId: conversation, cwd: fixture }, "antigravity");
+        page.antigravity.binding = await mainWindow.webContents.executeJavaScript(`
+          (async () => {
+            let label;
+            for (let attempt = 0; attempt < 100; attempt++) {
+              const row = [...document.querySelectorAll('#requests .binding')].find(item =>
+                item.textContent.includes(${JSON.stringify(conversation)}));
+              if (row && !label) {
+                label = row.textContent;
+                row.querySelector('button').click();
+              }
+              const button = document.querySelector('.role[data-role-id="${page.antigravity.roleId}"] .role-primary-btn');
+              if (label && button && !button.disabled) return { label, action: button.textContent };
+              await new Promise(resolve => setTimeout(resolve, 50));
+            }
+            throw Error('Antigravity 成员未完成工作台绑定');
+          })()
+        `);
+        page.errors = await mainWindow.webContents.executeJavaScript("window.lingflowErrors");
         page.deleteConfirmation = await mainWindow.webContents.executeJavaScript(`
           document.getElementById('delete-project').click();
           const confirmation = document.getElementById('modal').innerText;

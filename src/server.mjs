@@ -10,7 +10,9 @@ import { startWorkflowRuntime } from "./workflow-runtime.mjs";
 import { defaultDataDir, readConfig } from "./config.mjs";
 import { createAppearanceLibrary, defaultAssetRoot } from "./appearance.mjs";
 import { defaultOpenProjectTool, pickProjectDirectory as defaultPickProjectDirectory } from "./project-tool.mjs";
+import { approvalGateway } from "./approval-gateway.mjs";
 import { createCodexAdapter } from "../adapters/codex/index.mjs";
+import { createAntigravityAdapter } from "../adapters/antigravity/index.mjs";
 
 export { defaultDataDir };
 
@@ -55,7 +57,7 @@ export async function startServer({
   pickProjectDirectory = defaultPickProjectDirectory,
   openProjectTool = defaultOpenProjectTool,
   assetRoot = defaultAssetRoot,
-  codexOptions,
+  codexOptions, approvalHost,
 } = {}) {
   // The shared config owns both tokens, so every entrance (desktop window,
   // sidebar host, DSH adapter) can attach to whichever process bound the port.
@@ -63,7 +65,13 @@ export async function startServer({
   uiToken = uiToken ?? config.uiToken;
   const startedAt = Date.now();
   const adapterRetries = legacyAdapterRetries();
-  let runtime, codex, closing, tray;
+  let runtime, codex, antigravity, closing, tray, approvals;
+  const appProviders = { codexAvailable: true, antigravityAvailable: true };
+  function withDiagnostics(role) {
+    const adapter = role.provider === "codex" ? codex : role.provider === "antigravity" ? antigravity : null;
+    const issue = adapter?.diagnostic(role.id);
+    return issue ? { ...role, [role.provider + "DeliveryIssue"]: issue } : role;
+  }
   const staticRoot = fileURLToPath(new URL("../ui/", import.meta.url));
   // Imported appearance images are copied into the project folder, so this
   // library owns the bytes and the index; nothing points back to the source file.
@@ -207,9 +215,10 @@ export async function startServer({
       const raw = Buffer.concat(chunks).toString("utf8");
       const body = JSON.parse(raw || "{}");
       let argumentWarnings = [];
-      if (route === "/api/ui/call" || route === "/api/bridge/call" || route === "/api/bridge/codex/call") {
+      if (["/api/ui/call", "/api/bridge/call", "/api/bridge/codex/call", "/api/bridge/antigravity/call"].includes(route)) {
         const { sessionId, ...envelope } = body;
         if (route === "/api/bridge/codex/call") delete envelope.pipe;
+        if (route === "/api/bridge/antigravity/call") delete envelope.ticket;
         const parsed = parseCommandRequest(envelope);
         if (parsed.error) {
           res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -221,34 +230,30 @@ export async function startServer({
       }
       let result;
       if (route === "/api/ui/snapshot") result = workflow.snapshot().then(snapshot => ({
-        ...snapshot, codexAvailable: true,
-        roles: snapshot.roles.map(role => {
-          const issue = role.provider === "codex" && codex.diagnostic(role.id);
-          return issue ? { ...role, codexDeliveryIssue: issue } : role;
-        }),
+        ...snapshot, ...appProviders, roles: snapshot.roles.map(withDiagnostics),
       }));
       else if (route === "/api/ui/mode-comparison") result = workflow.workbenchComparison(body?.projectId);
       else if (route === "/api/ui/pet-progress") result = workflow.petProgress(body ?? {});
       else if (route === "/api/ui/summary" && body?.compact === true) {
         const snapshot = await workflow.workbenchSummary(body.projectId, {
-          compact: true, revision: body.revision, diagnostics: codex.diagnostics(),
+          compact: true, revision: body.revision, diagnostics: [...codex.diagnostics(), ...antigravity.diagnostics()],
         });
-        result = snapshot.unchanged ? snapshot : { ...snapshot, codexAvailable: true };
+        result = snapshot.unchanged ? snapshot : { ...snapshot, ...appProviders, approvalPanelAvailable:true };
       }
       else if (route === "/api/ui/summary") {
         const snapshot = await workflow.workbenchSummary(body?.projectId);
-        const roles = snapshot.roles.map(role => {
-          const issue = role.provider === "codex" && codex.diagnostic(role.id);
-          return issue ? { ...role, codexDeliveryIssue: issue } : role;
-        });
-        const summary = { ...snapshot, roles, codexAvailable: true };
+        const roles = snapshot.roles.map(withDiagnostics);
+        const summary = { ...snapshot, roles, ...appProviders, approvalPanelAvailable:true };
         const revision = createHash("sha256").update(JSON.stringify(summary)).digest("hex");
         result = revision === body?.revision ? { unchanged: true, revision } : { ...summary, revision };
       }
+      else if (route === "/api/ui/open-approval") result=approvals.open(body);
+      else if (route === "/api/ui/present-approval") result=approvals.present(body);
       else if (route === "/api/ui/task-detail") result = workflow.workbenchTask(body?.taskId);
       else if (route === "/api/ui/call")
         result = codex.withRoleAction(body.command, body.args?.roleId, () =>
-          workflow.call("ui", body.command, body.args, body.operationId));
+          antigravity.withRoleAction(body.command, body.args?.roleId, () =>
+            workflow.call("ui", body.command, body.args, body.operationId)));
       else if (route === "/api/ui/appearance") {
         const actions = {
           list: () => appearance.list(),
@@ -275,6 +280,8 @@ export async function startServer({
         result = codex.attach(body, standby?.signal);
       }
       else if (route.startsWith("/api/bridge/codex/")) result = codex.command(route.slice("/api/bridge/codex/".length), body);
+      else if (route.startsWith("/api/bridge/antigravity/"))
+        result = antigravity.command(route.slice("/api/bridge/antigravity/".length), body);
       else if (route === "/api/bridge/catalog") result = workflow.catalog();
       else if (route === "/api/bridge/bindings") {
         const bindings = await workflow.bridgeBindings();
@@ -335,6 +342,8 @@ export async function startServer({
   try {
     runtime = await startWorkflowRuntime(dataDir, config.execution);
     codex = createCodexAdapter(runtime.workflow, codexOptions);
+    antigravity = createAntigravityAdapter(runtime.workflow);
+    approvals=approvalGateway(runtime.workflow,approvalHost,codex);
   } catch (error) {
     server.close();
     throw error;
@@ -347,7 +356,10 @@ export async function startServer({
     uiToken,
     close: () => {
       tray?.close();
-      return closing ??= Promise.all([closeHttp(), codex.close()]).then(() => runtime.close());
+      return closing ??= Promise.all([closeHttp(), codex.close()]).then(() => {
+        antigravity.close();
+        return runtime.close();
+      });
     },
   };
 }

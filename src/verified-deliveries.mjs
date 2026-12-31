@@ -20,7 +20,7 @@ const stable = (task,git) => git.indexClean && git.branch !== "HEAD" && task.bas
 
 // Report-time files identify a specific candidate. A path in a previous write set
 // or a controller's ownership acknowledgement alone is never evidence of its bytes.
-export function deliveryLookup(state, consumer, git) {
+export function deliveryLookup(state, consumer, git, { historical = false } = {}) {
   const project = state.projects.find(p => p.id === consumer.projectId);
   const checked = new Map();
   const peers = state.tasks.filter(t => t.projectId === consumer.projectId && t.id !== consumer.id && !releasedTaskScope(t));
@@ -59,9 +59,14 @@ export function deliveryLookup(state, consumer, git) {
     const {task,report} = latest;
     const known = project.foreignFileVersions?.[file];
     const sha256 = rawDigest(task,report.manifest.files.find(row => row.file === file));
+    // A new scoped round can inherit an exact reviewed version. Acceptance
+    // and dependency stage are separate, and never advance on a file handoff.
+    const crossTrial = task.state === "trial" && task.testMode === true &&
+      (historical || consumer.scopePolicy) && [task, consumer].every(ticket => state.requirements?.some(req =>
+        req.id === ticket.requirementId && req.projectId === ticket.projectId && req.testMode === true));
     if (!sha256 || known && (known.taskId !== task.id || known.sha256 !== sha256 ||
         known.head !== git.head || known.branch && known.branch !== git.branch) ||
-        task.requirementId !== consumer.requirementId && task.state !== "accepted") return;
+        task.requirementId !== consumer.requirementId && task.state !== "accepted" && !crossTrial) return;
     proof(task);
     const receipt = {file,taskId:task.id,reportId:report.id,sha256};
     sharedInputBytes(project.root,receipt);
@@ -107,13 +112,14 @@ export function historicalDelivery(state, task, git) {
   const frozen = task.deliveredManifest.files;
   const changed = [...new Set([...Object.keys(frozen),...Object.keys(live)])].filter(f => frozen[f] !== live[f]);
   if (!changed.length) return;
-  const {lookup,proof} = deliveryLookup(state,task,git);
+  const {lookup,proof} = deliveryLookup(state,task,git,{historical:true});
   const {report,ids} = proof(task);
   const paths = [], pending = new Set();
   for (const file of changed) {
     if (!Object.hasOwn(frozen,file) || !Object.hasOwn(live,file)) return;
     const active = state.tasks.find(peer=>peer.id !== task.id && peer.projectId === task.projectId &&
-      peer.requirementId === task.requirementId && peer.testMode && pendingWriter(peer,file));
+      peer.testMode && pendingWriter(peer,file) && (peer.requirementId === task.requirementId ||
+        peer.deliveryInputs?.some(pin => pin.file === file && pin.taskId === task.id && pin.reportId === report.id)));
     if (active) {
       pending.add(active.id);
       continue;
@@ -121,7 +127,7 @@ export function historicalDelivery(state, task, git) {
     const tip = lookup(file);
     if (!tip) return;
     const versions = state.tasks.filter(peer => peer.id !== task.id && peer.projectId === task.projectId &&
-      peer.requirementId === task.requirementId && peer.testMode && reviewed(peer) &&
+      peer.testMode && reviewed(peer) &&
       coversPath(peer.writes,file) && currentReport(peer)?.at > report.at &&
       currentReport(peer).manifest?.files?.some(row => row.file === file))
       .sort((a,b) => currentReport(a).at-currentReport(b).at);
@@ -140,6 +146,7 @@ export function historicalDelivery(state, task, git) {
       if (handoff) {
         if (handoff.taskId !== owner.id || handoff.reportId !== previous.id || handoff.sha256 !== prior) return;
       } else {
+        if (peer.requirementId !== owner.requirementId) return;
         basis = legacyHandoff(state,owner,previous,peer,file,git);
         if (!basis) return;
       }

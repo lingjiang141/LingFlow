@@ -1,3 +1,4 @@
+import { waitCard, waitingOwner } from "./approval-wait.mjs";
 import { turnInProgress } from "./wake-policy.mjs";
 
 export const SILENCE_THRESHOLD_MS = 10 * 60 * 1000;
@@ -11,8 +12,8 @@ export const needsOwnerUpdate = task => tracksOwner(task) || task.ownerState != 
   task.deliveryIssue?.reason === "member-silent";
 function waitingForController(task, ownerId) {
   if (!ownerId) return false;
-  return task.questions?.some(question => question.from === ownerId && question.blocking && !question.answer) ||
-    task.blockedReports?.some(report => report.developerId === ownerId && report.revision === task.revision &&
+  return task.questions?.some(question => question.from === ownerId && question.blocking && !question.answer && !question.approvalId) ||
+    task.blockedReports?.some(report => !report.approvalId && report.developerId === ownerId && report.revision === task.revision &&
       report.at >= (task.deliveredAt ?? task.admittedAt ?? 0) && report.at > (task.reportedAt ?? 0)) || false;
 }
 
@@ -36,13 +37,14 @@ export function ownerStatus(state, task, now = Date.now(), ownerId = task.develo
     blockers.push({ code: "owner-state-unknown", detail: "成员实时状态、排队输入或后台作业数量未知，先核对宿主遥测" });
   // Manual recovery uses confirmed idle state. Patrol also needs to know who is expected to act next.
   const silent = !blockers.length && member?.state === "idle";
+  const approval=ownerId===task.developerId && waitingOwner(state,task) && waitCard(state,task,now);
   const awaitingController = waitingForController(task, ownerId);
   const since = silent && !awaitingController
     ? task.ownerSilentSince ?? Math.max(task.deliveredAt ?? task.admittedAt ?? heartbeat, member.ownerIdleSince ?? observed?.since ?? heartbeat)
     : null;
-  return { ownerState: silent ? (awaitingController ? "waiting-controller" : "silent") : blockers.some(item => item.code === "running-turn") ? "running" : "unavailable",
-    awaitingController,
-    ownerSilentForMs: since == null ? 0 : Math.max(task.ownerSilentForMs ?? 0, now - since),
+  return { ownerState: approval ? approval.state : silent ? (awaitingController ? "waiting-controller" : "silent") : blockers.some(item => item.code === "running-turn") ? "running" : "unavailable",
+    awaitingController, ...(approval && {approval,awaitingUser:true}),
+    ownerSilentForMs: approval ? 0 : since == null ? 0 : Math.max(task.ownerSilentForMs ?? 0, now - since),
     lastHeartbeatAt: heartbeat || null, lastTurnState: observed?.turn?.outcome ?? member?.state ?? "unknown", heartbeatState: member?.state ?? "unknown", silent, blockers };
 }
 export function recoveryHint(state, task) {
@@ -61,6 +63,7 @@ export function recoveryHint(state, task) {
     }[task.state] ?? `执行 ${inspect} 核对原票`;
     return `当前状态 ${task.state}。 ${guidance}。`;
   }
+  if (status.approval) return status.approval.next;
   if (!status.silent) {
     const widening = !task.readOnly && ["assigned", "rework"].includes(task.state) && status.blockers.some(item => item.code === "running-turn")
       ? `仅扩写集时保留全部旧路径，把核对后的新增文件填进 writes，再执行 reviseSchedule ${JSON.stringify({
@@ -74,13 +77,13 @@ export function recoveryHint(state, task) {
 export function updateOwnerSilence(state, task, now) {
   const status = ownerStatus(state, task, now);
   task.lastHeartbeatAt=status.lastHeartbeatAt;task.lastTurnState=status.lastTurnState;
-  const wasWaiting = task.ownerState === "waiting-controller";
-  if (status.awaitingController || !["assigned", "rework", "paused"].includes(task.state)) {
+  const wasWaiting = task.ownerState && task.ownerState !== "silent";
+  if (status.awaitingUser || status.awaitingController || !["assigned", "rework", "paused"].includes(task.state)) {
     if (task.deliveryIssue?.reason === "member-silent") delete task.deliveryIssue;
   }
-  if (status.awaitingController) {
+  if (status.awaitingUser || status.awaitingController) {
     delete task.ownerSilentSince; delete task.ownerSilentForMs; delete task.ownerSilentNotified;
-    task.ownerState = "waiting-controller";
+    task.ownerState = status.approval?.state??"waiting-controller";
     return status;
   }
   if (!status.silent || !["assigned", "rework"].includes(task.state) || !task.deliveredAt) {

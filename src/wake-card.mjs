@@ -1,6 +1,7 @@
 import { noticeQualitySummary, qualityDimensions, qualityStateLabel } from "../ui/quality-summary.js";
 import { handoffLines, handoffRecord } from "../ui/handoff-card.js";
 import { admissionNoticeKind, silentResumeText } from "./controller-notices.mjs";
+import { registrationStep } from "./developer-evidence.mjs";
 
 const LIMIT = 4;
 export const DSH_SUMMARY_LIMIT = 480;
@@ -56,7 +57,7 @@ function purpose(notice, task, job, kind, ref, phase) {
           task?.reworkReason || task?.revision > 1
             ? task.reworkReason
             : task?.scheduleHistory?.at(-1)?.reason,
-        next: "查看原票范围和验收条件；动手前先核对冻结规划、写入边界和检查。",
+        next: task && registrationStep(task)?.message || "查看原票范围和验收条件；动手前先核对冻结规划、写入边界和检查。",
       };
     case "review": {
       if (phase)
@@ -117,7 +118,8 @@ function purpose(notice, task, job, kind, ref, phase) {
       return {
         label: blocked ? "成员遇到阻塞" : "成员提问",
         detail: question?.text || notice.summary.replace(/^任务(?:阻塞|提问)：/, ""),
-        next: "查看问题并沿原票答复。",
+        next: notice.pauseVersion && task?.developerChecksPending ?
+          "先 diagnoseTask 核对停写原因和恢复方案，沿原票答复问题。" : "查看问题并沿原票答复。",
         priority: 0,
       };
     }
@@ -131,7 +133,7 @@ function purpose(notice, task, job, kind, ref, phase) {
       return {
         label: "成员请求调整调度",
         detail: task?.waitReason,
-        next: "核对现场冲突后调整原票依赖、范围或资源。",
+        next: task?.testMode && task.developerChecksPending ? "先 diagnoseTask 核对登记恢复方案。" : "核对现场冲突后调整原票依赖、范围或资源。",
         priority: 0,
       };
     case "patrol-resume":
@@ -291,7 +293,8 @@ function dshResult({ notice, kind, phase, task, label, detail, next, count }, ro
   const dimensions = record?.dimensions && Object.entries(qualityDimensions).map(([key, name]) =>
     `${name} ${qualityStateLabel(record.dimensions[key]?.state)}`).join(" · ");
   const quality = dimensions ? `\n  ${kind === "review" && !phase ? "三维审查" : "开发自测"}：${dimensions}` : "";
-  const example = kind === "dispatch" && !detail ? task?.brief || task?.description : detail;
+  const first = kind === "dispatch" && task && registrationStep(task)?.message;
+  const example = first || (kind === "dispatch" && !detail ? task?.brief || task?.description : detail);
   const result = message?.text ?? (kind === "message" ? "原文见收件箱。" : record?.blocker || example ||
     (!task && kind !== "resume" || kind === "report" || kind === "review" && !phase ? notice.summary : ""));
   const followUp = record?.request || record?.openItems?.find(item => item.blocking)?.text ||

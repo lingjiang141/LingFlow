@@ -116,7 +116,7 @@ async function main() {
   const { writeFileSync: write } = await import("node:fs");
   write(
     path.join(DATA, "config.json"),
-    JSON.stringify({ ...config, port }, null, 2),
+    JSON.stringify({ ...config, port, execution: { ...config.execution, wakeCoalesceMs: 0 } }, null, 2),
   );
 
   console.log("隔离环境：dataDir=" + DATA + " port=" + port);
@@ -239,25 +239,15 @@ async function main() {
       jobs: 0,
     }));
     const opening = await bridge("heartbeat", { sessions });
-    for (const wake of opening.deliveries ?? [])
-      await bridge("ack", { wakeId: wake.id, sessionId: wake.sessionId });
-    check(
-      "开启后每个角色各收到一条唤醒",
-      (opening.deliveries ?? []).length === 2,
-      "实际 " + (opening.deliveries ?? []).length + " 条",
-    );
-    // 会话读取收件箱 = 消费唤醒，之后的新业务通知才会生成新唤醒。
-    for (const [role, sessionId] of [
-      [controller.result, "e2e-controller"],
-      [developer.result, "e2e-developer"],
-    ]) {
+    check("无待办时开启团队不唤醒任何会话", opening.deliveries.length === 0, "实际 " + opening.deliveries.length + " 条");
+    for (const { sessionId } of binds) {
       const inbox = await bridge("call", {
         sessionId,
         command: "inbox",
         args: {},
         operationId: randomUUID(),
       });
-      check("收件箱可读取：" + sessionId, Array.isArray(inbox?.notices));
+      check("空闲角色的收件箱为空 " + sessionId, inbox.notices.length === 0);
     }
 
     // --- controller approves and dispatches a read-only ticket -------------
@@ -296,7 +286,7 @@ async function main() {
     const wakes = (delivered.deliveries ?? []).filter(
       (wake) => wake.sessionId === "e2e-developer",
     );
-    check("成员收到一张票的唤醒", wakes.length === 1, "实际 " + wakes.length + " 条");
+    check("仅开发收到一张票的唤醒", delivered.deliveries.length === 1 && wakes.length === 1, "实际 " + delivered.deliveries.length + " 条");
     check(
       "唤醒写明票名",
       (wakes[0]?.text ?? "").includes("侧边栏验证票"),
@@ -322,7 +312,8 @@ async function main() {
     }
     const resumed = await bridge("heartbeat", { sessions });
     const devWakes = resumed.deliveries.filter((wake) => wake.sessionId === "e2e-developer");
-    check("只发一条替代续接卡", devWakes.length === 1 && devWakes[0].id !== wakes[0].id && devWakes[0].text.includes("沿原责任续接"));
+    check("仅开发收到一条替代续接卡", resumed.deliveries.length === 1 && devWakes.length === 1 &&
+      devWakes[0].id !== wakes[0].id && devWakes[0].actionable && devWakes[0].text.includes("侧边栏验证票"));
     for (const wake of resumed.deliveries)
       await bridge("ack", { wakeId: wake.id, sessionId: wake.sessionId });
     const obsolete = await bridge("ack", { wakeId: wakes[0].id, sessionId: wakes[0].sessionId });
@@ -334,6 +325,9 @@ async function main() {
       args: {},
       operationId: randomUUID(),
     });
+    // The DSH card shows the ticket title when dispatch and resume travel together.
+    check("续接卡同时携带原派发和续接通知", ["dispatch:", "resume:"].every(prefix =>
+      recovered.notices.some(n => n.key.startsWith(prefix) && n.actionable && devWakes[0].payloadNoticeIds.includes(n.id))));
     check("收件箱恢复的是原票", recovered.recovery?.tasks[0]?.id === dispatch.taskId && recovered.tasks[0]?.id === dispatch.taskId);
     const report = await bridge("call", {
       sessionId: "e2e-developer",

@@ -11,6 +11,8 @@ export const requiredArguments = Object.freeze({
   saveTicket: ['requirementId', 'file', 'markdown'],
   createProject: ['name', 'root'], deleteProject: ['projectId'], renameProject: ['projectId', 'name'], addRole: ['projectId', 'kind', 'name'],
   setControllerPolicy: ['projectId'], setAutoPatrol: ['projectId', 'enabled'],
+  setScreenPreference: ['projectId','mode','expectedVersion'],
+  deferApproval: ['projectId','taskId','id','generation','preferenceVersion','defer'],
   setTestMode: ['projectId', 'enabled'], setScopeModule: ['requirementId', 'name', 'allow'],
   registerScope: ['taskId', 'reason'], knowledge: [], remember: ['taskId', 'title', 'lesson'],
   reviewLesson: ['taskId', 'id', 'status','evidence'], publishContract: ['requirementId', 'key', 'provider', 'consumers', 'integration', 'definition'],
@@ -68,7 +70,7 @@ export function parseCommandRequest(input, { envelope = true, required = [] } = 
     .map(field => ({ field, message: `未知字段 ${field}，已忽略` })) : [];
   const failure = (error, fields = {}) => ({ error, command, ...fields, acceptedShape: shape(command),
     acceptedArgsFormats: ['JSON string', 'object'],
-    hint: '嵌套负载放在 args 字段。DSH 直接传 JSON 对象，Codex MCP 传对象的 JSON 字符串' + (warnings.length ? '。' + warnings.map(item => item.message).join('；') : ''),
+    hint: '嵌套负载放在 args 字段。DSH 直接传 JSON 对象，Codex 和 Antigravity 的 MCP 工具传对象的 JSON 字符串' + (warnings.length ? '。' + warnings.map(item => item.message).join('；') : ''),
     ...(warnings.length && { warnings }) });
   if (absent(command)) return failure('missing-argument', { missing: ['command'] });
   const parsed = parseCommandArgs(input?.args);

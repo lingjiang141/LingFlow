@@ -13,8 +13,8 @@ async function setup(t,mode=true) {
     s.requirements[0].testMode = true;
     Object.assign(s.tasks[0],{testMode:true,scopePolicy:{allow:["src/exam","e2e"]}});
     for (const role of s.roles) {
-      if (role.kind==="controller") role.seenSupervisionPolicy = 19;
-      if (role.kind==="developer") role.seenSupervisionPolicy = 12;
+      if (role.kind==="controller") role.seenSupervisionPolicy = 21;
+      if (role.kind==="developer") role.seenSupervisionPolicy = 14;
     }
   });
   const taskId=f.taskId;
@@ -39,6 +39,10 @@ test("restarting on an in-flight test ticket keeps session identities and upgrad
   assert.deepEqual(db.read().roles.map(({id,sessionId})=>[id,sessionId]),old);
   assert.match(JSON.stringify(lead.context),/approveScope/);
   assert.match(JSON.stringify(dev.context),/scopeRequest/);
+  assert.match(JSON.stringify(lead.context),/confirmForeignDirty/);
+  assert.match(JSON.stringify(lead.context),/recoverRegistration/);
+  assert.match(JSON.stringify(dev.context),/controllerNotified/);
+  assert.match(JSON.stringify(dev.context),/writeBlocked/);
   assert.match(dev.context.duties,/按本票指引申请文件/);
   assert.doesNotMatch(dev.context.duties,/范围或资源扩充交主控/);
   const answer=wf.call("Lead","schema",{command:"answer"}).optional;

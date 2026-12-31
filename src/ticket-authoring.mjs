@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { findRecord as find, requireValue as need } from "./command-arguments.mjs";
+import { boundaryChecklist } from "./validation-planning.mjs";
 import { preflightTicketDraft } from "./dispatch-plan.mjs";
 import { fingerprint, scopePaths } from "./files.mjs";
 import { readGit } from "./quality.mjs";
@@ -51,5 +52,6 @@ export function saveTicket(state, role, { requirementId, file: rawFile, markdown
     }
   }
   return { state: "saved", key, file, digest: fingerprint(project.root, [file], [], undefined, { eol: "raw" }),
-    validationScope: "ticket-contract", warnings };
+    validationScope: "ticket-contract", warnings,
+    ...(requirement.validationVersion===1 && requirement.testMode && boundaryChecklist(markdown,requirement,requirement.text)) };
 }

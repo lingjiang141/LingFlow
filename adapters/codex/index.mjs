@@ -196,6 +196,18 @@ export function createCodexAdapter(workflow, { appToolsFactory, pollMs = 2500 } 
     command,
     diagnostic: roleId => diagnostics.get(roleId),
     diagnostics: () => [...diagnostics],
+    async navigateApproval(args,key) {
+      if (!link) throw Error("Codex App 尚未连接。请用待办中的原会话链接前往确认。");
+      return withClient(async client=>{
+        const target=await workflow.approvalTarget(args);
+        if (target.key!==key || target.provider!=="codex") throw Error("执行会话已变");
+        await read(client,target.sessionId);
+        if ((await workflow.approvalTarget(args)).key!==key) throw Error("原票已变化，请刷新后核对");
+        if (!client.navigate) throw Error("当前 Codex App 不支持导航，请使用原会话链接");
+        await client.navigate(target.sessionId);
+        return {opened:true};
+      });
+    },
     async withRoleAction(command, roleId, run) {
       if (!["enable", "unbindRole", "archiveRole"].includes(command) || typeof roleId !== "string") return run();
       const roles = await workflow.codexBindings();

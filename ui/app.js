@@ -3,6 +3,7 @@ import { readyRounds, renderRows, sameBoardTasks } from "./workbench-render.js";
 import { excerpt, handoffLines, handoffRecord } from "./handoff-card.js";
 import { formatQualitySummary, noticeQualitySummary, qualityDimensions, qualityStateLabel } from "./quality-summary.js";
 import { roleDeliveryPresentation } from "./role-delivery.js";
+import { providerOptions, roleProvider } from "./role-provider.js";
 import {
   findRoleDropTarget,
   loadRoleOrder,
@@ -28,6 +29,7 @@ window.addEventListener("error", (e) => window.lingflowErrors.push(e.message));
 window.addEventListener("unhandledrejection", (e) =>
   window.lingflowErrors.push(String(e.reason)),
 );
+import { approvalPanel } from "./approval.js";
 const $ = (id) => document.getElementById(id);
 const node = (tag, text, className) => {
   const e = document.createElement(tag);
@@ -246,8 +248,7 @@ function unbindMember(role) {
   );
   $("fields").append(
     node("p", "此成员会暂停投递并等待绑定。现有票据、未读消息和旧对话保留。"),
-    node("p", role.provider === "codex" ? "在项目的 Codex App 对话中用 lingflow_connect 申请绑定，再回这里确认并开启角色。" :
-      "在同一项目的新 DSH 对话使用 lingflow_connect 申请原成员，再回这里确认绑定并开启角色。"),
+    node("p", `在 ${roleProvider(role).app} 的同一项目对话中用 lingflow_connect 申请原成员，再回这里确认绑定并开启角色。`),
   );
 }
 const memberFields = [
@@ -364,7 +365,7 @@ $("add-role").onclick = () => {
   form(
     "添加团队成员",
     [
-      { name: "provider", label: "会话类型", options: [["dsh", "DSH"], ...(state.codexAvailable ? [["codex", "Codex"]] : [])] },
+      { name: "provider", label: "会话类型", options: providerOptions(state) },
       {
         name: "kind",
         label: "角色类型",
@@ -453,11 +454,6 @@ const sidebarIcon = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y
 const sidebarCollapseIcon = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 4.2 6 8l3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><line x1="3.5" y1="3.2" x2="3.5" y2="12.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
 const folderIcon = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3.1l1.2 1.4H13c.7 0 1.2.5 1.2 1.2v6.6c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2V4.2z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 const terminalIcon = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.6" width="12.4" height="10.8" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M4.6 6.2 7 8 4.6 9.8M8.3 10.2h3.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-const codexIcon = `<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round">
-  ${[0, 60, 120, 180, 240, 300].map(angle =>
-    `<path transform="rotate(${angle} 8 8)" d="M4.2 8.4v-3a3.75 3.75 0 0 1 6.35-2.7M4.2 7.1l3.8-2.2 2.7 1.55"/>`).join("")}
-</svg>`;
-const dshIcon = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.3 9.4c0-2 1.7-3.6 4-3.6 2.1 0 3.4 1.5 4 2.8.9-.1 1.6-.8 2-1.7-.8-.6-1.1-1.5-1-2.5 1 .1 1.7.6 2.2 1.2.6-.6 1.3-.9 2.3-.9 0 1.7-.9 2.7-2.1 3.2-.7 3.1-3.3 5-6.8 5-2.7 0-4.6-1.2-4.6-3.5ZM4.4 8.3h.1m-3.1 2h2.1M5 4.3V3m0 .7c-.5-.7-1.1-1-1.8-1.1M5 3.7c.5-.7 1.1-1 1.8-1.1"/></svg>';
 const pathTail = (root = "") => root.split(/[\\/]+/).filter(Boolean).slice(-2).join(" / ") || root;
 const PROJECT_ORDER_KEY = "lingflow.projectOrder";
 let draggingProjectId = null;
@@ -758,6 +754,7 @@ $("mode-comparison").onclick = async () => {
     $("mode-comparison").disabled = false;
   }
 };
+const approvals=approvalPanel($("approval-panel"),{node,button,api,call,refresh,detail});
 $("check-settings").onclick = () => {
   $("modal-title").textContent = "后台检查";
   $("form-error").textContent = "";
@@ -766,6 +763,7 @@ $("check-settings").onclick = () => {
   $("modal-form").querySelector("[type=submit]").hidden = true;
   const jobs = (state.checkJobs ?? []).filter((job) => job.projectId === projectId).slice(-20).reverse();
   $("fields").replaceChildren(node("p", "按原票冻结的检查命令执行。责任成员提交检查，累计检查达到条件时自动排队。", "muted"));
+  if (state.approvalPanelAvailable) $("fields").prepend(approvals.preference(state.projects.find(p=>p.id===projectId)));
   if (!jobs.length) $("fields").append(node("p", "暂无后台检查记录"));
   for (const job of jobs) {
     const task = state.tasks.find((item) => item.id === (job.taskId ?? job.taskIds?.[0]));
@@ -1232,7 +1230,7 @@ function attachRoleReorder(card, role, currentProjectId) {
 function roleCardInputs(r, totalCount) {
   const delivery = roleDeliveryPresentation(r);
   return [r.projectId, totalCount > 1, r.provider, r.name, r.kind, r.customLabel, r.isPrimary, r.sessionId,
-    r.enabled, r.nativeCodex, r.resumeStatus, r.codexDeliveryIssue, delivery.issue, delivery.rearm,
+    r.enabled, r.nativeCodex, r.resumeStatus, roleProvider(r).deliveryIssue, delivery.issue, delivery.rearm,
     delivery.rearm && r.connected, roleActions.get(r.id)];
 }
 
@@ -1249,7 +1247,7 @@ function updateRoleStatus(card, r) {
 }
 
 function roleCard(r, totalCount, currentProjectId) {
-  const isCodex = r.provider === "codex";
+  const provider = roleProvider(r);
   const card = node("article", undefined, "role");
   card.dataset.roleId = r.id;
   card.dataset.state = r.enabled ? "enabled" : r.sessionId ? "paused" : "unbound";
@@ -1257,12 +1255,11 @@ function roleCard(r, totalCount, currentProjectId) {
   card.draggable = false;
   const head = node("div", undefined, "role-head");
   const identity = node("div", undefined, "role-heading");
-  const harness = isCodex ? "Codex" : "DSH";
   const icon = node("span", undefined, "role-harness-icon");
-  icon.title = harness;
+  icon.title = provider.label;
   icon.setAttribute("role", "img");
-  icon.setAttribute("aria-label", harness);
-  icon.innerHTML = isCodex ? codexIcon : dshIcon;
+  icon.setAttribute("aria-label", provider.label);
+  icon.innerHTML = provider.icon;
   const name = button(r.name, () => {
     if (suppressRoleClick) {
       suppressRoleClick = false;
@@ -1278,28 +1275,25 @@ function roleCard(r, totalCount, currentProjectId) {
 
   const delivery = roleDeliveryPresentation(r);
   const activity = roleActions.get(r.id);
-  const alertText = activity?.error || activity?.pending ? activity.message :
-    r.codexDeliveryIssue || delivery.issue || activity?.message;
+  const issue = provider.deliveryIssue || delivery.issue;
+  const alertText = activity?.error || activity?.pending ? activity.message : issue || activity?.message;
   if (alertText) {
-    const line = node("p", alertText, "role-feedback" + (activity?.error || delivery.issue || r.codexDeliveryIssue ? " role-feedback-error" : ""));
+    const line = node("p", alertText, "role-feedback" + (activity?.error || issue ? " role-feedback-error" : ""));
     line.title = alertText;
     line.setAttribute("role", activity?.error ? "alert" : "status");
     card.append(line);
   }
 
-  const legacyCodex = isCodex && r.sessionId && !r.nativeCodex;
-  if (isCodex && (!r.sessionId || legacyCodex)) card.append(node("p", legacyCodex
-    ? "请在 Codex App 的原对话申请绑定。要换对话，先在成员菜单解绑。"
-    : "在 Codex App 中用 lingflow_connect 申请绑定。", "role-feedback"));
+  if (provider.hint) card.append(node("p", provider.hint, "role-feedback"));
   const mainBtn = button(
-    !r.sessionId || legacyCodex && !r.enabled ? "等待绑定" : r.enabled ? "暂停投递" : "开启角色",
+    provider.waiting ? "等待绑定" : r.enabled ? "暂停投递" : "开启角色",
     () => changeRoleDelivery(r, !r.enabled),
     r.enabled ? "role-primary-btn is-enabled" : "role-primary-btn is-paused",
   );
-  mainBtn.title = !r.sessionId || legacyCodex && !r.enabled ? ("在 " + harness + " 会话申请绑定") :
+  mainBtn.title = provider.waiting ? `在 ${provider.app} 会话申请绑定` :
     r.enabled ? "保留原任务，暂停 LingFlow 的投递及此角色的团队工具访问；不会终止宿主会话" :
       "恢复投递与团队工具，沿原会话续接";
-  mainBtn.disabled = !r.sessionId || legacyCodex && !r.enabled || Boolean(activity?.pending);
+  mainBtn.disabled = provider.waiting || Boolean(activity?.pending);
 
   const extraItems = [];
   if (delivery.rearm) {
@@ -1376,6 +1370,7 @@ let lastBoard, footerKey;
 
 function render() {
   const project = state.projects.find((p) => p.id === projectId);
+  approvals.render(project);
   setHidden($("empty"), !!project);
   for (const id of ["workspace", "delete-project", "project-tools", "controller-settings", "check-settings"])
     setHidden($(id), !project);
@@ -1418,7 +1413,7 @@ function render() {
   const names = new Map(activeRoles.map(r => [r.id, r.name]));
   const pending = state.requests.filter(r => !r.confirmed && !r.cancelledAt && names.has(r.roleId));
   renderRows($("requests"), pending, r => r.id, r => [r.provider, names.get(r.roleId), r.sessionId], r => {
-    const row = node("div", `绑定申请 · ${r.provider === "codex" ? "Codex" : "DSH"} · ${names.get(r.roleId)} · ${r.sessionId}`, "binding");
+    const row = node("div", `绑定申请 · ${roleProvider(r).label} · ${names.get(r.roleId)} · ${r.sessionId}`, "binding");
     row.append(button("确认绑定", async () => {
       await call("confirmBinding", { requestId: r.id });
       await refresh();
@@ -1718,19 +1713,21 @@ function noticeRow({ n, task }) {
     displaySummary += `  ${String(parsedJson.from).slice(0, 7)} → ${String(parsedJson.to).slice(0, 7)}`;
   }
   const hasBlocking = Boolean(report?.openItems?.some((item) => item.blocking));
-  const isAlert = !n.suppressed && (kind === "report-blocked" || kind === "question" || report?.verdict === "changes" || hasBlocking || Boolean(report?.gate?.conflicts?.length) || /漂移|阻断|失败|冲突|异常|告警/.test(rawSummary));
+  const blockingQuestion = kind === "question" && (task?.questions?.find(q => q.id === n.key.split(":")[1])?.blocking ?? /^任务阻塞/.test(rawSummary));
+  const isAlert = !n.suppressed && (kind === "question" ? blockingQuestion : kind === "report-blocked" || report?.verdict === "changes" || hasBlocking || Boolean(report?.gate?.conflicts?.length) || /漂移|阻断|失败|冲突|异常|告警/.test(rawSummary));
   const row = node("div", undefined, "notice" + (n.readAt ? "" : " is-unread") + (isAlert ? " is-alert" : ""));
 
   const head = node("div", undefined, "notice-head");
   const headLeft = node("div", undefined, "notice-head-left");
-  const tagLabel = n.suppressed ? "仅提示" : /漂移/.test(rawSummary) ? "Git 提交漂移"
+  const tagLabel = n.suppressed ? "仅提示"
+    : kind === "question" ? (blockingQuestion ? "阻塞提问" : "成员咨询")
+    : /漂移/.test(rawSummary) ? "Git 提交漂移"
     : /spec/i.test(rawSummary) ? "spec 已更新"
     : kind === "report-blocked" ? "交付阻断"
-    : kind === "question" ? "成员提问"
     : kind === "review" ? "审查反馈"
     : n.readAt ? "已读取" : "待处理";
   const tag = node("span", tagLabel, "notice-tag");
-  tag.dataset.tone = isAlert ? "alert" : /spec/i.test(rawSummary) ? "info" : "neutral";
+  tag.dataset.tone = isAlert ? "alert" : kind !== "question" && /spec/i.test(rawSummary) ? "info" : "neutral";
   headLeft.append(tag);
   if (task?.ticketKey) headLeft.append(node("span", task.ticketKey, "notice-ticket"));
   headLeft.append(node("span", displaySummary, "notice-summary"));

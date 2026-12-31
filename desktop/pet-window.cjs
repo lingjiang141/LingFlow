@@ -168,7 +168,7 @@ function createDesktopPet(runtime, { getWorkbench, openWorkbench, onTimerFinishe
   listen("pick", value => { if (validSelection(value)) { pick(value); workbenchContents()?.send("lingflow-pet:selection-changed", selection); } });
   listen("selection", pick, workbenchContents);
   listen("theme", value => { if (THEME_IDS.has(value) && value !== theme) { theme = value; save(); publish(); } }, workbenchContents);
-  listen("show", () => show({ useDefaultPosition: true }), workbenchContents);
+  listen("toggle", toggle, workbenchContents);
   listen("menu", () => menu().popup({ window: pet }));
   listen("regions", value => { if (Array.isArray(value) && value.length <= 10) regions = value.filter(rect => [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)); });
   listen("drag", phase => {
@@ -235,9 +235,12 @@ function createDesktopPet(runtime, { getWorkbench, openWorkbench, onTimerFinishe
       publish();
     }).catch(error => { if (opened === pet && !disposed) console.error("LingFlow 桌宠加载失败", error.message); });
   }
+  function toggle() {
+    return pet ? pet.close() : show({ useDefaultPosition: true });
+  }
   return { get window() { return pet; }, get selection() { return selection; },
     get timerRunning() { return pomodoro.status === "running"; }, show, menu, selectCharacter, setExpanded,
-    toggle: () => pet ? pet.close() : show({ useDefaultPosition: true }),
+    toggle,
     dispose() {
       if (disposed) return;
       disposed = true; clearInterval(hitTimer); clearTimeout(pomoTimer);

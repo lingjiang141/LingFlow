@@ -88,12 +88,13 @@ function stateDraft({ business, telemetry }, history) {
   };
 }
 
-// Both bridge adapters poll for session bindings even with the workbench
+// Bridge adapters poll for session bindings even with the workbench
 // closed. Only routing fields belong in that read, independent of history size.
 function bindingState(state) {
   return {
-    roles: (state.roles ?? []).map(({ id, sessionId, kind, enabled, provider, archivedAt, nativeCodex }) =>
-      ({ id, sessionId, kind, enabled, provider, archivedAt, nativeCodex })),
+    roles: (state.roles ?? []).map(({ id, sessionId, kind, enabled, provider, archivedAt, nativeCodex, projectId }) =>
+      ({ id, sessionId, kind, enabled, provider, archivedAt, nativeCodex,
+        ...(provider === "antigravity" && { root: state.projects.find(p => p.id === projectId)?.root }) })),
     activeTasks: (state.tasks ?? []).filter(task => task.assignee && activeMemberTicket(task)).map(({ id, assignee }) => ({ id, assignee })),
   };
 }

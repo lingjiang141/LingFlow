@@ -28,9 +28,12 @@ export function startCheckRunner(workflow, dataDir) {
     const root = rootFor(job.id);
     mkdirSync(root, { recursive: true });
     const electron = !!process.versions.electron;
+    // LINGFLOW_TEST_DATA_ROOT is visible to the child. Keep the expected
+    // behavior only on the workflow's own job, outside the worker request.
+    const { behaviorCases, ...request } = job;
     writeFileSync(
       path.join(root, "request.json"),
-      JSON.stringify({ ...job, electron }),
+      JSON.stringify({ ...request, electron }),
       { flag: "wx" },
     );
     const env = { ...process.env };

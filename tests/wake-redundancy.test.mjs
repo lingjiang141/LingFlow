@@ -44,8 +44,9 @@ test("busy members accumulate one card, with a fresh payload identity and no del
   assert.equal(read().length, 1, "another responsibility after inbox consumption should reuse the deferred wake");
 });
 
-test("a fresh busy heartbeat cannot spend a loss deadline or mark an enqueued wake stuck", async t => {
+for (const testMode of [false,true]) test("busy heartbeat preserves the loss deadline and failed wake alert, testMode="+testMode, async t => {
   const f = await fixture(t);
+  if (testMode) f.store.change(s=>{ s.tasks[0].testMode=true; s.requirements[0].testMode=true; });
   const dev = f.roles.find(role => role.kind === "developer").id;
   const now = Date.now();
   const wake = f.wf.heartbeat(participants(f), now).deliveries.find(wake => wake.roleId === dev);
@@ -76,7 +77,13 @@ test("a fresh busy heartbeat cannot spend a loss deadline or mark an enqueued wa
   }
   assert.equal(current().state, "failed");
   const diagnostics = f.call("Lead", "inbox").notices.filter(notice => /^wake-(stuck|abandoned):/.test(notice.key));
-  assert.equal(diagnostics.length, 3);
+  assert.equal(diagnostics.length, testMode ? 1 : 3);
+  if (testMode) {
+    const retries=state().notices.filter(n=>n.key.startsWith("wake-stuck:"+wake.id));
+    assert.equal(retries.length,1);
+    assert.equal(retries[0].expiryReason,"wake-resolved");
+  }
+  assert.equal(diagnostics.filter(notice=>notice.key.startsWith("wake-abandoned:")).length,1);
   assert.ok(diagnostics.every(notice => notice.selfDiagnostic));
   assert.equal(f.store.db.prepare("SELECT count(*) AS total FROM events WHERE kind = 'wake.abandoned'").get().total, 1);
 });
@@ -181,4 +188,19 @@ test("manual recovery supersedes a drain-only row instead of leaving two active 
   assert.equal(result.wakeId, "failed");
   assert.deepEqual(state.wakes.filter(activeWake).map(wake => wake.id), ["failed"]);
   assert.equal(role.queueDrainWakeId, undefined);
+});
+
+test("a test ticket that actually reads its inbox retires the stale retry warning",async t=>{
+  const f=await fixture(t);
+  f.store.change(s=>{ s.tasks[0].testMode=true; s.requirements[0].testMode=true; });
+  const wake=f.wf.heartbeat(participants(f)).deliveries.find(w=>w.sessionId==="Dev");
+  f.wf.acknowledge(wake.id,"Dev","dsh",{generation:wake.generation});
+  const state=()=>f.store.read();
+  const handoff=state().wakes.find(w=>w.id===wake.id).handedOffAt;
+  f.wf.heartbeat(participants(f),handoff+WAKE_LOST_MS+1);
+  const warning=()=>state().notices.find(n=>n.key.startsWith("wake-stuck:"+wake.id));
+  assert.ok(warning().trialWakeId);
+  f.call("Dev","inbox");
+  assert.ok(!f.call("Lead","inbox").notices.some(n=>n.key.startsWith("wake-stuck:"+wake.id)));
+  assert.equal(warning().expiryReason,"wake-resolved");
 });

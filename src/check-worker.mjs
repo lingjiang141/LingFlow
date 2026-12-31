@@ -1,3 +1,4 @@
+import { sealExternalArtifacts } from "./external-artifacts.mjs";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -10,6 +11,8 @@ import { detectEnvironmentFailure, environmentRetry } from "./environment-failur
 import { checkEvidenceFacts } from './check-evidence.mjs';
 import { preparationTimeoutHint } from './preparation-budget.mjs';
 import { prepareRedSnapshot } from "./red-snapshot.mjs";
+import { runReworkProbe } from "./rework-probe.mjs";
+import { assertHeadlessCheck, assertHeadlessCommand } from "./headless-check.mjs";
 import { preferredCheckNode, resolveCheckCommand } from "./check-command.mjs";
 
 const directory = process.argv[2];
@@ -17,7 +20,7 @@ const job = JSON.parse(
   readFileSync(path.join(directory, "request.json"), "utf8"),
 );
 const startedAt = Date.now();
-const deadline = startedAt + job.check.timeoutMs;
+const deadline = Math.min(startedAt + job.check.timeoutMs, job.reworkDeadline ?? Infinity);
 let snapshot;
 writeFileSync(
   path.join(directory, "running.json"),
@@ -44,7 +47,7 @@ function saveResult(result, output = "") {
     }
     const witness = job.redSnapshot.replay?.witnesses?.[job.check.id];
     const compare = witness && isDeepStrictEqual(witness.check, job.check) && snapshot?.witnessTestProof === witness.testProof;
-    const signature = compare && redFailureSignature(output);
+    const signature = compare && redFailureSignature(output, job.check);
     const changedAssertion = compare && result.failureOutputSeen && signature !== witness.signature;
     if (changedAssertion) result.failureOutputSeen = false;
     const verdict = result.timedOut ? "red-timeout" : result.redReplayError ?? (result.launchError ?
@@ -76,6 +79,10 @@ function saveResult(result, output = "") {
   if (result.environmentFailure) Object.assign(result, { failureOutputSeen: false, classification: result.environmentFailureReason==='preparation-timeout'?'preparation-timeout':"environment-failed",
     ...(result.environmentFailureReason==='preparation-timeout'?{hint:preparationTimeoutHint,membersCanRetry:false,
       nextAction:{command:'checkStatus',args:{jobId:job.id},message:'读取重建承接票的完整 dispatchPlan 参数'}}:environmentRetry(job, result)) });
+  if (job.reworkProbe) {
+    result.reworkProbe = runReworkProbe(job, directory, deadline, result);
+    result.finishedAt = Date.now();
+  }
   writeFileSync(path.join(directory, "output.txt"), output, "utf8");
   const temporary = path.join(directory, "result.tmp");
   const outputHash = createHash("sha256").update(output, "utf8").digest("hex");
@@ -115,7 +122,9 @@ const preflight = steps => {
 };
 let preparation;
 let executionRoot = job.root;
+const beforeStep = step => assertHeadlessCommand(executionRoot,step.argv,job.headlessPolicy);
 try {
+  assertHeadlessCheck(job.root,job.check,job.headlessPolicy);
   if (job.redSnapshot) {
     preflight([job.check, ...(job.check.preSteps ?? [])]);
     snapshot = prepareRedSnapshot(job, deadline, preflight);
@@ -123,15 +132,17 @@ try {
   }
   const timeoutMs = job.redSnapshot ? Math.max(1, deadline - Date.now()) : job.check.timeoutMs;
   const preSteps = snapshot?.workspaceBuilds ?? job.check.preSteps;
+  assertHeadlessCheck(executionRoot,{...job.check,preSteps},job.headlessPolicy);
   preparation = await prepareCheck(executionRoot, { ...job.check, timeoutMs, preSteps }, snapshot
-    ? { env: preparationEnv, preferredNode }
-    : { preferredNode, projectId: job.projectId, dataDir: path.dirname(path.dirname(directory)) });
+    ? { env: preparationEnv, preferredNode, domain: "snapshot", beforeStep }
+    : { preferredNode, beforeStep, domain: job.buildDomain ?? (job.taskId || job.batchId ? "legacy" : undefined),
+      projectId: job.projectId, dataDir: path.dirname(path.dirname(directory)) });
 }
 catch (error) {
   saveResult({ exitCode: null, failureOutputSeen: false, expectedOutputSeen: false, preparation: error.preparation,
     preparationError: error.message, launchError: error.message, phase: error.phase ?? "preparation",
     ...(error.code === "red-patch-conflict" && { redReplayError: error.code }),
-    ...(error.code === "npm-runtime-missing" && { launchErrorCode: error.code }),
+    ...(["npm-runtime-missing","headless-required"].includes(error.code) && { launchErrorCode: error.code }),
     timedOut: Boolean(error.timedOut || error.code === "ETIMEDOUT") }, error.message);
   process.exit(0);
 }
@@ -142,7 +153,10 @@ const environment = { ...process.env, LINGFLOW_TEST_DATA_ROOT: directory };
 if (program === "node" && job.electron) environment.ELECTRON_RUN_AS_NODE = "1";
 else delete environment.ELECTRON_RUN_AS_NODE;
 let command;
-try { command = resolveCheckCommand(job.check.argv, environment, preferredNode); }
+try {
+  beforeStep(job.check);
+  command = resolveCheckCommand(job.check.argv, environment, preferredNode);
+}
 catch (error) {
   saveResult({ launchError: error.message, launchErrorCode: error.code, phase: "launch" }, error.message);
   process.exit(0);
@@ -177,9 +191,14 @@ const timer = setTimeout(() => {
 child.on("close", (exitCode, signal) => {
   clearTimeout(timer);
   const artifactsVerified = artifactsIntact(executionRoot, preparation);
+  const delivery = {};
+  if (job.artifactBaseline && !signal && !timedOut && !launchError && exitCode===job.check.expectedExit) {
+    try { delivery.externalArtifacts = sealExternalArtifacts(job); }
+    catch (error) { delivery.artifactError = error.message; }
+  }
   saveResult(
     {
-      exitCode,
+      exitCode, ...delivery,
       preparation: { ...preparation, ...(artifactsVerified && { artifactsVerified: true }) },
       signal,
       timedOut,

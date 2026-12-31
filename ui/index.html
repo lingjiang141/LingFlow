@@ -115,7 +115,7 @@
             <button id="open-cmd" class="header-tool-btn" type="button" title="在项目目录打开 CMD 终端" aria-label="在项目目录打开 CMD 终端"></button>
           </div>
           <div class="project-actions">
-            <button id="desktop-pet" hidden>桌宠模式</button>
+            <button id="desktop-pet" title="点击显示桌宠，再次点击关闭" hidden>桌宠模式</button>
             <button id="controller-settings" hidden>主控提示词</button>
             <div class="mode-controls" id="mode-controls" hidden>
               <button id="test-mode" type="button" role="switch" aria-checked="false" aria-label="新需求使用测试模式"
@@ -127,6 +127,7 @@
           </div>
         </div>
       </header>
+      <section id="approval-panel" aria-label="执行确认待办" aria-live="polite" hidden></section>
       <div id="mode-notice" role="status" hidden></div>
       <div id="error" role="alert" hidden></div>
       <section id="empty">

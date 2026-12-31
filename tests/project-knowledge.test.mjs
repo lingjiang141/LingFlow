@@ -27,6 +27,20 @@ function setup() {
     plannedTickets: keys.map(key => ({ projectId: "p", requirementId: "r", key })) };
 }
 
+test("a behavior case cannot delegate integration to another full that only runs a mock",()=>{
+  const s=setup();
+  for (const task of [...s.tasks,...s.requirements]) Object.assign(task,{automationVersion:1,validationVersion:1});
+  s.tasks[2].verification.checks.push({id:"mock",stage:"full",inputs:["module2/test.ts"]});
+  const checks=Object.fromEntries(keys.map(key=>[key,"full"]));
+  const row={id:"target",input:0,expected:0,checks};
+  checks[keys[2]]="mock";
+  assert.throws(()=>publish(s,{behaviorCases:[row]}),/集成 full/);
+  checks[keys[2]]="full";
+  assert.equal(publish(s,{behaviorCases:[row]}).contract.behaviorCases.length,1);
+  assert.throws(()=>publish(s,{expectedVersion:1}),/重传完整 behaviorCases/);
+  assert.throws(()=>publish(s,{expectedVersion:1,behaviorCases:[{...row,id:"other"}]}),/保留原/);
+});
+
 test("draft lessons stay private to the project and are never injected as verified knowledge", () => {
   const s = setup();
   const result = knowledgeCommand(s, dev, "remember", note);
@@ -309,7 +323,8 @@ test("real workflow verifies both modules and their integration, then recalls ve
   idle();
   const plan = call("Lead", "dispatchPlan", { requirementId, sources: { spec: "spec.md", tickets: "tickets.md", attempts: "attempts.md" }, tickets });
   const ticketId = i => plan.tasks.find(item => item.key === keys[i]).taskId;
-  const { contract } = call("Lead", "publishContract", { ...declaration, requirementId, definition: "score(input) returns the input score" });
+  const { contract } = call("Lead", "publishContract", { ...declaration, requirementId, definition: "score(input) returns the input score",
+    behaviorCases:[{id:"normal",input:7,expected:7}] });
   assert.equal(contract.version, 1);
   assert.throws(() => call("Dev", "check", { taskId: ticketId(0), checkId: "red" }), /ackContract/);
   call("ui", "setTestMode", { projectId, enabled: false });
@@ -321,7 +336,12 @@ test("real workflow verifies both modules and their integration, then recalls ve
     assert.equal(call("Dev", "knowledge", { taskId }).contracts[0].version, 1);
     call("Dev", "ackContract", { taskId, key: "score", version: 1 });
     // This subprocess is a standalone test, not a nested node --test worker.
-    f.put(name + ".test.cjs", "delete process.env.NODE_TEST_CONTEXT; require('node:test')('score', () => require('node:assert/strict').equal(require('./" + name + ".cjs')(7),7));");
+    f.put(name + ".test.cjs", `delete process.env.NODE_TEST_CONTEXT;
+      require('node:test')('score', () => {
+        const actual=require('./${name}.cjs')(7);
+        console.log('LINGFLOW_CASE '+JSON.stringify({contract:'score',version:1,id:'normal',input:7,actual}));
+        require('node:assert/strict').equal(actual,7);
+      });`);
     const run = async (id, who = "Dev") => {
       const job = await f.run(id, false, who, taskId);
       assert.equal(job.state, "passed", JSON.stringify({ name, id, reason: job.reason, output: job.output, receipt: job.receipt }));
@@ -331,6 +351,8 @@ test("real workflow verifies both modules and their integration, then recalls ve
       ? "module.exports = value => require('./client.cjs')(require('./server.cjs')(value));" : "module.exports = value => value;");
     await run("green");
     await run("full");
+    const receiptFull=f.store.read().checkJobs.find(j=>j.taskId===taskId && j.check.id==="full");
+    assert.deepEqual(receiptFull.receipt.behaviorVerified,[{contract:"score",version:1,id:"normal"}]);
     const dimensions = Object.fromEntries(["requirements", "implementation", "system"].map(key =>
       [key, { state: "pass", evidence: "score exercised", checkIds: ["full"] }]));
     call("Dev", "report", { taskId, dimensions, summary: "checked" });
@@ -370,4 +392,24 @@ test("real workflow verifies both modules and their integration, then recalls ve
   assert.match(knowledgeContext(reopened.read(), nextController), /先核对权限测试/);
   reopened.change(s => knowledgeCommand(s, nextController, "reviewLesson", { taskId, id, status: "retired", evidence: "updated contract" }));
   assert.equal(knowledgeContext(reopened.read(), nextController), "");
+});
+
+test("obsolete red workarounds stay auditable but cannot be automatically recalled",()=>{
+  const s=setup();
+  const legacy={...note,title:"取红提交=git HEAD 快照",lesson:"先备份工作树实现并切回 HEAD 才能 registerChecks"};
+  const {id}=knowledgeCommand(s,dev,"remember",legacy);
+  const item=s.projects[0].lessons[0];
+  item.status="verified";
+  assert.equal(knowledgeSummary(s.projects[0]).lessons[0].status,"excluded");
+  const read=()=>knowledgeCommand(s,lead,"knowledge",{taskId:"t0",query:id}).lessons[0];
+  assert.match(read().excluded,/隔离/);
+  assert.equal(item.status,"verified");
+  assert.throws(()=>knowledgeCommand(s,lead,"reviewLesson",{taskId:"t0",id,status:"verified",evidence:"old"}),/隔离/);
+  assert.throws(()=>knowledgeCommand(s,dev,"remember",{...note,expiresAt:1}),/expiresAt/);
+  const tagged=knowledgeCommand(s,dev,"remember",{...note,appliesTo:["module1"],expiresAt:Date.now()+60000});
+  const lookup=taskId=>knowledgeCommand(s,lead,"knowledge",{taskId,query:tagged.id}).lessons[0];
+  assert.match(lookup("t0").excluded,/路径/);
+  assert.equal(lookup("t1").excluded,undefined);
+  s.projects[0].lessons[1].expiresAt=1;
+  assert.match(lookup("t1").excluded,/到期/);
 });

@@ -92,7 +92,7 @@ export function committedRedReplay(state, task, root, git, scope, invalidations)
     try { bytes = readFileSync(job.output); } catch { continue; }
     if (digest(bytes) !== frozen.outputHash) continue;
     const output = bytes.toString("utf8");
-    const signature = redReceiptValid(check, job.receipt, output) && redFailureSignature(output);
+    const signature = redReceiptValid(check, job.receipt, output) && redFailureSignature(output, check);
     if (signature) witnesses[check.id] = { jobId: job.id, outputHash: job.receipt.outputHash, signature, check, testPaths, testProof };
   }
   return { basisHead, parent, deliveryCommit, targetHead: git.head, branch: git.branch, reportId: report.id, paths, peers: deliveries,

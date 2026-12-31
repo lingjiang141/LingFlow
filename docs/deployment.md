@@ -2,7 +2,7 @@
 
 ## 源码安装（Windows x64）
 
-需要 Node.js 24+、npm。使用团队会话时还需要安装相应的 DSH 或 Codex App。解压源码或 clone 到可写目录，在项目根目录运行：
+需要 Node.js 24+、npm。使用团队会话时还需要安装相应的 DSH、Codex App 或 Antigravity App。解压源码或 clone 到可写目录，在项目根目录运行：
 
 ```powershell
 npm ci
@@ -21,11 +21,11 @@ Windows x64 上可在 Visual Studio 的 x64 开发者终端执行 `npm run build
 
 ## Windows 安装版和便携版
 
-v0.5.0 发布 Windows x64 便携版。需要历史安装版时，可从 [v0.4.0](https://github.com/lingjiang141/LingFlow/releases/tag/v0.4.0) 下载并双击 `LingFlow-<版本>-win-x64-Setup.exe`。安装程序使用当前用户权限，默认把程序放在 `%LOCALAPPDATA%\Programs\LingFlow`，并在开始菜单建立入口。升级时先从托盘完全退出 LingFlow。卸载可在 Windows 的「已安装的应用」中进行，默认运行数据独立保存在 `%LOCALAPPDATA%\LingFlow`。
+v0.6.0 发布 Windows x64 便携版。需要历史安装版时，可从 [v0.4.0](https://github.com/lingjiang141/LingFlow/releases/tag/v0.4.0) 下载并双击 `LingFlow-<版本>-win-x64-Setup.exe`。安装程序使用当前用户权限，默认把程序放在 `%LOCALAPPDATA%\Programs\LingFlow`，并在开始菜单建立入口。升级时先从托盘完全退出 LingFlow。卸载可在 Windows 的「已安装的应用」中进行，默认运行数据独立保存在 `%LOCALAPPDATA%\LingFlow`。
 
 从 [GitHub Releases](https://github.com/lingjiang141/LingFlow/releases/latest) 的 Assets 中下载名称带 `win-x64` 的 ZIP。页面中的 `Source code (zip)` 和仓库绿色“代码 → 下载 ZIP”都是源码包。
 
-便携版需要将整个文件夹解压到可写位置，再运行 `Start-LingFlow.cmd` 或 `LingFlow.exe`。请保留 `resources/`、DLL 与许可证文件。两个 Windows 包均未签名，已包含 Electron，桌面运行无需另外安装 Node.js。团队协作按需安装 DSH 或 Codex App，接入脚本使用 Node.js 24+。
+便携版需要将整个文件夹解压到可写位置，再运行 `Start-LingFlow.cmd` 或 `LingFlow.exe`。请保留 `resources/`、DLL 与许可证文件。两个 Windows 包均未签名，已包含 Electron，桌面运行无需另外安装 Node.js。团队协作按需安装 DSH、Codex App 或 Antigravity App，接入脚本使用 Node.js 24+。
 
 应用代码在 `resources/app/`，下列源码命令需在此目录运行。服务的界面和检查会真实读写用户选择的项目，请只绑定受信任的本机团队。
 
@@ -36,6 +36,21 @@ v0.5.0 发布 Windows x64 便携版。需要历史安装版时，可从 [v0.4.0]
 在本机 Windows 商店版 Codex App 中打开项目对话。先运行 `node scripts/register-codex.mjs` 预览，再用 `--apply` 登记 LingFlow MCP。脚本备份既有 Codex 配置并追加一个工具条目。LingFlow 使用自定义数据目录时，登记命令可加 `--data-dir <目录>`。
 
 在 LingFlow 添加 Codex 成员，然后在目标对话调用 `lingflow_connect` 找到对应成员并申请。回 LingFlow 确认绑定，再开启角色以接收任务。后续对话在 Codex App 完成。
+
+## 接入 Antigravity App
+
+在安装了 Node.js 24+ 的 Windows 上使用 Antigravity 桌面版。先启动 LingFlow，再在源码根目录或便携版的 `resources/app` 中运行以下命令。
+
+```powershell
+node scripts/register-antigravity.mjs
+node scripts/register-antigravity.mjs --apply
+```
+
+脚本只新增 `~/.gemini/config/plugins/lingflow`，保留其他插件及全局配置。使用自定义数据目录时，两条命令都加上 `--data-dir <目录>`。插件引用当前目录内的适配器。换安装路径时先在 Antigravity 停用插件，备份并移出原插件目录，再从新目录登记。
+
+在 Antigravity 的「插件 → 已安装」确认 LingFlow 已启用。回到同一项目根目录的主对话，用 `lingflow_connect` 申请绑定工作台中的 Antigravity 成员，再在工作台确认并开启。若工具缺失，检查插件和 Node.js 路径，等当前工作结束后重新打开 Antigravity。
+
+插件通过 [Hooks](https://antigravity.google/docs/hooks/) 取得当前对话和目录，使用 [Sidecar](https://antigravity.google/docs/sidecars/) 的 `agentapi` 投递待办。CLI 和 IDE 不提供这种桌面插件投递。插件不替你确认宿主审批。若投递状态待核对，在原对话用 `lingflow_team` 读取 `inbox` 并等回合正常结束，确认空闲后再解绑。
 
 ## 接入 DSH
 
@@ -59,7 +74,7 @@ npm ci
 npm run build:tray
 node scripts/export-project.mjs E:\Releases\LingFlow-source
 node scripts/build-portable.mjs E:\Releases\LingFlow-win-x64
-npm run build:installer -- E:\Releases\LingFlow-win-x64 E:\Releases\LingFlow-0.5.0-win-x64-Setup.exe
+npm run build:installer -- E:\Releases\LingFlow-win-x64 E:\Releases\LingFlow-0.6.0-win-x64-Setup.exe
 ```
 
 目标必须是源码外的新目录，脚本拒绝覆盖。导出只包含明确允许的产品代码、测试、技能、通用文档与第三方声明；排除 `.git`、依赖、真实数据、`.validation`、自定义背景与本机诊断文档。`RELEASE-MANIFEST.json` 列出源码文件、大小和 SHA-256。便携构建在 Windows x64 上使用锁定版 Electron，按 `resources/app` 目录方式封装，后台 worker 保持为真实文件。

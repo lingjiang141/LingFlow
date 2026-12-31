@@ -133,7 +133,7 @@ export function prepareRedSnapshot(job, deadline, preflight = () => {}) {
   if (job.check.argv.some(arg => arg.replaceAll("\\", "/").toLowerCase().includes(root.replaceAll("\\", "/").toLowerCase())))
     throw Error("隔离取红须使用相对项目路径");
   const replay = redSnapshot.replay;
-  const verifyFrozenFiles = replay || job.redDeliveryIsolation;
+  const verifyFrozenFiles = replay || job.redDeliveryIsolation || job.automaticIsolation;
   const deliveries = redSnapshot.deliveries ?? [];
   if (!Array.isArray(deliveries) || replay && deliveries.length)
     throw Error("隔离取红不能混用未提交交付快照和提交补丁反演");

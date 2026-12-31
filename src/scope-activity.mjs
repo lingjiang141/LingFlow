@@ -39,9 +39,11 @@ export class ScopeActivity {
         CREATE INDEX IF NOT EXISTS scope_activity_project ON scope_activity(projectId,taskId);`);
       this.write = db.prepare(`INSERT INTO scope_activity(projectId,taskId,op,outcome,reason,retry)
         VALUES (?,?,?,?,?,coalesce(? AND (SELECT outcome='failed' FROM scope_activity
-          WHERE projectId=? AND taskId=? ORDER BY rowid DESC LIMIT 1),0))
-        ON CONFLICT(op) DO UPDATE SET outcome='recovered', rowid=excluded.rowid
-          WHERE scope_activity.outcome='failed' AND excluded.outcome IN ('applied','waiting')`);
+          WHERE projectId=? AND taskId=? AND outcome NOT LIKE 'checks-%' ORDER BY rowid DESC LIMIT 1),0))
+        ON CONFLICT(op) DO UPDATE SET outcome=CASE WHEN excluded.outcome='checks-stored'
+          THEN 'checks-recovered' ELSE 'recovered' END, rowid=excluded.rowid
+          WHERE (scope_activity.outcome='failed' AND excluded.outcome IN ('applied','waiting')) OR
+            (scope_activity.outcome='checks-failed' AND excluded.outcome='checks-stored')`);
       this.remove = db.prepare("DELETE FROM scope_activity WHERE projectId=?");
     }
     this.query = db.prepare(`SELECT taskId,outcome,reason,count(*) AS total,sum(retry) AS retries
@@ -60,16 +62,23 @@ export class ScopeActivity {
       for (const { projectId, id, readOnly } of state.tasks)
         if (dispatched.has(id) && !readOnly) this.write.run(projectId,id,"start:"+id,"start","",0,projectId,id);
     } };
-    if (!["registerScope", "reviseSchedule", "confirmForeignDirty", "suspendReads", "answer"].includes(command)) return;
+    if (!["registerChecks", "registerScope", "reviseSchedule", "confirmForeignDirty", "suspendReads", "answer"].includes(command)) return;
     const task = state.tasks?.find(t => t.id === args.taskId);
     if (!task || task.readOnly) return;
-    const member = command === "registerScope";
+    const member = command === "registerScope" || command === "registerChecks";
     const role = state.roles.find(r => r.id === scope && r.projectId === task.projectId);
     if (member ? !task.testMode || !task.scopePolicy || role?.kind !== "developer" || task.developerId !== scope :
       role?.kind !== "controller") return;
     const hash = createHash("sha256").update(JSON.stringify([scope,id,task.id])).digest("hex");
     const save = (outcome,reason = "") => this.write.run(task.projectId,task.id,hash,outcome,reason,
       Number(member),task.projectId,task.id);
+    if (command === "registerChecks") return {
+      success() { save("checks-stored"); },
+      rejected(error) {
+        try { save("checks-failed",refusal(error)); }
+        catch { /* A metrics failure must never mask the original error. */ }
+      },
+    };
     if (member) return {
       success(result) {
         if (result.state === "applied" || result.state === "waiting") save(result.state);

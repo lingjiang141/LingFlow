@@ -1,0 +1,138 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { commandExamples } from "../src/command-arguments.mjs";
+import { startWorkflowRuntime } from "../src/workflow-runtime.mjs";
+import { fixture } from "./helpers/evidence-fixture.mjs";
+
+const app = "antigravity";
+const session = (id, state = "idle") => ({ id, state, pending: 0, jobs: 0 });
+
+async function team(t) {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "lingflow-antigravity-"));
+  const root = realpathSync(mkdtempSync(path.join(dataDir, "project-")));
+  const runtime = await startWorkflowRuntime(dataDir);
+  t.after(() => runtime.close());
+  const wf = runtime.workflow;
+  const ui = (command, args) => wf.call("ui", command, args, randomUUID());
+  const project = await ui("createProject", { name: "Mixed", root });
+  const add = (name, kind, provider) => ui("addRole", { projectId: project.id, kind, name, provider });
+  const lead = await add("Lead", "controller", "dsh");
+  const dev = await add("Dev", "developer", app);
+  const enable = (role, enabled) => ui("enable", { roleId: role.id, enabled });
+  const request = (role, sessionId, cwd = root) => wf.request({ roleId: role.id, sessionId, cwd }, role.provider);
+  const bind = async (role, sessionId) => {
+    const { id } = await request(role, sessionId);
+    await ui("confirmBinding", { requestId: id });
+    await enable(role, true);
+  };
+  return { dataDir, root, wf, ui, project, add, lead, dev, enable, request, bind };
+}
+
+test("Antigravity membership is confirmed by the UI and scoped to the project and provider", async t => {
+  const { dataDir, root, wf, ui, project, add, lead, dev, enable, request, bind } = await team(t);
+  const sessionId = randomUUID();
+  const codex = await add("Peer", "reviewer", "codex");
+  const call = command => wf.call(sessionId, command, "{}", randomUUID(), app);
+  assert.deepEqual((await wf.catalog(app, root))[0].roles.map(r => r.id), [dev.id]);
+  assert.deepEqual(await wf.catalog(app, dataDir), []);
+  await assert.rejects(wf.catalog(app), /项目目录/);
+  await assert.rejects(request(dev, sessionId, dataDir), /目录与项目不一致/);
+  await assert.rejects(request(dev, "ui"), /无效会话/);
+  await assert.rejects(wf.request({ roleId: lead.id, sessionId, cwd: root }, app), /会话类型不匹配/);
+  await assert.rejects(wf.request({ roleId: dev.id, sessionId, cwd: root }, "codex"), /会话类型不匹配/);
+  const pending = await request(dev, sessionId);
+  assert.equal(pending.provider, app);
+  assert.equal((await request(dev, sessionId)).id, pending.id);
+  await assert.rejects(call("context"), /未绑定/);
+  await ui("confirmBinding", { requestId: pending.id });
+  assert.deepEqual(await wf.antigravityBindings(), [{ id: dev.id, sessionId, enabled: false, root }]);
+  assert.equal((await request(dev, sessionId)).reason, "disabled");
+  await assert.rejects(call("context"), /未开启/);
+  await enable(dev, true);
+  assert.equal((await request(dev, sessionId)).effective, true);
+  assert.equal((await call("guide")).examples, commandExamples);
+  await assert.rejects(wf.call(sessionId, "context"), /未绑定/);
+  await bind(codex, sessionId);
+  assert.equal((await call("context")).role.id, dev.id);
+  assert.equal((await wf.call(sessionId, "context", {}, undefined, "codex")).role.id, codex.id);
+  assert.deepEqual((await wf.bridgeBindings()).sessions, []);
+  assert.deepEqual((await wf.codexBindings()).map(r => r.id), [codex.id]);
+  await wf.heartbeat([session(sessionId)], Date.now(), app);
+  await wf.heartbeat([session(sessionId)], Date.now(), "codex");
+  const status = async () => (await wf.workbenchSummary(project.id, { compact: true })).roles;
+  const online = await status();
+  assert.match(online.find(r => r.id === dev.id).patrolStatus.label, /Antigravity/);
+  assert.match(online.find(r => r.id === codex.id).patrolStatus.label, /Codex/);
+  await wf.heartbeat([], Date.now() + 16000, app);
+  assert.match((await status()).find(r => r.id === dev.id).patrolStatus.label, /Antigravity 会话未响应/);
+  const { revision } = await wf.workbenchSummary(project.id, { compact: true });
+  const summary = await wf.workbenchSummary(project.id, { compact: true, revision, diagnostics: [[dev.id, "pending"]] });
+  assert.equal(summary.roles.find(r => r.id === dev.id).antigravityDeliveryIssue, "pending");
+  assert.equal(summary.roles.some(r => r.codexDeliveryIssue), false);
+  await enable(dev, false);
+  await assert.rejects(call("context"), /未开启/);
+  await ui("archiveRole", { roleId: dev.id });
+  assert.deepEqual(await wf.antigravityBindings(), []);
+  assert.deepEqual((await wf.catalog(app, root))[0].roles, []);
+});
+
+test("DSH dispatch reaches only an idle Antigravity session, once per generation, until unbound", async t => {
+  const { wf, ui, lead, dev, bind, enable } = await team(t);
+  const sessionId = randomUUID();
+  await bind(lead, "lead");
+  await bind(dev, sessionId);
+  const call = (command, args) => wf.call("lead", command, args, randomUUID());
+  const beat = async state => (await wf.heartbeat([session(sessionId, state)], Date.now(), app)).deliveries;
+  await wf.heartbeat([session("lead")]);
+  assert.deepEqual(await beat(), []);
+  const requirement = await call("approve", { text: "Read only", source: "User request" });
+  await call("dispatch", { requirementId: requirement.id, developerId: dev.id,
+    title: "Check", description: "Read only", risk: "low", readOnly: true, writes: [] });
+  assert.deepEqual(await beat("running"), []);
+  assert.deepEqual((await wf.heartbeat([session(sessionId)], Date.now(), "codex")).deliveries, []);
+  const [wake] = await beat();
+  assert.equal(wake.sessionId, sessionId);
+  assert.match(wake.text, /lingflow_team/);
+  const claim = () => wf.claimAntigravityWake(wake.id, sessionId, wake.generation);
+  assert.equal(await wf.claimCodexWake(wake.id, sessionId, wake.generation), "obsolete");
+  assert.equal(await wf.claimAntigravityWake(wake.id, sessionId, wake.generation + 1), "obsolete");
+  await beat("running");
+  assert.equal(await claim(), "obsolete");
+  await beat();
+  assert.deepEqual(await Promise.all([claim(), claim()]), ["new", "claimed"]);
+  await assert.rejects(wf.acknowledge(wake.id, sessionId, "codex", wake), /会话类型不匹配/);
+  assert.equal((await wf.acknowledge(wake.id, sessionId, app, { generation: wake.generation })).state, "stored");
+  assert.deepEqual(await beat(), []);
+  assert.equal((await wf.call(sessionId, "inbox", "{}", randomUUID(), app)).tasks[0].developerId, dev.id);
+  await call("message", { roleId: dev.id, text: "Please reply" });
+  const [pending] = await beat();
+  await enable(dev, false);
+  assert.equal(await wf.claimAntigravityWake(pending.id, sessionId, pending.generation), "obsolete");
+  await ui("unbindRole", { roleId: dev.id, expectedSessionId: sessionId });
+  assert.deepEqual(await wf.antigravityBindings(), []);
+  assert.equal((await wf.acknowledge(pending.id, sessionId, app, pending)).state, "obsolete");
+  assert.deepEqual(await beat(), []);
+});
+
+test("Antigravity stop notices wait for an idle turn, member acknowledgement and drain", async t => {
+  const { store, wf, call, taskId } = await fixture(t, "AssertionError", { testMode: true });
+  store.change(s => { s.roles.find(r => r.name === "Dev").provider = app; });
+  const beat = state => wf.heartbeat([session("Dev", state)], Date.now(), app).deliveries;
+  const dev = (command, args) => wf.call("Dev", command, { taskId, ...args }, randomUUID(), app);
+  beat("running");
+  const { intervention } = call("Lead", "interveneTask", { taskId, mode: "stop", reason: "upstream rework" });
+  assert.deepEqual(beat("running"), []);
+  assert.throws(() => dev("check", { checkId: "red" }), error => error.nextAction?.command === "ackTaskIntervention");
+  const [wake] = beat("idle");
+  assert.equal(wf.claimAntigravityWake(wake.id, "Dev", wake.generation), "new");
+  dev("inbox");
+  beat("running");
+  dev("ackTaskIntervention", { requestId: intervention.id, reason: "writes stopped" });
+  assert.equal(store.read().tasks[0].state, "assigned");
+  beat("idle");
+  assert.equal(store.read().tasks[0].state, "paused");
+});

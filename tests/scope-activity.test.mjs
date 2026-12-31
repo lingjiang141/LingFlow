@@ -100,7 +100,7 @@ test("takeovers use actual scope changes and count each committed operation only
   assert.deepEqual(store.scopeActivity.summary("other"),[]);
   const state = store.read();
   state.tasks[0].state="superseded";
-  assert.equal(modeComparison(state,"P",1000,store.scopeActivity.summary("P")).test.scopeActivity.attempts.value,null);
+  assert.equal(modeComparison(state,"P",1000,store.scopeActivity.summary("P")).test.scopeActivity.attempts.value,6,"replacing a ticket must not erase its coordination cost");
   store.operation("ui","delete-1",{command:"deleteProject",args:{projectId:"P"}},()=>({deleted:true}));
   assert.deepEqual(store.scopeActivity.summary("P"),[]);
 });

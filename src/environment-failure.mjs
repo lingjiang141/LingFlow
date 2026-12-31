@@ -22,6 +22,7 @@ export function detectEnvironmentFailure(receipt = {}, output = '', startedAt = 
     else if (launchError) hit('launch-error', '检查进程或构建前置未能启动：' + launchError);
     else if (receipt.timedOut) hit('check-timeout', '检查进程超时，需要核对原进程与资源后再重跑');
     else if (receipt.signal) hit('process-signal', '检查进程被信号终止：' + receipt.signal);
+    else if (facts.assertionEnvironmentBroken) hit('assertion-runtime-failed', '断言脚本或运行环境加载失败，需先修复后重跑');
     else if (/Process from config\.webServer was not able to start/i.test(plain)) hit('webserver-start-failed', 'Playwright webServer 启动失败');
     else if (/You installed esbuild for another platform/i.test(plain)) hit('esbuild-platform-mismatch', 'esbuild 依赖与当前平台不匹配');
     else if (/Cannot find (?:module|package)|\bERR_MODULE_NOT_FOUND\b/i.test(plain) && (evidenceKind !== 'test' || !testCountSeen)) hit('module-missing-before-tests', '检查执行前缺少本机模块或依赖');
@@ -36,6 +37,11 @@ export function detectEnvironmentFailure(receipt = {}, output = '', startedAt = 
 }
 
 export function environmentRetry(job, receipt) {
+  if (receipt?.launchErrorCode==="headless-required") return {
+    hint:receipt.launchError, membersCanRetry:false,
+    nextAction:{command:"checkEvidence",args:{jobId:job.id},ownerRole:"controller",
+      message:"验证仍未测。先核对后台约束及受信脚本摘要，未经审查不要在平台外运行。"}
+  };
   const proof = receipt?.redProofDiagnostics;
   const hint = proof?.verdict === "preparation-failed"
     ? "隔离准备失败" + (proof.failedWorkspace ? "（" + proof.failedWorkspace + "）" : "") +

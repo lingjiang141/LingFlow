@@ -53,7 +53,7 @@ function probeSources(root, files, inline) {
   return bodies;
 }
 
-function browserSpec(root, file) {
+export function browserSpec(root, file) {
   return browserFile.test(file) || /\.cy\.[cm]?[jt]sx?$/i.test(file) ||
     (specFile.test(file) && /["'](?:@playwright\/test|playwright|puppeteer|cypress|webdriverio|selenium-webdriver|testcafe)(?:\/[^"']*)?["']/i.test(smallProjectFile(root, file)));
 }

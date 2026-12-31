@@ -90,3 +90,26 @@ test("summary path never expands archived fields or changes the source snapshot"
   assert.deepEqual(result.standard.invalidated, { value: 0, tickets: 1 });
   assert.deepEqual(result.test.parallelShare, { value: null, tickets: 0 });
 });
+
+test("round cost includes superseded and stopped work while quality excludes ownership housekeeping",()=>{
+  const a = ticket("a",{testMode:true,requirementId:"r",state:"superseded",scopePolicy:{allow:["api.ts"]},questions:[{scope:"developer",blocking:true}],
+    controllerActions:[{command:"supersede"}]});
+  const b = ticket("b",{testMode:true,requirementId:"r",state:"trial",controllerActions:[
+    {command:"rework"},{command:"confirmForeignDirty"},{command:"resumeTask"}]});
+  const c = ticket("c",{requirementId:"old",state:"abandoned",questions:[{scope:"developer"}]});
+  const result = modeComparison({tasks:[a,b,c]}, "p",1000,[{taskId:"a",outcome:"failed",reason:"ownership",total:2,retries:1}]);
+  assert.equal(result.test.completed,1);
+  assert.equal(result.test.pending,0);
+  assert.equal(result.test.scopeActivity.failures.value,2);
+  assert.equal(result.test.totalQuestions.value,1);
+  assert.equal(result.test.blockingQuestions.value,1);
+  assert.equal(result.test.totalActions.value,4);
+  assert.equal(result.test.reworkRate.value,0);
+  assert.equal(result.test.scopeRepairs.value,1);
+  assert.equal(result.test.replaced,1);
+  assert.equal(result.standard.stopped,1);
+  assert.equal(result.standard.totalQuestions.value,1);
+  assert.equal(result.test.rounds[0].requirementId,"r");
+  assert.equal(result.test.rounds[0].failures,2);
+  assert.equal(result.test.rounds[0].checkFailures,null);
+});
