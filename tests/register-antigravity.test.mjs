@@ -88,5 +88,9 @@ test("the plugin shell command passes literal paths and preserves hook stdin", t
   const input = JSON.stringify({ hookEventName: "Stop", lastUserInput: "示例" });
   const result = spawnSync(command, { cwd: plugin, input, shell: true, windowsHide: true, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), [[realpathSync.native(hook), data], input]);
+  const [args, stdin] = JSON.parse(result.stdout);
+  // Windows may give Node an 8.3 alias for the temporary script directory.
+  assert.equal(realpathSync.native(args[0]), realpathSync.native(hook));
+  assert.deepEqual(args.slice(1), [data]);
+  assert.equal(stdin, input);
 });

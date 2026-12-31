@@ -4,7 +4,7 @@
 
 你在主控会话里提需求，主控把工作拆成任务票，LingFlow 按依赖和可用成员派发。独立的票可以并行推进，中途也能加票、调顺序、改范围。打开工作台就能看到谁在做、哪张票在等什么，以及每次交付对应的代码、测试日志和审查结论。
 
-[**下载 v0.6.0 Windows x64 便携版**](https://github.com/lingjiang141/LingFlow/releases/download/v0.6.0/LingFlow-0.6.0-win-x64.zip) · [SHA-256 校验清单](https://github.com/lingjiang141/LingFlow/releases/download/v0.6.0/SHA256SUMS.txt) · [发行说明](https://github.com/lingjiang141/LingFlow/releases/tag/v0.6.0) · [旧版安装包与技能包](https://github.com/lingjiang141/LingFlow/releases/tag/v0.4.0)
+[**下载 v0.6.1 Windows x64 便携版**](https://github.com/lingjiang141/LingFlow/releases/download/v0.6.1/LingFlow-0.6.1-win-x64.zip) · [SHA-256 校验清单](https://github.com/lingjiang141/LingFlow/releases/download/v0.6.1/SHA256SUMS.txt) · [发行说明](https://github.com/lingjiang141/LingFlow/releases/tag/v0.6.1) · [旧版安装包与技能包](https://github.com/lingjiang141/LingFlow/releases/tag/v0.4.0)
 
 请完整解压后运行 `Start-LingFlow.cmd`。便携版已包含 Electron 和原生托盘，未做代码签名。源码安装和接入脚本需要 Node.js 24+。团队成员使用各自宿主的本机模型和供应商配置。
 
@@ -12,7 +12,7 @@
 
 [安装与 GitHub 发布](docs/deployment.md) · [配套技能与分轮规划](docs/planning-workflow.md) · [数据位置与迁移](docs/data-storage.md) · [桌宠说明](docs/desktop-pet.md) · [MIT 代码许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
-## v0.6.0 更新
+## v0.6.1 更新
 
 - **Antigravity 成员**　在「团队会话 → 添加成员」选择 Antigravity，按[接入说明](#接入-antigravity-app)绑定原项目对话。可以和 DSH、Codex 混合组队。
 - **桌宠开关**　点击「桌宠模式」显示桌宠，再点一次关闭。工作台和后台服务继续运行。
